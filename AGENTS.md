@@ -83,7 +83,7 @@ docker run --rm -p 8080:8080 -v ./data:/data vectum:0.1.0
 
 ## Testing & QA
 
-- Framework: gleeunit, entered through `test/vectum_test.gleam` calling `gleeunit.main()`. There are 18 `*_test.gleam` files (17 test modules plus the runner) with 110 exported `pub fn *_test` tests.
+- Framework: gleeunit, entered through `test/vectum_test.gleam` calling `gleeunit.main()`. There are 18 `*_test.gleam` files (17 test modules plus the runner) with 186 exported `pub fn *_test` tests.
 - Run `gleam test` for the full suite; no per-file command, coverage configuration, upload, or minimum coverage gate is documented.
 - Pure tests construct `Event`, filters, routes, retry policies, config TOML, HMAC inputs, and CLI values inline. Stateful tests use real `sqlight` `:memory:` connections/actors, injected send closures, process kills, panic closures, and bounded polling helpers.
 - Test isolation is explicit because gleeunit has no shared setup/teardown. File-backed cases clean `tmp/vectum-{recover,wal,durability,corrupt}-test.db` and SQLite sidecars.

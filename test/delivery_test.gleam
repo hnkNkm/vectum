@@ -241,10 +241,67 @@ pub fn send_http_malformed_retry_after_falls_back_test() {
     delivery.decide(policy(), 0, result, 0, 0.0)
 }
 
-/// #37: HTTP-date 形式の Retry-After が過去の日時 (1 時間前) なら
+/// #78: 空の Retry-After ヘッダでも FFI がクラッシュせず None になり、
+/// exponential backoff にフォールバックする。
+pub fn send_http_empty_retry_after_falls_back_test() {
+  let result = scenario_result("empty")
+  let assert delivery.Status(429, None) = result
+  let assert delivery.RetryScheduled(1, 1000, "http 429") =
+    delivery.decide(policy(), 0, result, 0, 0.0)
+}
+
+/// #78: 空白・タブのみの Retry-After ヘッダでも None になり backoff へ。
+pub fn send_http_whitespace_retry_after_falls_back_test() {
+  let result = scenario_result("whitespace")
+  let assert delivery.Status(429, None) = result
+  let assert delivery.RetryScheduled(1, 1000, "http 429") =
+    delivery.decide(policy(), 0, result, 0, 0.0)
+}
+
+/// #78: ヘッダ名が mixed-case (`rEtRy-AfTeR`) でも大文字小文字を無視して読む。
+pub fn send_http_retry_after_mixed_case_header_test() {
+  let result = scenario_result("mixed_case")
+  let assert delivery.Status(503, Some(3000)) = result
+  let assert delivery.RetryScheduled(1, 3000, "http 503") =
+    delivery.decide(policy(), 0, result, 0, 0.0)
+}
+
+/// #37: HTTP-date 形式の Retry-After が過去の日時 (固定の過去 GMT) なら
 /// delay 0ms に正規化され、即時 (now + 0) に次回試行が予約される。
+/// 固定文字列なので TZ=America/Los_Angeles でも成功する (#78)。
 pub fn send_http_retry_after_past_http_date_is_immediate_test() {
   let result = scenario_result("past_date")
+  let assert delivery.Status(429, Some(0)) = result
+  let assert delivery.RetryScheduled(1, 0, "http 429") =
+    delivery.decide(policy(), 0, result, 0, 0.0)
+}
+
+/// #78: 未来の HTTP-date は正の delay (2 分前後) になり、backoff ではなく
+/// サーバ指定時刻に次回試行が予約される。日時は UTC から組み立てるため
+/// ホストの TZ に依存しない。
+pub fn send_http_retry_after_future_http_date_test() {
+  let result = scenario_result("future_date")
+  let assert delivery.Status(429, Some(delay_ms)) = result
+  assert delay_ms > 60_000
+  assert delay_ms <= 120_000
+  let assert delivery.RetryScheduled(1, next, "http 429") =
+    delivery.decide(policy(), 0, result, 0, 0.0)
+  assert next == delay_ms
+}
+
+/// #78: obsolete RFC 850 形式の 2 桁年 (94) は RFC 9110 に従い 2094 では
+/// なく 1994 として解釈され、過去日時 (即時 0ms) になる。
+pub fn send_http_retry_after_obsolete_rfc850_past_date_test() {
+  let result = scenario_result("rfc850_past")
+  let assert delivery.Status(429, Some(0)) = result
+  let assert delivery.RetryScheduled(1, 0, "http 429") =
+    delivery.decide(policy(), 0, result, 0, 0.0)
+}
+
+/// #78: obsolete asctime 形式 (4 桁年) も RFC 9110 の HTTP-date として
+/// パースでき、過去日時は即時 (0ms) になる。
+pub fn send_http_retry_after_obsolete_asctime_past_date_test() {
+  let result = scenario_result("asctime_past")
   let assert delivery.Status(429, Some(0)) = result
   let assert delivery.RetryScheduled(1, 0, "http 429") =
     delivery.decide(policy(), 0, result, 0, 0.0)
