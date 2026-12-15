@@ -1105,3 +1105,180 @@ pub fn failed_prune_rolls_back_entire_transaction_test() {
   let assert Ok(_) = storage.get_event(conn, "e-clean")
   let assert Ok(_) = storage.get_event(conn, "e-poison")
 }
+
+// ---- #35: Delivery payload と schema migration ----
+
+const old_deliveries_schema = "
+create table events (
+  id text primary key,
+  source text not null,
+  event_type text not null,
+  timestamp text not null,
+  received_at integer not null,
+  payload text not null,
+  metadata text not null
+);
+create table deliveries (
+  id text primary key,
+  event_id text not null references events(id),
+  destination text not null,
+  status text not null,
+  attempts integer not null,
+  next_attempt_at integer not null,
+  last_attempt_at integer,
+  last_error text,
+  created_at integer not null,
+  updated_at integer not null,
+  unique(event_id, destination)
+);
+"
+
+fn insert_old_delivery_row(
+  conn: sqlight.Connection,
+  id: String,
+  event_id: String,
+) -> Nil {
+  let assert Ok(_) =
+    sqlight.query(
+      "insert into deliveries
+       (id, event_id, destination, status, attempts, next_attempt_at,
+        last_attempt_at, last_error, created_at, updated_at)
+       values (?, ?, 'ci', 'pending', 0, 1000, null, null, 1000, 1000)",
+      on: conn,
+      with: [sqlight.text(id), sqlight.text(event_id)],
+      expecting: decode.success(Nil),
+    )
+  Nil
+}
+
+pub fn accept_with_payloads_dedups_and_rejects_short_list_test() {
+  use conn <- with_db
+  let ev = sample_event("evt-payload")
+  let assert Ok(deliveries) =
+    storage.accept_with_payloads(
+      conn,
+      ev,
+      ["ci", "audit", "ci"],
+      [Some("body-ci"), None, Some("body-dup")],
+      1000,
+      ["d1", "d2", "d3"],
+    )
+  assert list.map(deliveries, fn(d) { #(d.destination, d.payload) })
+    == [#("ci", Some("body-ci")), #("audit", None)]
+  let assert Ok(claimed) = storage.claim_due(conn, 1000, 10)
+  let ci = list.find(claimed, fn(d) { d.destination == "ci" })
+  let assert Ok(ci_delivery) = ci
+  assert ci_delivery.payload == Some("body-ci")
+
+  let assert Error(_) =
+    storage.accept_with_payloads(
+      conn,
+      sample_event("evt-short-payload"),
+      ["ci", "audit"],
+      [Some("only-one")],
+      2000,
+      ["d4", "d5"],
+    )
+  let assert Error(_) = storage.get_event(conn, "evt-short-payload")
+}
+
+pub fn payload_survives_retry_and_dead_retry_test() {
+  use conn <- with_db
+  let ev = sample_event("evt-retry-payload")
+  let assert Ok([_d]) =
+    storage.accept_with_payloads(
+      conn,
+      ev,
+      ["ci"],
+      [Some("{\"transformed\":true}")],
+      1000,
+      ["d-retry"],
+    )
+  let assert Ok([claimed]) = storage.claim_due(conn, 1000, 1)
+  assert claimed.payload == Some("{\"transformed\":true}")
+  let assert Ok(1) =
+    storage.mark_retry(
+      conn,
+      claimed.id,
+      1,
+      5000,
+      "timeout",
+      1500,
+      claimed.updated_at,
+    )
+  let assert Ok([again]) = storage.claim_due(conn, 5000, 10)
+  assert again.payload == Some("{\"transformed\":true}")
+  let assert Ok(1) =
+    storage.mark_dead(conn, again.id, 8, "boom", 6000, again.updated_at)
+  let assert Ok(1) = storage.retry_dead(conn, again.id, 7000)
+  let assert Ok([requeued]) = storage.claim_due(conn, 7000, 10)
+  assert requeued.payload == Some("{\"transformed\":true}")
+}
+
+pub fn migration_adds_payload_column_and_preserves_old_rows_test() {
+  let assert Ok(conn) = storage.connect(":memory:")
+  let assert Ok(Nil) = sqlight.exec(old_deliveries_schema, conn)
+  let ev = sample_event("evt-old")
+  let assert Ok(_) =
+    sqlight.query(
+      "insert into events
+       (id, source, event_type, timestamp, received_at, payload, metadata)
+       values (?, 'github', 'push', '2026-01-01T00:00:00.000Z', 1000,
+               '{\"ref\":\"main\"}', '{}')",
+      on: conn,
+      with: [sqlight.text(ev.id)],
+      expecting: decode.success(Nil),
+    )
+  insert_old_delivery_row(conn, "old-d", "evt-old")
+
+  // migrate は既存 DB に payload 列を後方互換で追加する
+  let assert Ok(Nil) = storage.migrate(conn)
+  let assert Ok([old_claimed]) = storage.claim_due(conn, 1000, 10)
+  assert old_claimed.id == "old-d"
+  assert old_claimed.payload == None
+
+  let assert Ok([new_delivery]) =
+    storage.accept_with_payloads(
+      conn,
+      sample_event("evt-after-migrate"),
+      ["ci"],
+      [Some("{\"new\":1}")],
+      2000,
+      ["new-d"],
+    )
+  assert new_delivery.payload == Some("{\"new\":1}")
+  let assert Ok([new_claimed]) = storage.claim_due(conn, 2000, 10)
+  assert new_claimed.payload == Some("{\"new\":1}")
+}
+
+pub fn readonly_queries_work_on_pre_payload_schema_test() {
+  let path = "tmp/vectum-pre-payload-readonly-test.db"
+  let _ = simplifile.create_directory("tmp")
+  remove_db(path)
+  let assert Ok(conn) = storage.connect(path)
+  let assert Ok(Nil) = sqlight.exec(old_deliveries_schema, conn)
+  let ev = sample_event("evt-old-ro")
+  let assert Ok(_) =
+    sqlight.query(
+      "insert into events
+       (id, source, event_type, timestamp, received_at, payload, metadata)
+       values (?, 'github', 'push', '2026-01-01T00:00:00.000Z', 1000,
+               '{\"ref\":\"main\"}', '{}')",
+      on: conn,
+      with: [sqlight.text(ev.id)],
+      expecting: decode.success(Nil),
+    )
+  insert_old_delivery_row(conn, "old-ro-d", "evt-old-ro")
+  let assert Ok(Nil) = sqlight.exec("pragma wal_checkpoint(truncate)", conn)
+  let assert Ok(Nil) = sqlight.close(conn)
+  let _ = simplifile.delete(path <> "-wal")
+  let _ = simplifile.delete(path <> "-shm")
+
+  let assert Ok(ro) = storage.connect_readonly(path)
+  let assert Ok(deliveries) = storage.list_deliveries(ro, None, None, 10)
+  assert list.length(deliveries) == 1
+  let assert Ok(delivery) = storage.get_delivery(ro, "old-ro-d")
+  assert delivery.payload == None
+  let assert Ok(Nil) = sqlight.close(ro)
+  remove_db(path)
+}

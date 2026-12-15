@@ -15,7 +15,7 @@ pub type Reject {
 }
 
 pub type Accepted {
-  Accepted(event: Event, destinations: List(String))
+  Accepted(event: Event, deliveries: List(route.PlannedDelivery))
 }
 
 pub fn normalize(
@@ -42,8 +42,11 @@ pub fn normalize(
       data:,
       metadata: collect_metadata(headers, source.hmac_header),
     )
-  let destinations = route.select_destinations(config.routes, event)
-  Ok(Accepted(event:, destinations:))
+  case route.plan_deliveries(config.routes, event) {
+    Ok(deliveries) -> Ok(Accepted(event:, deliveries:))
+    Error(plan_error) ->
+      Error(Reject(422, route.plan_error_message(plan_error)))
+  }
 }
 
 pub fn normalize_new(

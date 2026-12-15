@@ -55,6 +55,10 @@ source = "github"
 event = "push"
 destinations = ["ci", "audit"]
 
+[routes.transform]
+rename."repository.name" = "repo"
+set."routed_by" = "vectum"
+
 [[routes]]
 name = "backend-pr"
 source = "github"

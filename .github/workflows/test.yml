@@ -28,6 +28,7 @@ jobs:
           gleam run -- validate --config examples/minimal.toml
           GITHUB_WEBHOOK_SECRET=ci AUDIT_HMAC_SECRET=ci \
             gleam run -- validate --config examples/router.toml
+          gleam run -- validate --config examples/transform.toml
           gleam run -- validate --config examples/docker.toml
       - run: gleam format --check src test
 

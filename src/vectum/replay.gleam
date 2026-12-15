@@ -15,6 +15,7 @@ pub type ReplayError {
   CorruptEvent(id: String, detail: String)
   SourceNotConfigured(source: String)
   NoMatchingDestinations(event_id: String)
+  TransformFailed(event_id: String, detail: String)
   StorageFailure(detail: String)
 }
 
@@ -33,7 +34,7 @@ pub fn prepare(
   original: Event,
   new_event_id: String,
   timestamp: String,
-) -> Result(#(Event, List(String)), ReplayError) {
+) -> Result(#(Event, List(route.PlannedDelivery)), ReplayError) {
   case list.contains(config.sources, original.source) {
     False -> Error(SourceNotConfigured(original.source))
     True -> {
@@ -48,9 +49,14 @@ pub fn prepare(
           data: original.data,
           metadata:,
         )
-      case route.select_destinations(config.routes, replay_event) {
-        [] -> Error(NoMatchingDestinations(original.id))
-        destinations -> Ok(#(replay_event, destinations))
+      case route.plan_deliveries(config.routes, replay_event) {
+        Ok([]) -> Error(NoMatchingDestinations(original.id))
+        Ok(deliveries) -> Ok(#(replay_event, deliveries))
+        Error(plan_error) ->
+          Error(TransformFailed(
+            original.id,
+            route.plan_error_message(plan_error),
+          ))
       }
     }
   }
@@ -68,15 +74,24 @@ pub fn execute(
   new_event_id: String,
 ) -> Result(Replayed, ReplayError) {
   use original <- result.try(load_original(store, original_id))
-  use #(replay_event, destinations) <- result.try(prepare(
+  use #(replay_event, planned) <- result.try(prepare(
     config,
     original,
     new_event_id,
     timestamp,
   ))
+  let destinations = list.map(planned, fn(item) { item.destination })
+  let payloads = list.map(planned, fn(item) { item.payload })
   let delivery_ids = list.map(destinations, fn(_) { id.delivery_id() })
   case
-    storage.call_accept(store, replay_event, destinations, now_ms, delivery_ids)
+    storage.call_accept_with_payloads(
+      store,
+      replay_event,
+      destinations,
+      payloads,
+      now_ms,
+      delivery_ids,
+    )
   {
     Ok(deliveries) ->
       Ok(Replayed(original_id: original.id, event: replay_event, deliveries:))
@@ -114,6 +129,12 @@ pub fn error_message(error: ReplayError) -> String {
       "no destinations match event "
       <> event_id
       <> " under current routes; replay aborted without changes"
+    TransformFailed(event_id, detail) ->
+      "cannot transform event "
+      <> event_id
+      <> " under current routes: "
+      <> detail
+      <> "; replay aborted without changes"
     StorageFailure(detail) -> "failed to replay: " <> detail
   }
 }

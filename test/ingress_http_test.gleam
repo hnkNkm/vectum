@@ -211,3 +211,41 @@ pub fn custom_source_default_path_is_not_routed_test() {
     send_raw(port, content_length_packet_to("/events/webhook", body))
   assert string.starts_with(status_line(response), "HTTP/1.1 404")
 }
+
+// ---- #35: transform 失敗は受理時に 422 で拒否する ----
+
+const transform_failure_toml = "
+[server]
+host = \"127.0.0.1\"
+max_body_bytes = 1024
+
+[storage]
+path = \":memory:\"
+
+[[sources]]
+name = \"internal\"
+type_from_json = \"type\"
+
+[[destinations]]
+name = \"audit\"
+url = \"http://127.0.0.1:9/events\"
+
+[[routes]]
+name = \"all\"
+source = \"internal\"
+event = \"*\"
+destinations = [\"audit\"]
+
+[routes.transform]
+rename.\"a\" = \"b\"
+
+[delivery]
+jitter = false
+"
+
+pub fn transform_failure_returns_422_test() {
+  let port = started_server_with(transform_failure_toml)
+  let body = "{\"type\":\"ping\",\"a\":\"1\",\"b\":\"2\"}"
+  let response = send_raw(port, content_length_packet(body))
+  assert string.starts_with(status_line(response), "HTTP/1.1 422")
+}

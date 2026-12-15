@@ -1,8 +1,11 @@
 import gleam/dict
-import gleam/option.{None, Some}
+import gleam/list
+import gleam/option.{type Option, None, Some}
+import gleam/string
 import vectum/event
 import vectum/filter.{Filter}
 import vectum/route.{Route}
+import vectum/transform
 
 fn ev(source: String, typ: String, name: String) -> event.Event {
   event.Event(
@@ -31,6 +34,7 @@ pub fn fan_out_and_dedup_test() {
       destinations: ["ci", "audit"],
       filters: [],
       condition: None,
+      transform: None,
     ),
     Route(
       name: "b",
@@ -39,6 +43,7 @@ pub fn fan_out_and_dedup_test() {
       destinations: ["audit", "notify"],
       filters: [],
       condition: None,
+      transform: None,
     ),
     Route(
       name: "c",
@@ -47,6 +52,7 @@ pub fn fan_out_and_dedup_test() {
       destinations: ["fraud"],
       filters: [],
       condition: None,
+      transform: None,
     ),
   ]
   let dests = route.select_destinations(routes, ev("github", "push", "any"))
@@ -68,6 +74,7 @@ pub fn wildcard_event_and_filter_test() {
         ),
       ],
       condition: None,
+      transform: None,
     ),
     Route(
       name: "all-internal",
@@ -76,6 +83,7 @@ pub fn wildcard_event_and_filter_test() {
       destinations: ["audit"],
       filters: [],
       condition: None,
+      transform: None,
     ),
   ]
   assert route.select_destinations(
@@ -110,6 +118,7 @@ fn meta_route(op: filter.Op, value: event.EventValue) -> route.Route {
     destinations: ["out"],
     filters: [Filter(path: "metadata.x-github-event", op:, value:)],
     condition: None,
+    transform: None,
   )
 }
 
@@ -153,6 +162,7 @@ pub fn metadata_numeric_eq_matches_test() {
         Filter(path: "metadata.x-retry", op: filter.Eq, value: event.Int(3)),
       ],
       condition: None,
+      transform: None,
     )
   assert route.matches_route(r, e)
 }
@@ -193,6 +203,7 @@ pub fn metadata_filter_key_is_case_insensitive_test() {
         ),
       ],
       condition: None,
+      transform: None,
     )
   assert route.matches_route(upper, e)
   assert route.matches_route(meta_route(filter.Eq, event.String("push")), e)
@@ -231,6 +242,7 @@ fn cond_route(condition: filter.Condition) -> route.Route {
     destinations: ["out"],
     filters: [],
     condition: Some(condition),
+    transform: None,
   )
 }
 
@@ -330,4 +342,148 @@ pub fn condition_exists_inside_group_test() {
     r,
     cond_ev("backend", 1, [#("x-github-event", "push"), #("x-nope", "x")]),
   )
+}
+
+// ---- #35: Event Transformation の route planning ----
+
+fn shop_event(data: event.EventValue) -> event.Event {
+  event.Event(
+    id: "evt-plan",
+    source: "shop",
+    event_type: "order.created",
+    timestamp: "2026-01-01T00:00:00.000Z",
+    data:,
+    metadata: dict.from_list([#("x-keep", "yes")]),
+  )
+}
+
+fn shop_data() -> event.EventValue {
+  event.Object(
+    dict.from_list([
+      #("orderNo", event.String("A-1")),
+      #(
+        "customer",
+        event.Object(dict.from_list([#("name", event.String("Ada"))])),
+      ),
+    ]),
+  )
+}
+
+fn transform_route(
+  name: String,
+  destinations: List(String),
+  rule: Option(transform.Transform),
+) -> route.Route {
+  Route(
+    name:,
+    source: "shop",
+    event: "order.created",
+    destinations:,
+    filters: [],
+    condition: None,
+    transform: rule,
+  )
+}
+
+pub fn plan_deliveries_applies_per_route_transforms_test() {
+  let renamed =
+    transform.Transform(
+      ..transform.empty(),
+      rename: [#("orderNo", "order_id")],
+      event_type: Some("order.synced"),
+    )
+  let routes = [
+    transform_route("to-erp", ["erp"], Some(renamed)),
+    transform_route("to-audit", ["audit"], None),
+  ]
+  let original = shop_event(shop_data())
+  let assert Ok(plans) = route.plan_deliveries(routes, original)
+  assert list.map(plans, fn(plan) { plan.destination }) == ["erp", "audit"]
+  let assert [erp, audit] = plans
+  let assert Some(erp_body) = erp.payload
+  assert audit.payload == None
+
+  let assert Ok(parsed) = event.parse_json(erp_body)
+  assert event.get_path(parsed, "type") == Ok(event.String("order.synced"))
+  assert event.get_path(parsed, "data.order_id") == Ok(event.String("A-1"))
+  assert event.get_path(parsed, "data.orderNo") == Error(Nil)
+  assert event.get_path(parsed, "metadata.x-keep") == Ok(event.String("yes"))
+  assert event.get_path(parsed, "id") == Ok(event.String("evt-plan"))
+
+  // 元 Event は変換されない
+  assert event.get_path(original.data, "orderNo") == Ok(event.String("A-1"))
+  assert event.get_path(original.data, "order_id") == Error(Nil)
+  assert original.event_type == "order.created"
+}
+
+pub fn plan_deliveries_dedups_same_output_and_rejects_conflict_test() {
+  let rule_a =
+    transform.Transform(..transform.empty(), rename: [#("orderNo", "order_id")])
+  let same = [
+    transform_route("r1", ["shared"], Some(rule_a)),
+    transform_route("r2", ["shared"], Some(rule_a)),
+  ]
+  let assert Ok(plans) = route.plan_deliveries(same, shop_event(shop_data()))
+  assert list.length(plans) == 1
+  let assert [plan] = plans
+  assert plan.destination == "shared"
+  let assert Some(_) = plan.payload
+
+  let rule_b =
+    transform.Transform(..transform.empty(), rename: [
+      #("orderNo", "order_id_2"),
+    ])
+  let conflict = [
+    transform_route("r1", ["shared"], Some(rule_a)),
+    transform_route("r2", ["shared"], Some(rule_b)),
+  ]
+  let assert Error(route.TransformConflict("shared")) =
+    route.plan_deliveries(conflict, shop_event(shop_data()))
+  assert string.contains(
+    route.plan_error_message(route.TransformConflict("shared")),
+    "conflicting transforms for destination shared",
+  )
+
+  // 変換結果が元 Envelope と同一(欠損 path の map)なら transform なしと統合できる
+  let noop =
+    transform.Transform(..transform.empty(), map: [#("missing", "target")])
+  let equivalent = [
+    transform_route("r1", ["shared"], Some(noop)),
+    transform_route("r2", ["shared"], None),
+  ]
+  let assert Ok([merged]) =
+    route.plan_deliveries(equivalent, shop_event(shop_data()))
+  assert merged.payload == None
+}
+
+pub fn plan_deliveries_transform_failure_is_error_test() {
+  let rule = transform.Transform(..transform.empty(), drop: ["x"])
+  let routes = [
+    transform_route("broken", ["erp"], Some(rule)),
+    transform_route("ok", ["audit"], None),
+  ]
+  let array_event = shop_event(event.Array([]))
+  let assert Error(route.TransformFailed("broken", transform.DataNotObject)) =
+    route.plan_deliveries(routes, array_event)
+  assert string.contains(
+    route.plan_error_message(route.TransformFailed(
+      "broken",
+      transform.DataNotObject,
+    )),
+    "route broken transform failed: transform requires event data to be a JSON object",
+  )
+}
+
+pub fn plan_deliveries_no_match_returns_empty_test() {
+  let routes = [transform_route("to-erp", ["erp"], None)]
+  let event =
+    event.Event(
+      id: "e2",
+      source: "other",
+      event_type: "order.created",
+      timestamp: "t",
+      data: event.Object(dict.new()),
+      metadata: dict.new(),
+    )
+  assert route.plan_deliveries(routes, event) == Ok([])
 }

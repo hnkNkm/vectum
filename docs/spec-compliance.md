@@ -48,6 +48,7 @@
 - Read-only 運用 CLI(`status` / `events list|show` / `deliveries list|show`)。SQLite を `mode=ro` で開き migrate せず SELECT のみで状態を変えない。`--limit` 既定 50・上限 1000。存在しない ID は非 0 終了(#31,#82)
 - Basic Replay を実装: `vectum events replay <event-id>` は保存済み Event を新しい Event ID / 時刻で clone し、metadata.replayed_from に元 Event ID を記録して現行の routes を再評価した pending Delivery を元 Event / Delivery を変更せず追加する。元 source 不在・一致 destination 0 件・保存 Event の decode 不能は書き込み前にエラー終了する。replay は非冪等で重複可能性がある(at-least-once)(#32)
 - 自動 retention と手動 prune を実装: `[retention]` の保持日数(0 は無期限保持)を過ぎた terminal な Delivery(`succeeded` / `dead_letter`)と孤児 Event を削除する。dispatcher は起動後の最初の tick で 1 回、以降 1 時間に最大 1 回、有界バッチに分割して自動実行する。手動の `vectum prune [--dry-run]` は同一トランザクションで削除する。`pending` / `delivering` / `retry_scheduled` は対象外(#30,#80)
+- 宣言的 Event Transformation を実装: `[routes.transform]` で rename / map / select / drop / set(静的値)/ event type mapping を設定できる。任意コード実行はなし。変換は Routing Core の純関数で Event `data` と Envelope `type` にのみ適用し、元 Event は SQLite の `events` に保持、変換後 outbound Envelope JSON は Delivery ごとに `deliveries.payload` へ snapshot 保存する(既存 DB は migrate で nullable 列を追加)。フィルタは変換前 Event で評価。同一 destination に複数 route がマッチする場合は変換後 Envelope が同一なら重複排除、異なる場合は `422` で拒否。設定不正は起動時 / validate で失敗、実行時変換失敗・destination 衝突は永続化前に `422` で拒否して `event_rejected` / `events_rejected_total` で観測する。`events replay` も現行 transform を再評価し、失敗時は書き込み前にエラー終了する(#35)
 - オフライン起動（Destination が Internet 上ならその通信のみ必要）
 - HTTPS Destination は httpc TLS。Ingress TLS は reverse proxy 前提
 
@@ -64,7 +65,7 @@
 
 ## 正しく対象外にしているもの
 
-Web UI、MQTT / NATS / SQS / Kafka / WebSocket、クラスタ、exactly-once、ホットリロード、Transform Engine。
+Web UI、MQTT / NATS / SQS / Kafka / WebSocket、クラスタ、exactly-once、ホットリロード、任意コード実行型の Transform Engine(宣言的な field mapping は #35 で実装済み)。
 
 ## 次に埋めるなら
 

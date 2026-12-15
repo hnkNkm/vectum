@@ -19,6 +19,7 @@
 - Read-only 運用 CLI(`status` / `events list|show` / `deliveries list|show`、#31)
 - Basic Replay(保存済み Event 1 件の clone / 現行ルート再評価、`vectum events replay`、#32)
 - 自動 retention と `vectum prune`(`[retention]`、#30)
+- 宣言的 Event Transformation(`[routes.transform]`: rename / map / select / drop / set / event type mapping、#35)
 - Metrics
 
 充足の細部は [spec-compliance.md](./spec-compliance.md)。
@@ -28,7 +29,6 @@
 - MQTT Adapter
 - NATS Adapter
 - より詳しい CLI 参照
-- Event transformation
 - Configuration hot reload
 
 ## v0.3 候補
@@ -40,17 +40,24 @@
 - 範囲指定 Replay(`--source` / `--since` / `--until` 等、Basic Replay の拡張)
 - HA Design Exploration
 
-## Event Transformation
+## Event Transformation (#35)
 
-v0.1 では大規模な Transform Engine は実装しない。将来は外部 Event Format を共通 Event Model へ正規化する Adapter Layer を置く。任意スクリプトではなく、宣言的な field mapping を優先する。
+宣言的な Event Transformation は #35 で実装済み。任意コード実行や JavaScript / Lua runtime は導入せず、route ごとの `[routes.transform]` で次を設定できる:
 
-```toml
-[transform]
-event_type_from = "event"
-map."orderNo" = "order_id"
-```
+- `rename`: dotted path の値を別 path へ移動
+- `map`: dotted path の値を別 path へコピー
+- `select` / `drop`: field の選択・削除
+- `set`: 静的な値の追加・上書き
+- `type`: 送信 Envelope の event type 差し替え
 
-詳細は v0.2 以降で定義する。
+変換は Event `data` と Envelope `type` のみに適用し、元 Event は SQLite に保持する。変換後 body は Delivery ごとに `deliveries.payload` へ snapshot 保存する。変換失敗・同一 destination への異なる変換結果の衝突は受理時に `422` で拒否する。スキーマ・意味論は [configuration.md](./configuration.md) / [routing.md](./routing.md) / [event-model.md](./event-model.md) を参照。
+
+将来的な候補(未実装):
+
+- destination ごとに異なる transform の指定(`route.plan_deliveries` が destination 単位の結果を返す構造に済み)
+- metadata の変換
+- 複数 event type の mapping table
+- Adapter Layer での外部 Event Format 正規化
 
 ## v0.1 対象外
 

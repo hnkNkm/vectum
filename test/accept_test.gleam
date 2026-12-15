@@ -1,6 +1,6 @@
 import gleam/dict
 import gleam/list
-import gleam/option.{None}
+import gleam/option.{None, Some}
 import gleam/string
 import vectum/accept
 import vectum/config
@@ -94,7 +94,7 @@ pub fn hmac_failure_is_401_test() {
 
 pub fn github_push_is_accepted_and_routed_test() {
   let body = "{\"ok\":true}"
-  let assert Ok(accept.Accepted(event:, destinations:)) =
+  let assert Ok(accept.Accepted(event:, deliveries:)) =
     accept.normalize(
       cfg(),
       "github",
@@ -110,7 +110,8 @@ pub fn github_push_is_accepted_and_routed_test() {
     )
   assert event.id == "id-1"
   assert event.event_type == "push"
-  assert destinations == ["audit"]
+  assert list.map(deliveries, fn(item) { item.destination }) == ["audit"]
+  assert list.map(deliveries, fn(item) { item.payload }) == [None]
   assert dict.get(event.metadata, "x-github-delivery") == Ok("abc")
   assert dict.get(event.metadata, "x-hub-signature-256") == Error(Nil)
 }
@@ -186,7 +187,7 @@ fn bearer_cfg() -> config.Config {
 }
 
 pub fn bearer_valid_token_is_accepted_test() {
-  let assert Ok(accept.Accepted(event:, destinations:)) =
+  let assert Ok(accept.Accepted(event:, deliveries:)) =
     accept.normalize(
       bearer_cfg(),
       "tok",
@@ -197,7 +198,7 @@ pub fn bearer_valid_token_is_accepted_test() {
       "id",
     )
   assert event.event_type == "ping"
-  assert destinations == ["audit"]
+  assert list.map(deliveries, fn(item) { item.destination }) == ["audit"]
   // Authorization は設定の有無にかかわらず Metadata に載らない。
   assert dict.get(event.metadata, "authorization") == Error(Nil)
   assert dict.get(event.metadata, "Authorization") == Error(Nil)
@@ -399,4 +400,211 @@ pub fn bearer_token_does_not_leak_into_logs_or_event_test() {
   assert string.contains(rejected_logs, "event_rejected")
   assert !string.contains(rejected_logs, bearer_token)
   assert !string.contains(rejected_logs, "wrong-LEAKMARK-token")
+}
+
+// ---- #35: Event Transformation ----
+
+const transform_toml = "
+[[sources]]
+name = \"shop\"
+type_from_json = \"type\"
+
+[[destinations]]
+name = \"erp\"
+url = \"http://127.0.0.1:9/erp\"
+
+[[destinations]]
+name = \"audit\"
+url = \"http://127.0.0.1:9/audit\"
+
+[[routes]]
+name = \"order-erp\"
+source = \"shop\"
+event = \"order.created\"
+destinations = [\"erp\"]
+
+[routes.transform]
+rename.\"orderNo\" = \"order_id\"
+type = \"order.synced\"
+
+[[routes]]
+name = \"order-audit\"
+source = \"shop\"
+event = \"order.created\"
+destinations = [\"audit\"]
+"
+
+fn transform_cfg() -> config.Config {
+  let assert Ok(parsed) =
+    config.parse_with(transform_toml, fn(_) { Error(Nil) })
+  parsed
+}
+
+pub fn transform_is_applied_per_delivery_and_original_event_is_kept_test() {
+  let assert Ok(accept.Accepted(event:, deliveries:)) =
+    accept.normalize(
+      transform_cfg(),
+      "shop",
+      "application/json",
+      [],
+      "{\"type\":\"order.created\",\"orderNo\":\"A-1\"}",
+      "t",
+      "evt-transform",
+    )
+  assert list.map(deliveries, fn(item) { item.destination }) == ["erp", "audit"]
+  let assert [erp, audit] = deliveries
+  assert audit.payload == None
+  let assert Some(erp_body) = erp.payload
+  let assert Ok(parsed) = event.parse_json(erp_body)
+  assert event.get_path(parsed, "type") == Ok(event.String("order.synced"))
+  assert event.get_path(parsed, "data.order_id") == Ok(event.String("A-1"))
+  assert event.get_path(parsed, "data.orderNo") == Error(Nil)
+
+  // 受理 Event 自体は変換前のまま(元 Event として SQLite に保存される)
+  assert event.event_type == "order.created"
+  assert event.get_path(event.data, "orderNo") == Ok(event.String("A-1"))
+  assert event.get_path(event.data, "order_id") == Error(Nil)
+}
+
+pub fn transform_failure_is_rejected_422_and_observed_test() {
+  let toml =
+    "
+[[sources]]
+name = \"s\"
+type_fixed = \"ping\"
+
+[[destinations]]
+name = \"out\"
+url = \"http://127.0.0.1:9/events\"
+
+[[routes]]
+name = \"r\"
+source = \"s\"
+event = \"ping\"
+destinations = [\"out\"]
+
+[routes.transform]
+drop = [\"x\"]
+"
+  let assert Ok(parsed) = config.parse_with(toml, fn(_) { Error(Nil) })
+  let assert Error(accept.Reject(422, reason)) =
+    accept.normalize(parsed, "s", "application/json", [], "[1]", "t", "evt-bad")
+  assert string.contains(reason, "route r transform failed")
+
+  let assert Ok(store) = storage.start(":memory:")
+  let assert Ok(m) = metrics.start()
+  let logs =
+    capture_output(fn() {
+      let response =
+        ingress.persist_admitted(
+          parsed,
+          store,
+          m,
+          "s",
+          "application/json",
+          [],
+          "[1]",
+        )
+      assert response.status == 422
+      Nil
+    })
+  assert string.contains(logs, "event_rejected")
+  assert string.contains(logs, "422")
+  let assert Ok(events) = storage.call_list_events(store, None, None, 10)
+  assert events == []
+  let assert Ok(snap) = metrics.snapshot(m)
+  assert snap.events_rejected == 1
+  assert snap.events_received == 0
+}
+
+pub fn conflicting_transforms_for_same_destination_are_rejected_test() {
+  let toml =
+    "
+[[sources]]
+name = \"s\"
+type_from_json = \"type\"
+
+[[destinations]]
+name = \"out\"
+url = \"http://127.0.0.1:9/events\"
+
+[[routes]]
+name = \"r1\"
+source = \"s\"
+event = \"ping\"
+destinations = [\"out\"]
+
+[routes.transform]
+rename.\"a\" = \"x\"
+
+[[routes]]
+name = \"r2\"
+source = \"s\"
+event = \"ping\"
+destinations = [\"out\"]
+
+[routes.transform]
+rename.\"a\" = \"y\"
+"
+  let assert Ok(parsed) = config.parse_with(toml, fn(_) { Error(Nil) })
+  let assert Error(accept.Reject(422, reason)) =
+    accept.normalize(
+      parsed,
+      "s",
+      "application/json",
+      [],
+      "{\"type\":\"ping\",\"a\":\"1\"}",
+      "t",
+      "evt-conflict",
+    )
+  assert reason == "conflicting transforms for destination out"
+}
+
+pub fn identical_transforms_for_same_destination_are_deduped_test() {
+  let toml =
+    "
+[[sources]]
+name = \"s\"
+type_from_json = \"type\"
+
+[[destinations]]
+name = \"out\"
+url = \"http://127.0.0.1:9/events\"
+
+[[routes]]
+name = \"r1\"
+source = \"s\"
+event = \"ping\"
+destinations = [\"out\"]
+
+[routes.transform]
+rename.\"a\" = \"x\"
+
+[[routes]]
+name = \"r2\"
+source = \"s\"
+event = \"ping\"
+destinations = [\"out\"]
+
+[routes.transform]
+rename.\"a\" = \"x\"
+"
+  let assert Ok(parsed) = config.parse_with(toml, fn(_) { Error(Nil) })
+  let assert Ok(accept.Accepted(event: _, deliveries:)) =
+    accept.normalize(
+      parsed,
+      "s",
+      "application/json",
+      [],
+      "{\"type\":\"ping\",\"a\":\"1\"}",
+      "t",
+      "evt-same",
+    )
+  assert list.length(deliveries) == 1
+  let assert [plan] = deliveries
+  assert plan.destination == "out"
+  let assert Some(body) = plan.payload
+  let assert Ok(value) = event.parse_json(body)
+  assert event.get_path(value, "data.x") == Ok(event.String("1"))
+  assert event.get_path(value, "data.a") == Error(Nil)
 }

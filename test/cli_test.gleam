@@ -54,6 +54,7 @@ pub fn format_dead_table_test() {
       last_error: Some("timeout"),
       created_at: 1,
       updated_at: 1,
+      payload: None,
     )
   let text = cli.format_dead([row])
   assert string.contains(text, "d1")
@@ -274,6 +275,7 @@ fn sample_delivery(id: String) {
     last_error: Some("timeout"),
     created_at: 1000,
     updated_at: 4000,
+    payload: None,
   )
 }
 

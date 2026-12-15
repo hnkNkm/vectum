@@ -6,6 +6,7 @@ import vectum/config
 import vectum/event
 import vectum/filter
 import vectum/storage
+import vectum/transform
 
 const valid = "
 [server]
@@ -1452,4 +1453,221 @@ future_option = true
 "
   let assert Ok(#(_path, retention)) = config.parse_retention(toml)
   assert retention.succeeded_days == 1
+}
+
+// --- #35: [routes.transform] ---
+
+fn transform_toml(body: String) -> String {
+  "
+[[sources]]
+name = \"shop\"
+type_fixed = \"order.created\"
+
+[[destinations]]
+name = \"erp\"
+url = \"http://127.0.0.1:9000/events\"
+
+[[routes]]
+name = \"order\"
+source = \"shop\"
+event = \"order.created\"
+destinations = [\"erp\"]
+
+" <> body
+}
+
+pub fn transform_decodes_all_operations_without_warnings_test() {
+  let toml =
+    transform_toml(
+      "
+[routes.transform]
+rename.\"orderNo\" = \"order_id\"
+map.\"customer.email\" = \"contact.email\"
+select = [\"orderNo\", \"customer\"]
+drop = [\"internal.debug\"]
+set.\"channel\" = \"erp\"
+set.\"priority\" = 1
+set.\"ratio\" = 1.5
+set.\"enabled\" = true
+set.\"tags\" = [\"a\", \"b\"]
+set.\"extra\" = { flag = true, nested = { n = 2 } }
+type = \"order.synced\"
+",
+    )
+  let assert Ok(parsed) = config.parse_with(toml, getenv)
+  let assert [route] = parsed.routes
+  let assert Some(rule) = route.transform
+  assert rule.rename == [#("orderNo", "order_id")]
+  assert rule.map == [#("customer.email", "contact.email")]
+  assert rule.select == Some(["orderNo", "customer"])
+  assert rule.drop == ["internal.debug"]
+  assert rule.event_type == Some("order.synced")
+  let assert Ok(#("channel", channel)) =
+    list.find(rule.set, fn(entry) { entry.0 == "channel" })
+  assert channel == event.String("erp")
+  let assert Ok(#("priority", priority)) =
+    list.find(rule.set, fn(entry) { entry.0 == "priority" })
+  assert priority == event.Int(1)
+  let assert Ok(#("ratio", ratio)) =
+    list.find(rule.set, fn(entry) { entry.0 == "ratio" })
+  assert ratio == event.Float(1.5)
+  let assert Ok(#("enabled", enabled)) =
+    list.find(rule.set, fn(entry) { entry.0 == "enabled" })
+  assert enabled == event.Bool(True)
+  let assert Ok(#("tags", tags)) =
+    list.find(rule.set, fn(entry) { entry.0 == "tags" })
+  assert tags == event.Array([event.String("a"), event.String("b")])
+  let assert Ok(#("extra", extra)) =
+    list.find(rule.set, fn(entry) { entry.0 == "extra" })
+  assert event.equal(
+    extra,
+    event.Object(
+      dict.from_list([
+        #("flag", event.Bool(True)),
+        #("nested", event.Object(dict.from_list([#("n", event.Int(2))]))),
+      ]),
+    ),
+  )
+  assert parsed.warnings == []
+}
+
+pub fn transform_unknown_key_is_error_test() {
+  let toml =
+    transform_toml(
+      "
+[routes.transform]
+bogus = 1
+",
+    )
+  let assert Error(config.ConfigError(messages)) =
+    config.parse_with(toml, getenv)
+  assert list.any(messages, fn(message) {
+    string.contains(message, "route order transform: unknown key bogus")
+  })
+}
+
+pub fn transform_bad_types_are_rejected_test() {
+  let cases = [
+    #("map = \"x\"\n", "route order transform: map must be a table"),
+    #("map.\"a\" = 1\n", "route order transform: map.\"a\" must be a string"),
+    #(
+      "rename.\"a\" = true\n",
+      "route order transform: rename.\"a\" must be a string",
+    ),
+    #(
+      "drop = \"a\"\n",
+      "route order transform: drop must be an array of strings",
+    ),
+    #(
+      "select = 1\n",
+      "route order transform: select must be an array of strings",
+    ),
+    #("set = \"x\"\n", "route order transform: set must be a table"),
+    #(
+      "set.\"when\" = 2026-01-01\n",
+      "route order transform: set.when has an unsupported value type",
+    ),
+    #("type = 1\n", "route order transform: type must be a string"),
+  ]
+  list.each(cases, fn(entry) {
+    let toml = transform_toml("[routes.transform]\n" <> entry.0)
+    let assert Error(config.ConfigError(messages)) =
+      config.parse_with(toml, getenv)
+    assert list.any(messages, fn(message) { string.contains(message, entry.1) })
+  })
+
+  let not_table = transform_toml("transform = \"x\"\n")
+  let assert Error(config.ConfigError(messages)) =
+    config.parse_with(not_table, getenv)
+  assert list.any(messages, fn(message) {
+    string.contains(message, "route order transform must be a table")
+  })
+}
+
+pub fn transform_invalid_paths_and_conflicts_are_rejected_test() {
+  let invalid_path =
+    transform_toml(
+      "
+[routes.transform]
+rename.\"a..b\" = \"c\"
+",
+    )
+  let assert Error(config.ConfigError(messages)) =
+    config.parse_with(invalid_path, getenv)
+  assert list.any(messages, fn(message) {
+    string.contains(message, "is not a valid dotted path")
+  })
+
+  let conflict =
+    transform_toml(
+      "
+[routes.transform]
+rename.\"orderNo\" = \"x\"
+map.\"customer.id\" = \"x\"
+",
+    )
+  let assert Error(config.ConfigError(messages)) =
+    config.parse_with(conflict, getenv)
+  assert list.any(messages, fn(message) {
+    string.contains(message, "conflicting write targets \"x\"")
+  })
+
+  let source_conflict =
+    transform_toml(
+      "
+[routes.transform]
+rename.\"a\" = \"a.b\"
+",
+    )
+  let assert Error(config.ConfigError(messages)) =
+    config.parse_with(source_conflict, getenv)
+  assert list.any(messages, fn(message) {
+    string.contains(message, "conflicts with source \"a\"")
+  })
+
+  let bad_type =
+    transform_toml(
+      "
+[routes.transform]
+type = \"*\"
+",
+    )
+  let assert Error(config.ConfigError(messages)) =
+    config.parse_with(bad_type, getenv)
+  assert list.any(messages, fn(message) {
+    string.contains(message, "type must not be \"*\"")
+  })
+}
+
+pub fn replay_config_decodes_and_validates_transform_test() {
+  let toml =
+    transform_toml(
+      "
+[routes.transform]
+rename.\"orderNo\" = \"order_id\"
+",
+    )
+  let assert Ok(replay_cfg) = config.parse_replay(toml)
+  let assert [route] = replay_cfg.routes
+  assert route.transform
+    == Some(transform.Transform(
+      rename: [#("orderNo", "order_id")],
+      map: [],
+      select: None,
+      drop: [],
+      set: [],
+      event_type: None,
+    ))
+
+  let invalid =
+    transform_toml(
+      "
+[routes.transform]
+drop = [\"a..b\"]
+",
+    )
+  let assert Error(config.ConfigError(messages)) = config.parse_replay(invalid)
+  assert list.any(messages, fn(message) {
+    string.contains(message, "is not a valid dotted path")
+  })
 }

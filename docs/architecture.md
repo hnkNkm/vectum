@@ -68,7 +68,8 @@ Destination 単位の Supervisor ではなく、共有 worker pool + SQLite clai
 | モジュール | 責務 |
 | --- | --- |
 | `event` / `id` / `clock` | Envelope、UUID v7、時刻 |
-| `filter` / `route` | フィルタ AST とルーティング |
+| `filter` / `route` | フィルタ AST、ルーティング、transform 込みの destination 計画 |
+| `transform` | 宣言的な Event Transformation の検証・適用(純関数、#35) |
 | `config` | TOML パースと検証 |
 | `hmac` / `retry` | 署名と backoff |
 | `storage` | SQLite と Delivery 状態 |
@@ -80,4 +81,6 @@ Destination 単位の Supervisor ではなく、共有 worker pool + SQLite clai
 | `registry` / `supervisor` | actor 参照の共有と監視木 |
 | `cli` / `app` | CLI と起動 |
 
-Basic Replay は HTTP Ingress を経由せず、`storage` から保存済み Event を読み出して `route.select_destinations` で現行ルールを再評価し、`storage.accept` と同じトランザクションで新しい Event と pending Delivery を書き込む。元の Event / Delivery は変更しない。
+Basic Replay は HTTP Ingress を経由せず、`storage` から保存済み Event を読み出して `route.plan_deliveries` で現行ルール(フィルタ・condition・transform)を再評価し、`storage.accept` と同じトランザクションで新しい Event と pending Delivery を書き込む。元の Event / Delivery は変更しない。
+
+Event Transformation(#35) は `transform` の純関数と `route.plan_deliveries` で構成し、Transport Adapter に依存させない。受理時(HTTP Ingress なら `accept.normalize`)に route ごとの変換を適用して destination ごとの outbound Envelope JSON を作り、`storage.accept_with_payloads` が元 Event と一緒に `deliveries.payload` へ保存する。Dispatcher は保存済み payload(無ければ元 Event から構築)を HTTP 送信するだけで、変換ロジックを Transport 側に持たない。変換失敗や destination 衝突は受理前に `422` で拒否される。

@@ -33,6 +33,9 @@ pub type Delivery {
     last_error: Option(String),
     created_at: Int,
     updated_at: Int,
+    /// #35: transform 済みの outbound Envelope JSON。None は保存 Event から
+    /// そのまま組み立てる(既存行・transform なし)。
+    payload: Option(String),
   )
 }
 
@@ -62,6 +65,7 @@ pub type Message {
     reply: Subject(Result(List(Delivery), sqlight.Error)),
     event: Event,
     destinations: List(String),
+    payloads: List(Option(String)),
     now_ms: Int,
     delivery_ids: List(String),
   )
@@ -173,6 +177,7 @@ create table if not exists deliveries (
   last_error text,
   created_at integer not null,
   updated_at integer not null,
+  payload text,
   unique(event_id, destination)
 );
 
@@ -295,7 +300,31 @@ pub fn open_and_recover(path: String, now_ms: Int) -> Result(Int, String) {
 }
 
 pub fn migrate(conn: sqlight.Connection) -> Result(Nil, sqlight.Error) {
-  sqlight.exec(schema, conn)
+  use _ <- result.try(sqlight.exec(schema, conn))
+  ensure_delivery_payload_column(conn)
+}
+
+/// #35: 既存 DB の deliveries に payload 列を後方互換で追加する。
+/// 新規 DB は schema で作成済みなので何もしない。
+fn ensure_delivery_payload_column(
+  conn: sqlight.Connection,
+) -> Result(Nil, sqlight.Error) {
+  use columns <- result.try(
+    sqlight.query(
+      "pragma table_info(deliveries)",
+      on: conn,
+      with: [],
+      expecting: {
+        use name <- decode.field(1, decode.string)
+        decode.success(name)
+      },
+    ),
+  )
+  case list.contains(columns, "payload") {
+    True -> Ok(Nil)
+    False ->
+      sqlight.exec("alter table deliveries add column payload text", conn)
+  }
 }
 
 pub fn recover(
@@ -319,7 +348,30 @@ pub fn accept(
   now_ms: Int,
   delivery_ids: List(String),
 ) -> Result(List(Delivery), sqlight.Error) {
-  let unique = unique_keep_order(destinations)
+  accept_with_payloads(
+    conn,
+    event,
+    destinations,
+    list.map(destinations, fn(_) { None }),
+    now_ms,
+    delivery_ids,
+  )
+}
+
+/// #35: destination ごとに変換済み payload を持たせて受理する。
+/// `payloads` は `destinations` と同じ長さ・位置対応。None は Event から
+/// そのまま Envelope を組み立てることを意味する。
+pub fn accept_with_payloads(
+  conn: sqlight.Connection,
+  event: Event,
+  destinations: List(String),
+  payloads: List(Option(String)),
+  now_ms: Int,
+  delivery_ids: List(String),
+) -> Result(List(Delivery), sqlight.Error) {
+  use unique <- result.try(
+    prepare_deliveries(destinations, payloads, dict.new(), []),
+  )
   use _ <- result.try(sqlight.exec("begin immediate", conn))
   let result = insert_accepted(conn, event, unique, now_ms, delivery_ids)
   case result {
@@ -339,10 +391,39 @@ pub fn accept(
   }
 }
 
+/// 同一 destination は最初の 1 件だけを残す。payload も位置対応で一緒に畳む。
+fn prepare_deliveries(
+  destinations: List(String),
+  payloads: List(Option(String)),
+  seen: Dict(String, Bool),
+  acc: List(#(String, Option(String))),
+) -> Result(List(#(String, Option(String))), sqlight.Error) {
+  case destinations, payloads {
+    [], _ -> Ok(list.reverse(acc))
+    [_dest, ..], [] ->
+      Error(sqlight.SqlightError(
+        sqlight.Misuse,
+        "payloads shorter than destinations",
+        -1,
+      ))
+    [destination, ..rest_dest], [payload, ..rest_payload] ->
+      case dict.has_key(seen, destination) {
+        True -> prepare_deliveries(rest_dest, rest_payload, seen, acc)
+        False ->
+          prepare_deliveries(
+            rest_dest,
+            rest_payload,
+            dict.insert(seen, destination, True),
+            [#(destination, payload), ..acc],
+          )
+      }
+  }
+}
+
 fn insert_accepted(
   conn: sqlight.Connection,
   event: Event,
-  destinations: List(String),
+  deliveries: List(#(String, Option(String))),
   now_ms: Int,
   delivery_ids: List(String),
 ) -> Result(List(Delivery), sqlight.Error) {
@@ -362,10 +443,10 @@ fn insert_accepted(
     expecting: decode.success(Nil),
   ))
 
-  use ids <- result.try(pad_ids(delivery_ids, list.length(destinations)))
-  list.zip(destinations, ids)
+  use ids <- result.try(pad_ids(delivery_ids, list.length(deliveries)))
+  list.zip(deliveries, ids)
   |> list.try_map(fn(pair) {
-    let #(destination, delivery_id) = pair
+    let #(#(destination, payload), delivery_id) = pair
     let delivery =
       Delivery(
         id: delivery_id,
@@ -378,12 +459,13 @@ fn insert_accepted(
         last_error: None,
         created_at: now_ms,
         updated_at: now_ms,
+        payload:,
       )
     use _ <- result.try(sqlight.query(
       "insert into deliveries (
          id, event_id, destination, status, attempts,
-         next_attempt_at, last_attempt_at, last_error, created_at, updated_at
-       ) values (?, ?, ?, 'pending', 0, ?, null, null, ?, ?)",
+         next_attempt_at, last_attempt_at, last_error, created_at, updated_at, payload
+       ) values (?, ?, ?, 'pending', 0, ?, null, null, ?, ?, ?)",
       on: conn,
       with: [
         sqlight.text(delivery.id),
@@ -392,23 +474,12 @@ fn insert_accepted(
         sqlight.int(now_ms),
         sqlight.int(now_ms),
         sqlight.int(now_ms),
+        sqlight.nullable(sqlight.text, payload),
       ],
       expecting: decode.success(Nil),
     ))
     Ok(delivery)
   })
-}
-
-fn unique_keep_order(names: List(String)) -> List(String) {
-  let #(_seen, unique) =
-    list.fold(names, #(dict.new(), []), fn(acc, name) {
-      let #(seen, out) = acc
-      case dict.has_key(seen, name) {
-        True -> acc
-        False -> #(dict.insert(seen, name, True), list.append(out, [name]))
-      }
-    })
-  unique
 }
 
 fn pad_ids(
@@ -463,10 +534,10 @@ pub fn claim_due(
        limit ?
      )
      returning id, event_id, destination, status, attempts, next_attempt_at,
-            last_attempt_at, last_error, created_at, updated_at",
+            last_attempt_at, last_error, created_at, updated_at, payload",
     on: conn,
     with: [sqlight.int(now_ms), sqlight.int(now_ms), sqlight.int(limit)],
-    expecting: delivery_decoder(),
+    expecting: delivery_with_payload_decoder(),
   )
 }
 
@@ -1039,8 +1110,26 @@ pub fn call_accept(
   now_ms: Int,
   delivery_ids: List(String),
 ) -> Result(List(Delivery), sqlight.Error) {
+  call_accept_with_payloads(
+    store,
+    event,
+    destinations,
+    list.map(destinations, fn(_) { None }),
+    now_ms,
+    delivery_ids,
+  )
+}
+
+pub fn call_accept_with_payloads(
+  store: Store,
+  event: Event,
+  destinations: List(String),
+  payloads: List(Option(String)),
+  now_ms: Int,
+  delivery_ids: List(String),
+) -> Result(List(Delivery), sqlight.Error) {
   try_call(store.subject, 5000, fn(reply) {
-    Accept(reply:, event:, destinations:, now_ms:, delivery_ids:)
+    Accept(reply:, event:, destinations:, payloads:, now_ms:, delivery_ids:)
   })
 }
 
@@ -1171,10 +1260,17 @@ fn handle(
   message: Message,
 ) -> actor.Next(sqlight.Connection, Message) {
   case message {
-    Accept(reply:, event:, destinations:, now_ms:, delivery_ids:) ->
+    Accept(reply:, event:, destinations:, payloads:, now_ms:, delivery_ids:) ->
       process.send(
         reply,
-        accept(conn, event, destinations, now_ms, delivery_ids),
+        accept_with_payloads(
+          conn,
+          event,
+          destinations,
+          payloads,
+          now_ms,
+          delivery_ids,
+        ),
       )
     GetEvent(reply:, id:) -> process.send(reply, get_event(conn, id))
     ClaimDue(reply:, now_ms:, limit:) ->
@@ -1279,6 +1375,35 @@ fn delivery_decoder() -> decode.Decoder(Delivery) {
     last_error:,
     created_at:,
     updated_at:,
+    payload: None,
+  ))
+}
+
+/// claim_due 用。dispatcher は payload 列も読む。
+fn delivery_with_payload_decoder() -> decode.Decoder(Delivery) {
+  use id <- decode.field(0, decode.string)
+  use event_id <- decode.field(1, decode.string)
+  use destination <- decode.field(2, decode.string)
+  use status_raw <- decode.field(3, decode.string)
+  use attempts <- decode.field(4, decode.int)
+  use next_attempt_at <- decode.field(5, decode.int)
+  use last_attempt_at <- decode.field(6, decode.optional(decode.int))
+  use last_error <- decode.field(7, decode.optional(decode.string))
+  use created_at <- decode.field(8, decode.int)
+  use updated_at <- decode.field(9, decode.int)
+  use payload <- decode.field(10, decode.optional(decode.string))
+  decode.success(Delivery(
+    id:,
+    event_id:,
+    destination:,
+    status: parse_status(status_raw),
+    attempts:,
+    next_attempt_at:,
+    last_attempt_at:,
+    last_error:,
+    created_at:,
+    updated_at:,
+    payload:,
   ))
 }
 
