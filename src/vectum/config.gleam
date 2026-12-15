@@ -12,6 +12,7 @@ import vectum/event.{type EventValue}
 import vectum/filter.{type Condition, type ConditionNode, type Filter, Filter}
 import vectum/retry.{type Policy, Policy}
 import vectum/route.{type Route, Route}
+import vectum/storage.{type Retention, Retention}
 
 pub type Config {
   Config(
@@ -22,6 +23,8 @@ pub type Config {
     routes: List(Route),
     delivery: Policy,
     concurrency: Int,
+    /// `[retention]` 設定。日数 0 は無期限保持(既定)。
+    retention: Retention,
     /// 未知キーなど失敗させない非致命的な検出内容。validate / run 時に stderr へ出す。
     warnings: List(String),
   )
@@ -44,6 +47,7 @@ pub type Source {
     type_fixed: Option(String),
     hmac_secret: Option(String),
     hmac_header: String,
+    bearer_token: Option(String),
   )
 }
 
@@ -54,6 +58,7 @@ pub type Destination {
     timeout_ms: Option(Int),
     hmac_secret: Option(String),
     hmac_header: String,
+    bearer_token: Option(String),
   )
 }
 
@@ -152,6 +157,7 @@ fn decode_config(
   let server = decode_server(doc)
   let storage = decode_storage(doc)
   let delivery = decode_delivery(doc)
+  let retention = decode_retention(doc)
   let sources = decode_sources(doc, getenv)
   let destinations = decode_destinations(doc, getenv)
   let routes = decode_routes(doc)
@@ -161,16 +167,27 @@ fn decode_config(
       result_errors(server),
       result_errors(storage),
       result_errors(delivery),
+      result_errors(retention),
       result_errors(sources),
       result_errors(destinations),
       result_errors(routes),
     ])
 
-  case errors, server, storage, delivery, sources, destinations, routes {
+  case
+    errors,
+    server,
+    storage,
+    delivery,
+    retention,
+    sources,
+    destinations,
+    routes
+  {
     [],
       Ok(server),
       Ok(storage),
       Ok(#(policy, concurrency)),
+      Ok(retention),
       Ok(sources),
       Ok(destinations),
       Ok(routes)
@@ -184,6 +201,7 @@ fn decode_config(
           routes:,
           delivery: policy,
           concurrency:,
+          retention:,
           warnings: [],
         )
       case validate(config) {
@@ -191,7 +209,7 @@ fn decode_config(
         messages -> Error(ConfigError(messages))
       }
     }
-    _, _, _, _, _, _, _ -> Error(ConfigError(errors))
+    _, _, _, _, _, _, _, _ -> Error(ConfigError(errors))
   }
 }
 
@@ -244,6 +262,72 @@ fn decode_delivery(
   ))
 }
 
+/// `[retention]` セクション。各キーは日数で、未設定 / 0 は無期限保持。
+/// 負数は誤設定のため拒否する(自動 prune の cutoff 計算を壊すため)。
+fn decode_retention(
+  doc: Dict(String, Toml),
+) -> Result(Retention, List(String)) {
+  use succeeded_days <- result.try(
+    retention_days(doc, ["retention", "succeeded_days"]),
+  )
+  use dead_letter_days <- result.try(
+    retention_days(doc, ["retention", "dead_letter_days"]),
+  )
+  use events_days <- result.try(
+    retention_days(doc, ["retention", "events_days"]),
+  )
+  Ok(Retention(succeeded_days:, dead_letter_days:, events_days:))
+}
+
+fn retention_days(
+  doc: Dict(String, Toml),
+  key: List(String),
+) -> Result(Int, List(String)) {
+  let label = key_label(key)
+  case tom.get_int(doc, key) {
+    Ok(value) if value >= 0 -> Ok(value)
+    Ok(_) -> Error([label <> " must be >= 0"])
+    Error(tom.NotFound(_)) -> Ok(0)
+    Error(tom.WrongType(_, expected, got)) ->
+      Error([label <> " must be " <> expected <> ", got " <> got])
+  }
+}
+
+/// `vectum prune` 用に `[storage] path` と `[retention]` だけ読む。
+/// sources / destinations の secret 検証エラーで操作不能にならないようにする
+/// (load_storage_path と同様)。
+pub fn load_retention(
+  path: String,
+) -> Result(#(String, Retention), ConfigError) {
+  case simplifile.read(path) {
+    Error(error) ->
+      Error(
+        ConfigError([
+          "failed to read config " <> path <> ": " <> string.inspect(error),
+        ]),
+      )
+    Ok(text) -> parse_retention(text)
+  }
+}
+
+pub fn parse_retention(
+  text: String,
+) -> Result(#(String, Retention), ConfigError) {
+  case tom.parse(text) {
+    Error(error) ->
+      Error(ConfigError(["invalid TOML: " <> string.inspect(error)]))
+    Ok(doc) ->
+      case decode_storage(doc), decode_retention(doc) {
+        Ok(storage_config), Ok(retention) ->
+          Ok(#(storage_config.path, retention))
+        Error(storage_messages), Error(retention_messages) ->
+          Error(ConfigError(list.append(storage_messages, retention_messages)))
+        Error(messages), Ok(_) -> Error(ConfigError(messages))
+        Ok(_), Error(messages) -> Error(ConfigError(messages))
+      }
+  }
+}
+
 fn decode_sources(
   doc: Dict(String, Toml),
   getenv: fn(String) -> Result(String, Nil),
@@ -268,7 +352,18 @@ fn decode_source(
     ["hmac_header"],
     default_hmac_source_header,
   ))
-  use hmac_secret <- result.try(resolve_secret(table, name, "source", getenv))
+  use hmac_secret <- result.try(resolve_hmac_secret(
+    table,
+    name,
+    "source",
+    getenv,
+  ))
+  use bearer_token <- result.try(resolve_bearer_token(
+    table,
+    name,
+    "source",
+    getenv,
+  ))
   Ok(Source(
     name:,
     path:,
@@ -277,6 +372,7 @@ fn decode_source(
     type_fixed:,
     hmac_secret:,
     hmac_header:,
+    bearer_token:,
   ))
 }
 
@@ -301,7 +397,13 @@ fn decode_destination(
     ["hmac_header"],
     default_hmac_dest_header,
   ))
-  use hmac_secret <- result.try(resolve_secret(
+  use hmac_secret <- result.try(resolve_hmac_secret(
+    table,
+    name,
+    "destination",
+    getenv,
+  ))
+  use bearer_token <- result.try(resolve_bearer_token(
     table,
     name,
     "destination",
@@ -309,7 +411,14 @@ fn decode_destination(
   ))
   case dest_type {
     "http" ->
-      Ok(HttpDestination(name:, url:, timeout_ms:, hmac_secret:, hmac_header:))
+      Ok(HttpDestination(
+        name:,
+        url:,
+        timeout_ms:,
+        hmac_secret:,
+        hmac_header:,
+        bearer_token:,
+      ))
     other ->
       Error([
         "destination " <> name <> " has unsupported adapter type: " <> other,
@@ -549,14 +658,187 @@ fn toml_value(toml: Toml) -> Result(EventValue, List(String)) {
   }
 }
 
-fn resolve_secret(
+/// `hmac_secret` / `hmac_secret_env` を `resolve_secret_pair` で解決する。
+fn resolve_hmac_secret(
   table: Dict(String, Toml),
   name: String,
   kind: String,
   getenv: fn(String) -> Result(String, Nil),
 ) -> Result(Option(String), List(String)) {
-  use inline <- result.try(opt_string_opt(table, ["hmac_secret"]))
-  use env_name <- result.try(opt_string_opt(table, ["hmac_secret_env"]))
+  resolve_secret_pair(
+    table,
+    name,
+    kind,
+    "hmac_secret",
+    "hmac_secret_env",
+    getenv,
+  )
+}
+
+/// `auth_bearer` / `auth_bearer_env` を解決する。#79: HMAC secret と異なり
+/// 値は RFC 6750 の b64token として検証する。空白・タブ・CR/LF・制御文字を
+/// 含む値は設定エラーにし、エラー文言に値は一切載せない。
+fn resolve_bearer_token(
+  table: Dict(String, Toml),
+  name: String,
+  kind: String,
+  getenv: fn(String) -> Result(String, Nil),
+) -> Result(Option(String), List(String)) {
+  use inline <- result.try(opt_string_opt(table, ["auth_bearer"]))
+  use env_name <- result.try(opt_string_opt(table, ["auth_bearer_env"]))
+  case inline, env_name {
+    Some(_), Some(var) ->
+      Error([
+        kind
+        <> " "
+        <> name
+        <> " sets both auth_bearer and auth_bearer_env ("
+        <> var
+        <> "); use only one",
+      ])
+    _, Some(var) ->
+      case getenv(var) {
+        Ok(value) ->
+          case classify_bearer_token(value) {
+            BearerTokenEmpty ->
+              Error([
+                kind
+                <> " "
+                <> name
+                <> " references empty environment variable "
+                <> var,
+              ])
+            BearerTokenInvalid ->
+              Error([
+                kind
+                <> " "
+                <> name
+                <> " references invalid bearer token in environment variable "
+                <> var
+                <> " (auth_bearer_env must match RFC 6750 b64token: no whitespace or control characters)",
+              ])
+            BearerTokenValid -> Ok(Some(value))
+          }
+        Error(_) ->
+          Error([
+            kind
+            <> " "
+            <> name
+            <> " references missing environment variable "
+            <> var,
+          ])
+      }
+    Some(value), None ->
+      case classify_bearer_token(value) {
+        BearerTokenEmpty ->
+          Error([kind <> " " <> name <> " has empty auth_bearer"])
+        BearerTokenInvalid ->
+          Error([
+            kind
+            <> " "
+            <> name
+            <> " has invalid auth_bearer (must match RFC 6750 b64token: no whitespace or control characters)",
+          ])
+        BearerTokenValid -> Ok(Some(value))
+      }
+    None, None -> Ok(None)
+  }
+}
+
+type BearerTokenCheck {
+  BearerTokenValid
+  BearerTokenEmpty
+  BearerTokenInvalid
+}
+
+fn classify_bearer_token(token: String) -> BearerTokenCheck {
+  case string.trim(token) {
+    "" -> BearerTokenEmpty
+    _ ->
+      case is_b64token(token) {
+        True -> BearerTokenValid
+        False -> BearerTokenInvalid
+      }
+  }
+}
+
+/// RFC 6750 2.1: b64token = 1*( ALPHA / DIGIT / "-" / "." / "_" / "~" /
+/// "+" / "/" ) *"=". 空は不可、`=` padding は base 文字の後ろの末尾のみ。
+fn is_b64token(token: String) -> Bool {
+  let chars = string.to_graphemes(token)
+  case chars {
+    [] -> False
+    _ -> b64token_chars(chars, False, False)
+  }
+}
+
+fn b64token_chars(
+  chars: List(String),
+  seen_base: Bool,
+  in_padding: Bool,
+) -> Bool {
+  case chars {
+    [] -> seen_base
+    [char, ..rest] ->
+      case is_b64token_base(char) {
+        True ->
+          case in_padding {
+            True -> False
+            False -> b64token_chars(rest, True, False)
+          }
+        False ->
+          case char == "=" && seen_base {
+            True -> b64token_chars(rest, seen_base, True)
+            False -> False
+          }
+      }
+  }
+}
+
+fn is_b64token_base(char: String) -> Bool {
+  case string.to_utf_codepoints(char) {
+    [codepoint] -> {
+      let code = string.utf_codepoint_to_int(codepoint)
+      is_ascii_alnum(code)
+      || code == 45
+      // -
+      || code == 46
+      // .
+      || code == 95
+      // _
+      || code == 126
+      // ~
+      || code == 43
+      // +
+      || code == 47
+      // /
+    }
+    _ -> False
+  }
+}
+
+fn is_ascii_alnum(code: Int) -> Bool {
+  code >= 48
+  && code <= 57
+  || code >= 65
+  && code <= 90
+  || code >= 97
+  && code <= 122
+}
+
+/// HMAC secret の inline キーと env 参照キーのペアを解決する。
+/// 併設は意図が曖昧なため拒否、空文字・空白のみの値は無意味なため拒否、
+/// env が指す変数の欠落は設定エラー。エラー文言に値は一切載せない。
+fn resolve_secret_pair(
+  table: Dict(String, Toml),
+  name: String,
+  kind: String,
+  inline_key: String,
+  env_key: String,
+  getenv: fn(String) -> Result(String, Nil),
+) -> Result(Option(String), List(String)) {
+  use inline <- result.try(opt_string_opt(table, [inline_key]))
+  use env_name <- result.try(opt_string_opt(table, [env_key]))
   // inline と env 参照の併設は意図が曖昧なため拒否する。
   // 空文字の secret は検証鍵として無意味なため拒否する。
   case inline, env_name {
@@ -565,7 +847,11 @@ fn resolve_secret(
         kind
         <> " "
         <> name
-        <> " sets both hmac_secret and hmac_secret_env ("
+        <> " sets both "
+        <> inline_key
+        <> " and "
+        <> env_key
+        <> " ("
         <> var
         <> "); use only one",
       ])
@@ -594,7 +880,7 @@ fn resolve_secret(
       }
     Some(value), None ->
       case string.trim(value) {
-        "" -> Error([kind <> " " <> name <> " has empty hmac_secret"])
+        "" -> Error([kind <> " " <> name <> " has empty " <> inline_key])
         _ -> Ok(Some(value))
       }
     None, None -> Ok(None)
@@ -776,7 +1062,8 @@ fn has_whitespace(text: String) -> Bool {
 }
 
 fn validate_destination(destination: Destination) -> List(String) {
-  let HttpDestination(name:, url:, timeout_ms:, hmac_header:, ..) = destination
+  let HttpDestination(name:, url:, timeout_ms:, hmac_header:, bearer_token:, ..) =
+    destination
   let url_errors = case uri.parse(url) {
     Error(_) -> ["destination " <> name <> " has invalid URL"]
     Ok(parsed) ->
@@ -797,7 +1084,24 @@ fn validate_destination(destination: Destination) -> List(String) {
     Some(_) -> ["destination " <> name <> " timeout_ms must be >= 1"]
   }
   let hmac_errors = validate_hmac_header(hmac_header, "destination " <> name)
-  list.append(url_errors, list.append(timeout_errors, hmac_errors))
+  // #79: HMAC と Bearer を併用したとき hmac_header が Authorization だと
+  // Authorization ヘッダが重複するため設定エラーにする(大文字小文字は無視)。
+  let auth_conflict = case bearer_token {
+    Some(_) ->
+      case string.lowercase(hmac_header) == "authorization" {
+        True -> [
+          "destination "
+          <> name
+          <> " hmac_header must not be Authorization when auth_bearer or auth_bearer_env is configured",
+        ]
+        False -> []
+      }
+    None -> []
+  }
+  list.append(
+    url_errors,
+    list.append(timeout_errors, list.append(hmac_errors, auth_conflict)),
+  )
 }
 
 fn validate_route(
@@ -1005,6 +1309,8 @@ const server_keys = ["host", "port", "max_body_bytes"]
 
 const storage_keys = ["path"]
 
+const retention_keys = ["succeeded_days", "dead_letter_days", "events_days"]
+
 const delivery_keys = [
   "max_attempts",
   "initial_backoff_ms",
@@ -1023,6 +1329,8 @@ const source_keys = [
   "hmac_header",
   "hmac_secret",
   "hmac_secret_env",
+  "auth_bearer",
+  "auth_bearer_env",
 ]
 
 const destination_keys = [
@@ -1033,6 +1341,8 @@ const destination_keys = [
   "hmac_header",
   "hmac_secret",
   "hmac_secret_env",
+  "auth_bearer",
+  "auth_bearer_env",
 ]
 
 const route_keys = [
@@ -1052,6 +1362,7 @@ const condition_group_keys = ["op", "filters"]
 const top_level_keys = [
   "server",
   "storage",
+  "retention",
   "delivery",
   "sources",
   "destinations",
@@ -1065,6 +1376,7 @@ fn collect_warnings(doc: Dict(String, Toml)) -> List(String) {
     warn_top_level_keys(doc),
     warn_table_keys(doc, "server", server_keys),
     warn_table_keys(doc, "storage", storage_keys),
+    warn_table_keys(doc, "retention", retention_keys),
     warn_table_keys(doc, "delivery", delivery_keys),
     warn_row_keys(doc, "sources", source_keys, "source"),
     warn_row_keys(doc, "destinations", destination_keys, "destination"),

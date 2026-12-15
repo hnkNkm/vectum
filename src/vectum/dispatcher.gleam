@@ -13,7 +13,9 @@ import vectum/log
 import vectum/metrics.{type Metrics}
 import vectum/registry
 import vectum/shutdown
-import vectum/storage.{type Delivery, type Store}
+import vectum/storage.{
+  type Delivery, type PruneCounts, type Retention, type Store,
+}
 
 /// body を実行し、例外(panic)があっても必ず after を呼んでから返す。
 /// ワーカー枠の解放を panic でも保証するためのガード。
@@ -26,6 +28,13 @@ const poll_interval_ms = 200
 
 /// reap チェック間隔(ミリ秒)。
 const reap_interval_ms = 10_000
+
+/// retention prune の実行間隔(ミリ秒)。1 時間に最大 1 回。
+const retention_interval_ms = 3_600_000
+
+/// 自動 prune の 1 バッチで各区分から削除する最大行数(#80)。
+/// storage actor を長時間占有しないため、少なめのトランザクションに分割する。
+const prune_batch_size = 500
 
 /// delivering が滞留と見なすまでの時間。
 /// Destination の実効タイムアウト(個別指定、無ければ [delivery].timeout_ms)
@@ -45,11 +54,14 @@ type State {
     send: fn(Outgoing) -> SendResult,
     self: Subject(Msg),
     last_reap_ms: Int,
+    last_retention_ms: Int,
+    prune_in_flight: Bool,
   )
 }
 
 pub type Msg {
   Tick
+  PruneFinished
 }
 
 /// Supervisor 配下で dispatcher loop を起動する。
@@ -61,11 +73,17 @@ pub fn start_supervised(
 ) -> Result(actor.Started(Nil), actor.StartError) {
   actor.new_with_initialiser(2000, fn(subject) {
     process.send_after(subject, poll_interval_ms, Tick)
+    let now = clock.now_ms()
     actor.initialised(State(
       config:,
       send:,
       self: subject,
-      last_reap_ms: clock.now_ms(),
+      last_reap_ms: now,
+      // #80: 起動を周期的 prune の 1 間隔前とみなし、最初の tick で
+      // (retention が設定されていれば) 即座に 1 回実行させる。
+      // 1 時間未満で再起動を繰り返しても prune が走る。
+      last_retention_ms: now - retention_interval_ms,
+      prune_in_flight: False,
     ))
     |> actor.returning(Nil)
     |> Ok
@@ -76,6 +94,7 @@ pub fn start_supervised(
 
 fn handle(state: State, message: Msg) -> actor.Next(State, Msg) {
   case message {
+    PruneFinished -> actor.continue(State(..state, prune_in_flight: False))
     Tick -> {
       case registry.get_store_alive(), registry.get_metrics_alive() {
         Ok(store), Ok(metrics) -> {
@@ -88,6 +107,7 @@ fn handle(state: State, message: Msg) -> actor.Next(State, Msg) {
               ])
           }
           let state = reap_if_due(state, store, metrics)
+          let state = prune_if_due(state, store, metrics)
           let _ = process.send_after(state.self, poll_interval_ms, Tick)
           actor.continue(state)
         }
@@ -122,6 +142,127 @@ fn reap_if_due(state: State, store: Store, metrics: Metrics) -> State {
       State(..state, last_reap_ms: now)
     }
   }
+}
+
+/// 自動 prune の実行判定(retention 設定の有無と、前回実行からの経過)。
+/// `last_run_ms` を注入できるため、時間を止めたテストが書ける。
+pub fn prune_due(retention: Retention, now_ms: Int, last_run_ms: Int) -> Bool {
+  storage.retention_enabled(retention)
+  && now_ms - last_run_ms >= retention_interval_ms
+}
+
+/// [retention] が設定されていれば、起動後最初の tick を含め 1 時間に
+/// 最大 1 回 prune を開始する(#80)。実削除は別プロセスが storage actor に
+/// 有界バッチ (`call_prune_batch`) を順次投げるため、dispatcher tick を
+/// ブロックせず、batch 間に accept / claim が割り込める。
+/// shutdown 中は新規 prune を開始しない (実行中バッチは WAL で安全に中断).
+fn prune_if_due(state: State, store: Store, metrics: Metrics) -> State {
+  let now = clock.now_ms()
+  case state.prune_in_flight || shutdown.is_shutting_down() {
+    True -> state
+    False ->
+      case prune_due(state.config.retention, now, state.last_retention_ms) {
+        False -> state
+        True -> {
+          launch_prune(state, store, metrics, now)
+          State(..state, last_retention_ms: now, prune_in_flight: True)
+        }
+      }
+  }
+}
+
+fn launch_prune(
+  state: State,
+  store: Store,
+  metrics: Metrics,
+  now_ms: Int,
+) -> Nil {
+  let retention = state.config.retention
+  let dispatcher = state.self
+  let _ =
+    process.spawn_unlinked(fn() {
+      let completed =
+        run_guarded(
+          fn() {
+            prune_worker(
+              retention,
+              store,
+              metrics,
+              now_ms,
+              storage.PruneCounts(succeeded: 0, dead_letter: 0, events: 0),
+            )
+          },
+          fn() {
+            process.send(dispatcher, PruneFinished)
+            Nil
+          },
+        )
+      case completed {
+        True -> Nil
+        False ->
+          log.error([
+            #("msg", "retention_prune_failed"),
+            #("error", "prune worker panicked"),
+          ])
+      }
+    })
+  Nil
+}
+
+fn prune_worker(
+  retention: Retention,
+  store: Store,
+  metrics: Metrics,
+  now_ms: Int,
+  totals: PruneCounts,
+) -> Nil {
+  case storage.call_prune_batch(store, now_ms, retention, prune_batch_size) {
+    Ok(batch) -> {
+      let totals =
+        storage.PruneCounts(
+          succeeded: totals.succeeded + batch.counts.succeeded,
+          dead_letter: totals.dead_letter + batch.counts.dead_letter,
+          events: totals.events + batch.counts.events,
+        )
+      case batch.more {
+        True -> prune_worker(retention, store, metrics, now_ms, totals)
+        False -> {
+          log_retention_pruned(totals)
+          metrics.record_retention_deleted(
+            metrics,
+            totals.succeeded + totals.dead_letter,
+            totals.events,
+          )
+        }
+      }
+    }
+    Error(error) -> {
+      log.error([
+        #("msg", "retention_prune_failed"),
+        #("error", string.inspect(error)),
+      ])
+      // コミット済みの先行バッチがあれば実削除数として計上する。
+      let deleted_deliveries = totals.succeeded + totals.dead_letter
+      case deleted_deliveries > 0 || totals.events > 0 {
+        True ->
+          metrics.record_retention_deleted(
+            metrics,
+            deleted_deliveries,
+            totals.events,
+          )
+        False -> Nil
+      }
+    }
+  }
+}
+
+fn log_retention_pruned(counts: PruneCounts) -> Nil {
+  log.info([
+    #("msg", "retention_pruned"),
+    #("succeeded", int.to_string(counts.succeeded)),
+    #("dead_letter", int.to_string(counts.dead_letter)),
+    #("events", int.to_string(counts.events)),
+  ])
 }
 
 pub fn tick(

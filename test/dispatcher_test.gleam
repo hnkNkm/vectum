@@ -1,6 +1,12 @@
 import gleam/dict
+import gleam/dynamic/decode
 import gleam/erlang/process
+import gleam/list
 import gleam/option.{None, Some}
+import gleam/otp/actor
+import gleam/string
+import simplifile
+import sqlight
 import vectum/clock
 import vectum/config.{
   type Config, Config, HttpDestination, ServerConfig, StorageConfig,
@@ -15,6 +21,9 @@ import vectum/retry.{Policy}
 import vectum/shutdown
 import vectum/storage
 
+@external(erlang, "log_capture_ffi", "capture")
+fn capture_output(body: fn() -> Nil) -> String
+
 fn base(timeout_ms: Int, destinations: List(config.Destination)) -> Config {
   Config(
     server: ServerConfig("127.0.0.1", 8080, 1024),
@@ -24,6 +33,7 @@ fn base(timeout_ms: Int, destinations: List(config.Destination)) -> Config {
     routes: [],
     delivery: Policy(8, 1000, 60_000, timeout_ms, False),
     concurrency: 8,
+    retention: storage.Retention(0, 0, 0),
     warnings: [],
   )
 }
@@ -35,6 +45,7 @@ fn dest(name: String, timeout_ms: option.Option(Int)) -> config.Destination {
     timeout_ms:,
     hmac_secret: None,
     hmac_header: "X-Vectum-Signature",
+    bearer_token: None,
   )
 }
 
@@ -368,4 +379,198 @@ pub fn dead_metrics_snapshot_returns_error_test() {
   process.kill(pid)
   wait_until(fn() { process.is_alive(pid) == False }, 2000)
   let assert Error(Nil) = metrics.snapshot(m)
+}
+
+// --- #30: 自動 retention の実行 gate(純関数) ---
+
+/// dispatcher の retention_interval_ms と同じ値。
+const retention_interval_ms = 3_600_000
+
+pub fn prune_due_requires_configured_retention_test() {
+  // 未設定(全 0)なら時間が経っても実行しない
+  assert dispatcher.prune_due(storage.Retention(0, 0, 0), 1000, 0) == False
+  assert dispatcher.prune_due(
+      storage.Retention(0, 0, 0),
+      retention_interval_ms * 100,
+      0,
+    )
+    == False
+  // いずれか 1 つでも > 0 なら有効
+  assert dispatcher.prune_due(
+      storage.Retention(1, 0, 0),
+      retention_interval_ms,
+      0,
+    )
+    == True
+  assert dispatcher.prune_due(
+      storage.Retention(0, 0, 30),
+      retention_interval_ms,
+      0,
+    )
+    == True
+}
+
+pub fn prune_due_respects_interval_test() {
+  let retention = storage.Retention(7, 0, 0)
+  // 前回実行から 1 時間未満なら実行しない
+  assert dispatcher.prune_due(retention, retention_interval_ms - 1, 0) == False
+  assert dispatcher.prune_due(retention, 1000, 1000) == False
+  // ちょうど 1 時間で実行
+  assert dispatcher.prune_due(retention, retention_interval_ms, 0) == True
+  assert dispatcher.prune_due(retention, retention_interval_ms + 60_000, 0)
+    == True
+}
+
+// --- #80: dispatcher 起動直後の自動 prune 統合テスト ---
+
+fn remove_db(path: String) -> Nil {
+  let _ = simplifile.delete(path)
+  let _ = simplifile.delete(path <> "-wal")
+  let _ = simplifile.delete(path <> "-shm")
+  let _ = simplifile.delete(path <> "-journal")
+  Nil
+}
+
+fn retention_dispatch_cfg(path: String) -> Config {
+  let toml = "
+[storage]
+path = \"" <> path <> "\"
+
+[[sources]]
+name = \"internal\"
+type_from_json = \"type\"
+
+[[destinations]]
+name = \"audit\"
+url = \"http://127.0.0.1:9/events\"
+
+[[routes]]
+name = \"all\"
+source = \"internal\"
+event = \"*\"
+destinations = [\"audit\"]
+
+[retention]
+succeeded_days = 1
+dead_letter_days = 1
+events_days = 1
+"
+  let assert Ok(parsed) = config.parse_with(toml, fn(_) { Error(Nil) })
+  parsed
+}
+
+fn seed_retention_row(
+  conn: sqlight.Connection,
+  event_id: String,
+  delivery_id: String,
+  status: String,
+  at_ms: Int,
+) -> Nil {
+  let assert Ok(_) =
+    sqlight.query(
+      "insert into events
+       (id, source, event_type, timestamp, received_at, payload, metadata)
+       values (?, 'internal', 'ping', '2026-01-01T00:00:00.000Z', ?, '{}', '{}')",
+      on: conn,
+      with: [sqlight.text(event_id), sqlight.int(at_ms)],
+      expecting: decode.success(Nil),
+    )
+  let assert Ok(_) =
+    sqlight.query(
+      "insert into deliveries
+       (id, event_id, destination, status, attempts, next_attempt_at,
+        last_attempt_at, last_error, created_at, updated_at)
+       values (?, ?, 'audit', ?, 0, 0, null, null, ?, ?)",
+      on: conn,
+      with: [
+        sqlight.text(delivery_id),
+        sqlight.text(event_id),
+        sqlight.text(status),
+        sqlight.int(at_ms),
+        sqlight.int(at_ms),
+      ],
+      expecting: decode.success(Nil),
+    )
+  Nil
+}
+
+/// #80: dispatcher は起動から 1 時間待たず最初の tick で prune を実行し、
+/// 期限切れ terminal 行だけ削除して delivering を保護する。ログ
+/// `retention_pruned` とメトリクスも更新される。実削除は非同期・
+/// 分割バッチだが、テストでは小さな seed を完走させて観測する。
+pub fn dispatcher_prunes_on_startup_and_records_logs_and_metrics_test() {
+  let path = "tmp/vectum-retention-dispatch-test.db"
+  let _ = simplifile.create_directory("tmp")
+  remove_db(path)
+  let now = clock.now_ms()
+  let old = now - 2 * 86_400_000
+
+  let assert Ok(conn) = storage.connect(path)
+  let assert Ok(_) = storage.migrate(conn)
+  seed_retention_row(conn, "e-succ-old", "d-succ-old", "succeeded", old)
+  seed_retention_row(conn, "e-dead-old", "d-dead-old", "dead_letter", old)
+  seed_retention_row(conn, "e-deliv-old", "d-deliv-old", "delivering", old)
+  let assert Ok(_) =
+    sqlight.query(
+      "insert into events
+       (id, source, event_type, timestamp, received_at, payload, metadata)
+       values ('e-orphan-old', 'internal', 'ping', '2026-01-01T00:00:00.000Z', ?, '{}', '{}')",
+      on: conn,
+      with: [sqlight.int(old)],
+      expecting: decode.success(Nil),
+    )
+  let assert Ok(_) = sqlight.close(conn)
+
+  let parsed = retention_dispatch_cfg(path)
+  let assert Ok(store) = storage.start(path)
+  let assert Ok(m) = metrics.start()
+  registry.put_store(store)
+  registry.put_metrics(m)
+
+  let logs =
+    capture_output(fn() {
+      let assert Ok(actor.Started(pid:, ..)) =
+        dispatcher.start_supervised(parsed, fn(_outgoing) {
+          delivery.Status(200, None)
+        })
+      wait_until(
+        fn() {
+          case metrics.snapshot(m) {
+            Ok(snap) ->
+              snap.retention_deleted_deliveries >= 2
+              && snap.retention_deleted_events >= 3
+            Error(_) -> False
+          }
+        },
+        4000,
+      )
+      process.unlink(pid)
+      process.kill(pid)
+      Nil
+    })
+
+  assert string.contains(logs, "retention_pruned")
+  assert !string.contains(logs, "retention_prune_failed")
+  let assert Ok(snap) = metrics.snapshot(m)
+  assert snap.retention_deleted_deliveries == 2
+  assert snap.retention_deleted_events == 3
+
+  // 期限切れ terminal 行と孤児 Event は消え、delivering とその Event は残る
+  let assert Ok(dead) = storage.call_list_dead(store)
+  assert dead == []
+  let assert Ok(delivering) =
+    storage.call_list_deliveries(store, Some(storage.Delivering), None, 10)
+  assert list.map(delivering, fn(d) { d.id }) == ["d-deliv-old"]
+  let assert Ok(events) = storage.call_list_events(store, None, None, 10)
+  let event_ids = list.map(events, fn(e) { e.id })
+  assert event_ids == ["e-deliv-old"]
+
+  // テストが起動した actor と一時 DB を後始末する。
+  let assert Ok(store_pid) = process.subject_owner(store.subject)
+  process.unlink(store_pid)
+  process.kill(store_pid)
+  let assert Ok(m_pid) = process.subject_owner(m.subject)
+  process.unlink(m_pid)
+  process.kill(m_pid)
+  remove_db(path)
 }

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Source / Destination に Bearer Token 認証を追加（`auth_bearer` / `auth_bearer_env`）。Source は受信時に `Authorization: Bearer <token>` を定数時間比較で検証し、欠落・不一致は `401`。Destination は配送時に同ヘッダを付与する。HMAC と併用時は Source が AND（両方合格が必要）、Destination は両ヘッダ送信。token はログ・Metadata・エラーに載せない(#38)
+- `auth_bearer` / `auth_bearer_env` の値を RFC 6750 `b64token` として検証し、空白・タブ・CR/LF・制御文字を含む設定をエラーにする(エラー文言に値は含めない)。Source は RFC 7235 の `1*SP` を許容し、SHA-256 ダイジェスト同士の定数時間比較で長さの漏洩も避ける。Destination で `hmac_header = "Authorization"` と Bearer の併用は設定エラーにする(#79)
+- 自動 retention と手動 prune を追加。`[retention]` の `succeeded_days` / `dead_letter_days` / `events_days`(整数・日、0 は無期限保持)を過ぎた terminal な Delivery と孤児 Event を削除する。dispatcher が起動後最初の tick で 1 回・以降 1 時間に最大 1 回、有界バッチで自動実行し(ログ `retention_pruned` / `retention_prune_failed`、メトリクス `retention_deleted_deliveries_total` / `retention_deleted_events_total`)、`vectum prune [--dry-run]` で手動実行できる。`pending` / `delivering` / `retry_scheduled` は削除しない(#30)
+- retention prune 用に `events(received_at)` と `deliveries(status, updated_at)` の索引を追加し、dispatcher の自動 prune を非同期バッチ化して tick・受付・claim のブロックを抑えた。初回 prune を起動後最初の tick で実行するようにし、observability / CLI ドキュメントと実 DB の CLI dry-run/live テストを追加(#80)
 - ルーティングフィルタに OR / grouped condition(`[routes.condition]`)を追加。group ノード(`op` = `all` / `any`)と leaf(従来の filter 形)をネストして `A OR B` や `(A AND B) OR C` を表現できる。`[[routes.filters]]` との併設はエラー、group のネストは最大 4 段、評価は設定順で短絡する(#36)
 - CI に build・example 設定の `validate`・E2E smoke(`scripts/e2e_smoke.sh`)ジョブを追加。Ingress の HTTP テストは固定ポートではなく OS 割り当ての一時ポートで実行するようにした
 - E2E smoke を修正: destination が実 PID をファイルに書いて終了し macOS の python ラッパー経由でもプロセスを残さない。`captured.json` を atomic に書き込み、SQLite の `succeeded` と `/metrics` をポーリングする。curl 依存を廃止し python3 のみで実行(#81)

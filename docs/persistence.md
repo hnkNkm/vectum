@@ -51,4 +51,27 @@ Read-only 運用 CLI (`status` / `events show|list` / `deliveries show|list`) �
 
 ## 保持期間
 
-v0.1 は自動 retention を持たない。運用で SQLite ファイルを管理する。
+terminal 状態の行は `[retention]` 設定に従って自動 / 手動で削除できる(#30)。
+
+- `deliveries.status = 'succeeded'` は `updated_at` が
+  `succeeded_days` より古ければ削除
+- `deliveries.status = 'dead_letter'` は `updated_at` が
+  `dead_letter_days` より古ければ削除
+- `events` は `received_at` が `events_days` より古く、参照する
+  Delivery が 1 件も残っていない(孤児の)ものだけ削除
+
+`pending` / `delivering` / `retry_scheduled` は削除しない。日数が未設定か
+0 の区分は無期限保持(既定、v0.1 の挙動と同じ)。負数は設定エラー。
+
+手動の `vectum prune` は 1 トランザクションで「Delivery → 孤児になった Event」の
+順に実行する(外部キー制約を壊さない)。途中で失敗すると全体がロールバックされる。
+自動 prune は dispatcher が起動後の最初の tick で 1 回実行し、以降 1 時間に
+最大 1 回、別プロセスから各区分最大 500 行の有界バッチに分割して同じ順序で
+削除する(1 バッチ = 1 トランザクション)。これにより storage actor を長時間
+占有せず、受付・claim がバッチ間に割り込める。
+
+自動実行はログ `retention_pruned` / `retention_prune_failed` とメトリクス
+`retention_deleted_deliveries_total` / `retention_deleted_events_total` で
+観測できる。手動実行は `vectum prune [--dry-run]`(HMAC secret 不要、
+`[storage] path` と `[retention]` だけ読む)。詳細は [cli.md](./cli.md) /
+[operations.md](./operations.md)。

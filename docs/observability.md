@@ -26,6 +26,8 @@
 - `delivery_stale` — stale(古い)delivering 行を検知し mark を無視
 - `delivery_reaped` — 滞留 delivering を pending に戻した(reaper)
 - `reap_failed` — reaper の再開処理が失敗
+- `retention_pruned` — 自動 retention prune が完了(`succeeded` / `dead_letter` / `events` の削除件数)
+- `retention_prune_failed` — retention prune が失敗。先行バッチでコミット済みの削除があればメトリクスへ計上される
 - `invalid_shutdown_grace` — `VECTUM_SHUTDOWN_GRACE_MS` が不正
 - `shutdown_started` — graceful shutdown 開始
 - `shutdown_complete` — graceful shutdown 完了
@@ -43,6 +45,8 @@
 | `deliveries_retry_total` | counter | retry した数 |
 | `deliveries_dead_total` | counter | dead letter 移行数 |
 | `deliveries_reaped_total` | counter | 滞留 delivering の再開数(reaper) |
+| `retention_deleted_deliveries_total` | counter | 自動 retention prune で削除した terminal Delivery 数（`succeeded` + `dead_letter`） |
+| `retention_deleted_events_total` | counter | 自動 retention prune で削除した孤児 Event 数 |
 | `delivery_latency_milliseconds_sum` | counter | 配送レイテンシ合計（ミリ秒） |
 | `delivery_latency_milliseconds_count` | counter | レイテンシ件数 |
 | `delivery_latency_seconds` | histogram | 配送レイテンシ(秒)。`_bucket{le="…"}`(累積) / `_sum` / `_count`。境界はミリ秒で 5 / 10 / 25 / 50 / 100 / 250 / 500 / 1000 / 2500 / 5000 / 10000 + `+Inf`(#42) |
