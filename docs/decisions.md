@@ -38,3 +38,5 @@
 | Read-only ops CLI | `status` / `events` / `deliveries` は SQLite を URI `mode=ro` で開き migrate せず SELECT のみ行う。WAL で sidecar が無い読み取り専用ディレクトリでは `immutable=1` にフォールバック |
 | Metadata フィルタ | `metadata.<key>` プレフィックスでヘッダ由来の Metadata を条件にする(プレフィックス無しは Data) |
 | 起動時復旧 | プロセス起動時に一度だけ全件復旧する。actor 再起動では復旧せず reaper に委ねる(実行中ワーカーとの即時二重送信を避ける) |
+| Basic Replay (#32) | `vectum events replay <event-id>` は保存済み Event を新しい UUID v7 Event ID と実行時刻の envelope で clone し、metadata.replayed_from に元 Event ID を記録する。現行 `[[routes]]` を再評価して一致 destination の pending Delivery を `storage.accept` と同じ 1 トランザクションで追加し、元 Event / Delivery は変更しない。元 source が設定に無い・一致 destination が 0 件・保存 Event が decode 不能なら書き込み前にエラー終了(exit 1)。replay は非冪等で、各実行が新 Event ID と Delivery を作るため at-least-once の重複が起こり得る。secret は要求せず storage path・source/destination 名・routes だけ読む(`config.load_replay`) |
+| dead retry と replay の違い | `dead retry` は対象の dead_letter Delivery を同じ Event ID のまま pending に戻し attempts を 0 にする(ルート再評価なし)。`events replay` は Event を clone して新 Event ID を作り、現行ルートで新しい Delivery を作る。元の dead_letter Delivery は残る |

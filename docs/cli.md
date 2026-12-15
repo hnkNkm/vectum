@@ -8,6 +8,7 @@ vectum validate --config router.toml
 vectum status --config router.toml
 vectum events list --source github --limit 20 --config router.toml
 vectum events show <event-id> --config router.toml
+vectum events replay <event-id> --config router.toml
 vectum deliveries list --status retry_scheduled --config router.toml
 vectum deliveries show <delivery-id> --config router.toml
 vectum dead list --config router.toml
@@ -25,6 +26,7 @@ vectum prune [--dry-run] --config router.toml
 | `status` | storage path・Delivery の status 別件数・未完了合計・最古の pending/retry を表示する(読み取り専用) |
 | `events list` | Event を受信の新しい順に一覧する(読み取り専用) |
 | `events show` | 指定 Event と、それに紐づく Delivery 一覧を表示する(読み取り専用) |
+| `events replay` | 保存済み Event を新しい Event ID で clone し、現行ルートで再評価して pending Delivery を作成する(書き込み) |
 | `deliveries list` | Delivery を更新の新しい順に一覧する(読み取り専用) |
 | `deliveries show` | 指定 Delivery の詳細を表示する(読み取り専用) |
 | `dead list` | dead letter を一覧する |
@@ -132,6 +134,44 @@ d-4	evt-3	audit	retry_scheduled	3	1770000100000	1770000090000	1770000000000	1770
 
 `events list` など件数 0 のときは `no events` / `no deliveries` と表示する。
 
+## events replay (#32)
+
+保存済み Event 1 件を新しい Event ID で clone し、現在の `[[routes]]` を
+再評価して新しい pending Delivery を作成する書き込みコマンド。元の Event と
+Delivery は変更しない。
+
+```text
+$ vectum events replay 0190f0e0-1111-7777-8888-aaaaaaaaaaaa --config router.toml
+original_event_id	0190f0e0-1111-7777-8888-aaaaaaaaaaaa
+event_id	0190f0e0-2222-7777-8888-bbbbbbbbbbbb
+deliveries	2
+destination	delivery_id
+ci	0190f0e0-3333-7777-8888-cccccccccccc
+audit	0190f0e0-4444-7777-8888-dddddddddddd
+```
+
+- clone は UUID v7 の新しい Event ID と replay 実行時刻の envelope `time`
+  を持つ。`source` / `type` / `data` / `metadata` は保持し、metadata の
+  `replayed_from` に元 Event ID を記録する(既存の `replayed_from` は上書き)。
+- 元 Delivery をそのまま再作成するのではなく、clone した Event に対して
+  現在の `[[routes]]`(フィルタ・condition 含む)を再評価する。
+- 新しい Event と pending Delivery は受理時と同じ 1 トランザクションで
+  永続化される。サーバー稼働中でも WAL 経由で追加でき、dispatcher が
+  通常の pending Delivery として配送する。
+- 元 Event が存在しない / 保存された payload・metadata の JSON を decode
+  できない / 元 source が現在の設定に存在しない / 現行ルートで一致する
+  destination が 0 件、の場合は書き込み前にエラー終了する(exit 1、部分書き込み
+  なし)。
+- HMAC / Bearer の secret は不要。`[storage] path`、source / destination 名、
+  `[[routes]]` だけを読み、`hmac_secret_env` / `auth_bearer_env` の環境変数が
+  未設定でも実行できる(`prune` / dead 系と同じ)。
+- replay は冪等ではない。実行のたびに新しい Event ID と Delivery が作られる
+  ため、同じ Event を複数回 replay すると重複配送が発生し得る(at-least-once)。
+  Delivery の `Idempotency-Key` / `X-Event-Id` は新しい Event ID になるため、
+  受信側で元 Event との対応を見るには envelope metadata の `replayed_from` を使う。
+- `--dry-run` はない(即時に永続化・配送対象化する)。`--source` / `--since` /
+  `--until` による範囲 replay は将来拡張。
+
 ## prune (#30)
 
 `[retention]` の保持日数を過ぎた terminal な行を削除する。`--dry-run` を
@@ -167,7 +207,9 @@ deleted 3 deliveries and 3 events
 ### 使用上の注意
 
 - `--status` / `--destination` / `--source` / `--type` / `--limit` は
-  list 系コマンド専用。`show` / `status` / `run` / `dead` に付けるとエラーになる。
+  list 系コマンド専用。`show` / `status` / `run` / `dead` / `events replay` に
+  付けるとエラーになる。
+- `events replay` は書き込みコマンドで、`--dry-run` は受け付けない。
 - `--dry-run` は `prune` 専用。他のコマンドに付けるとエラーになる。
   `prune` は HMAC secret 不要で `[storage] path` と `[retention]` だけを読み、
   `[retention]` の値がすべて 0 の場合は何もせず終了コード 0 で終わる。
@@ -178,5 +220,12 @@ deleted 3 deliveries and 3 events
 - 出力の時刻は生の epoch ミリ秒。人間向け整形は将来の表示層の課題。
 
 `dead retry` は `attempts` を 0 に戻す。再配送は `[delivery].max_attempts` 分の backoff を最初からやり直す。
+
+`dead retry` と `events replay` の違い:
+
+- `dead retry` は対象の `dead_letter` Delivery 1 件を同じ Event ID のまま
+  `pending` に戻し、ルーティングは再評価しない。
+- `events replay` は保存済み Event を新しい Event ID で clone し、現行ルートで
+  新しい Delivery を作る。元の Delivery(dead_letter を含む)はそのまま残る。
 
 `dead retry` / `dead delete` は該当 ID の `dead_letter` が存在しない場合エラー終了する(非 0 終了コード)。

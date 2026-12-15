@@ -12,6 +12,7 @@ The supported deployment is single-node and offline-capable except for destinati
 - Ingress: `src/vectum/ingress.gleam` serves `GET /health`, `/ready`, `/metrics`, and `POST` on each source's configured `path` (default `/events/<name>`). It resolves live actor references through `registry`, enforces shutdown admission and body limits, and maps typed rejection errors to HTTP status codes.
 - Admission: `src/vectum/accept.gleam` validates source/content type/HMAC & Bearer auth/JSON/event type, normalizes metadata, and calls `route.select_destinations`. `storage.call_accept` atomically persists the event and one pending delivery per unique destination before returning `202`. With both HMAC and Bearer configured on a source, both must pass (AND).
 - Core: `event`, `filter`, `route`, `config`, `hmac`, `bearer`, and `retry` are transport-independent value/validation modules. Keep HTTP, OTP, and FFI concerns at the edges.
+- Replay: `src/vectum/replay.gleam` loads a stored event, clones it with a new UUID v7 ID/time and `metadata.replayed_from`, re-evaluates current `route.select_destinations`, and persists the new Event + pending Deliveries through the same atomic `storage.accept` transaction without changing the original rows (#32). `config.load_replay` reads only storage path, source/destination names, and routes (no secret env resolution).
 - Egress: `src/vectum/dispatcher.gleam` ticks every 200 ms, computes available concurrency, claims due rows, and runs guarded workers. `delivery.build_outgoing` creates the envelope and outbound headers (including `User-Agent`, `X-Event-Id`, and `Idempotency-Key`); results become success, retry (capped exponential backoff/jitter, or the server-specified time when a valid `Retry-After` is present), or dead letter. The same tick loop schedules the retention prune on the first tick after startup and at most once per hour when any `[retention]` value is above 0; actual deletion runs asynchronously in bounded batches so ticks and intake are not blocked (#80).
 - Runtime: `supervisor.gleam` owns Metrics, Storage, and Dispatcher under a `OneForOne` tree. `storage.gleam` serializes SQLite access. `registry.gleam` stores live actor subjects and must be consulted after restarts; do not cache subjects across actor death.
 - Shutdown: `shutdown.gleam` plus the Erlang signal handler stop new intake/claims, drain accepted requests and workers (including spawn reservations tracked by `pending_spawns`) until `VECTUM_SHUTDOWN_GRACE_MS` (default 10 seconds), then halt.
@@ -43,7 +44,7 @@ gleam run -- run --config router.toml
 
 The config precedence is `--config <path>` > `$VECTUM_CONFIG` > `./router.toml`. Environment variables named by `hmac_secret_env` / `auth_bearer_env` must be present when validating or running a config.
 
-For a local smoke request, run the server and post JSON to `http://127.0.0.1:8080/events/internal`. The compiled CLI supports `vectum run`, `validate`, the read-only `status` / `events list|show` / `deliveries list|show`, `dead list|retry|delete`, and `prune [--dry-run]`; during development use `gleam run --` with the same arguments.
+For a local smoke request, run the server and post JSON to `http://127.0.0.1:8080/events/internal`. The compiled CLI supports `vectum run`, `validate`, the read-only `status` / `events list|show` / `deliveries list|show`, `dead list|retry|delete`, `events replay <event-id>` (write; clones the stored event with a new ID and current routes, #32), and `prune [--dry-run]`; during development use `gleam run --` with the same arguments.
 
 Container commands:
 
@@ -69,7 +70,7 @@ docker run --rm -p 8080:8080 -v ./data:/data vectum:0.1.0
 - Boot and commands: `src/vectum.gleam`, `src/vectum/app.gleam`, `src/vectum/cli.gleam`.
 - HTTP/admission: `src/vectum/ingress.gleam`, `src/vectum/accept.gleam`.
 - Domain: `event.gleam`, `filter.gleam`, `route.gleam`, `config.gleam`, `hmac.gleam`, `bearer.gleam`, `retry.gleam`.
-- Persistence/delivery: `storage.gleam`, `dispatcher.gleam`, `delivery.gleam`.
+- Persistence/delivery: `storage.gleam`, `replay.gleam`, `dispatcher.gleam`, `delivery.gleam`.
 - OTP/runtime: `supervisor.gleam`, `registry.gleam`, `shutdown.gleam`, `metrics.gleam`, `env.gleam`, `clock.gleam`, and the Erlang FFI files.
 - Tooling and contracts: `gleam.toml`, `manifest.toml`, `flake.nix`, `Dockerfile`, `.env.example`, `examples/*.toml`, and `.github/workflows/test.yml`.
 - Product contract: `README.md` for quickstart/API; `docs/architecture.md`, `docs/decisions.md`, and `docs/spec-compliance.md` for design constraints and intentional gaps.
@@ -85,7 +86,7 @@ docker run --rm -p 8080:8080 -v ./data:/data vectum:0.1.0
 
 ## Testing & QA
 
-- Framework: gleeunit, entered through `test/vectum_test.gleam` calling `gleeunit.main()`. There are 18 `*_test.gleam` files (17 test modules plus the runner) with 245 exported `pub fn *_test` tests.
+- Framework: gleeunit, entered through `test/vectum_test.gleam` calling `gleeunit.main()`. There are 19 `*_test.gleam` files (18 test modules plus the runner) with 262 exported `pub fn *_test` tests.
 - Run `gleam test` for the full suite; no per-file command, coverage configuration, upload, or minimum coverage gate is documented.
 - Pure tests construct `Event`, filters, routes, retry policies, config TOML, HMAC inputs, and CLI values inline. Stateful tests use real `sqlight` `:memory:` connections/actors, injected send closures, process kills, panic closures, and bounded polling helpers.
 - Test isolation is explicit because gleeunit has no shared setup/teardown. File-backed cases clean their `tmp/vectum-*` fixtures and SQLite sidecars; read-only tests temporarily chmod a `tmp/vectum-readonly-dir-test` directory/DB to 555/444 and restore permissions.

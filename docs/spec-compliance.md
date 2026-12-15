@@ -46,6 +46,7 @@
 - 実行中に滞留した delivering を dispatcher の reaper が定期的に検出して pending に戻す(閾値は実効タイムアウト最大値 ×2、最低 10 秒)
 - `GET /health`、`GET /ready`、構造化 JSON ログ
 - Read-only 運用 CLI(`status` / `events list|show` / `deliveries list|show`)。SQLite を `mode=ro` で開き migrate せず SELECT のみで状態を変えない。`--limit` 既定 50・上限 1000。存在しない ID は非 0 終了(#31,#82)
+- Basic Replay を実装: `vectum events replay <event-id>` は保存済み Event を新しい Event ID / 時刻で clone し、metadata.replayed_from に元 Event ID を記録して現行の routes を再評価した pending Delivery を元 Event / Delivery を変更せず追加する。元 source 不在・一致 destination 0 件・保存 Event の decode 不能は書き込み前にエラー終了する。replay は非冪等で重複可能性がある(at-least-once)(#32)
 - 自動 retention と手動 prune を実装: `[retention]` の保持日数(0 は無期限保持)を過ぎた terminal な Delivery(`succeeded` / `dead_letter`)と孤児 Event を削除する。dispatcher は起動後の最初の tick で 1 回、以降 1 時間に最大 1 回、有界バッチに分割して自動実行する。手動の `vectum prune [--dry-run]` は同一トランザクションで削除する。`pending` / `delivering` / `retry_scheduled` は対象外(#30,#80)
 - オフライン起動（Destination が Internet 上ならその通信のみ必要）
 - HTTPS Destination は httpc TLS。Ingress TLS は reverse proxy 前提

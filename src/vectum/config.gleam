@@ -66,6 +66,18 @@ pub type ConfigError {
   ConfigError(messages: List(String))
 }
 
+/// `vectum events replay` 用の部分設定。現行ルーティングの評価に必要な
+/// storage path・source 名・destination 名・route だけを持ち、HMAC / Bearer の
+/// 秘密情報は解決しない(運用 CLI が secret なしで動けるようにする)。
+pub type ReplayConfig {
+  ReplayConfig(
+    storage: StorageConfig,
+    sources: List(String),
+    destinations: List(String),
+    routes: List(Route),
+  )
+}
+
 const default_hmac_source_header = "X-Hub-Signature-256"
 
 const default_hmac_dest_header = "X-Vectum-Signature"
@@ -291,6 +303,85 @@ fn retention_days(
     Error(tom.WrongType(_, expected, got)) ->
       Error([label <> " must be " <> expected <> ", got " <> got])
   }
+}
+
+/// `vectum events replay` 用に `[storage] path`、source / destination の名前、
+/// `[[routes]]` だけ読む。replay はルーティング評価のみで受信・配送を行わないため、
+/// `hmac_secret_env` / `auth_bearer_env` が参照する環境変数は解決しない
+/// (`prune` / dead 系と同じく secret 不要)。
+pub fn load_replay(path: String) -> Result(ReplayConfig, ConfigError) {
+  case simplifile.read(path) {
+    Error(error) ->
+      Error(
+        ConfigError([
+          "failed to read config " <> path <> ": " <> string.inspect(error),
+        ]),
+      )
+    Ok(text) -> parse_replay(text)
+  }
+}
+
+pub fn parse_replay(text: String) -> Result(ReplayConfig, ConfigError) {
+  case tom.parse(text) {
+    Error(error) ->
+      Error(ConfigError(["invalid TOML: " <> string.inspect(error)]))
+    Ok(doc) -> decode_replay(doc)
+  }
+}
+
+fn decode_replay(doc: Dict(String, Toml)) -> Result(ReplayConfig, ConfigError) {
+  let storage = decode_storage(doc)
+  let sources = decode_source_names(doc)
+  let destinations = decode_destination_names(doc)
+  let routes = decode_routes(doc)
+  let errors =
+    list.flatten([
+      result_errors(storage),
+      result_errors(sources),
+      result_errors(destinations),
+      result_errors(routes),
+    ])
+  case errors, storage, sources, destinations, routes {
+    [], Ok(storage), Ok(sources), Ok(destinations), Ok(routes) ->
+      case validate_replay(sources, destinations, routes) {
+        [] -> Ok(ReplayConfig(storage:, sources:, destinations:, routes:))
+        messages -> Error(ConfigError(messages))
+      }
+    _, _, _, _, _ -> Error(ConfigError(errors))
+  }
+}
+
+fn decode_source_names(
+  doc: Dict(String, Toml),
+) -> Result(List(String), List(String)) {
+  use tables <- result.try(get_tables(doc, "sources"))
+  map_collect(tables, fn(table) { req_string(table, ["name"]) })
+}
+
+fn decode_destination_names(
+  doc: Dict(String, Toml),
+) -> Result(List(String), List(String)) {
+  use tables <- result.try(get_tables(doc, "destinations"))
+  map_collect(tables, fn(table) { req_string(table, ["name"]) })
+}
+
+fn validate_replay(
+  sources: List(String),
+  destinations: List(String),
+  routes: List(Route),
+) -> List(String) {
+  let route_names = list.map(routes, fn(route) { route.name })
+  list.flatten([
+    duplicate_names(sources, "source"),
+    duplicate_names(destinations, "destination"),
+    duplicate_names(route_names, "route"),
+    reject_empty_names(sources, "source"),
+    reject_empty_names(destinations, "destination"),
+    reject_empty_names(route_names, "route"),
+    list.flat_map(routes, fn(route) {
+      validate_route_names(route, sources, destinations)
+    }),
+  ])
 }
 
 /// `vectum prune` 用に `[storage] path` と `[retention]` だけ読む。
@@ -895,35 +986,23 @@ fn result_errors(result: Result(a, List(String))) -> List(String) {
 }
 
 fn validate(config: Config) -> List(String) {
+  let source_names = list.map(config.sources, fn(source) { source.name })
+  let destination_names = list.map(config.destinations, destination_name)
+  let route_names = list.map(config.routes, fn(route) { route.name })
   list.flatten([
     validate_server(config.server),
     validate_delivery(config.delivery, config.concurrency),
-    duplicate_names(
-      list.map(config.sources, fn(source) { source.name }),
-      "source",
-    ),
-    duplicate_names(
-      list.map(config.destinations, destination_name),
-      "destination",
-    ),
-    duplicate_names(list.map(config.routes, fn(route) { route.name }), "route"),
-    reject_empty_names(
-      list.map(config.sources, fn(source) { source.name }),
-      "source",
-    ),
-    reject_empty_names(
-      list.map(config.destinations, destination_name),
-      "destination",
-    ),
-    reject_empty_names(
-      list.map(config.routes, fn(route) { route.name }),
-      "route",
-    ),
+    duplicate_names(source_names, "source"),
+    duplicate_names(destination_names, "destination"),
+    duplicate_names(route_names, "route"),
+    reject_empty_names(source_names, "source"),
+    reject_empty_names(destination_names, "destination"),
+    reject_empty_names(route_names, "route"),
     list.flat_map(config.sources, validate_source),
     list.flat_map(config.destinations, validate_destination),
     validate_source_paths(config.sources),
     list.flat_map(config.routes, fn(route) {
-      validate_route(route, config.sources, config.destinations)
+      validate_route_names(route, source_names, destination_names)
     }),
   ])
 }
@@ -1104,12 +1183,12 @@ fn validate_destination(destination: Destination) -> List(String) {
   )
 }
 
-fn validate_route(
+fn validate_route_names(
   route: Route,
-  sources: List(Source),
-  destinations: List(Destination),
+  sources: List(String),
+  destinations: List(String),
 ) -> List(String) {
-  let source_ok = list.any(sources, fn(source) { source.name == route.source })
+  let source_ok = list.contains(sources, route.source)
   let source_error = case source_ok {
     True -> []
     False -> [
@@ -1122,7 +1201,7 @@ fn validate_route(
   }
   let dest_errors =
     list.filter_map(route.destinations, fn(dest) {
-      case list.any(destinations, fn(item) { destination_name(item) == dest }) {
+      case list.contains(destinations, dest) {
         True -> Error(Nil)
         False ->
           Ok(

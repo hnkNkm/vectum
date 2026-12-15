@@ -5,6 +5,7 @@ import gleam/option.{type Option, None, Some}
 import gleam/string
 import vectum/env
 import vectum/event
+import vectum/replay
 import vectum/storage.{type Delivery}
 
 pub type Command {
@@ -22,6 +23,8 @@ pub type Command {
     limit: Int,
   )
   EventsShow(config: String, id: String)
+  // #32: basic replay
+  EventsReplay(config: String, id: String)
   DeliveriesList(
     config: String,
     status: Option(storage.DeliveryStatus),
@@ -117,6 +120,7 @@ fn parse_command(
         ),
       )
     ["events", "show", id] -> check_flags(flags, [], EventsShow(config, id))
+    ["events", "replay", id] -> check_flags(flags, [], EventsReplay(config, id))
     ["deliveries", "list"] ->
       case parse_status_flag(flags.status_raw) {
         Error(message) -> Usage(message)
@@ -345,6 +349,7 @@ pub fn help_text() -> String {
       "  vectum status [--config router.toml]",
       "  vectum events list [--source S] [--type T] [--limit N] [--config router.toml]",
       "  vectum events show <event-id> [--config router.toml]",
+      "  vectum events replay <event-id> [--config router.toml]",
       "  vectum deliveries list [--status pending|delivering|retry_scheduled|succeeded|dead_letter] [--destination D] [--limit N] [--config router.toml]",
       "  vectum deliveries show <delivery-id> [--config router.toml]",
       "  vectum dead list [--config router.toml]",
@@ -352,7 +357,9 @@ pub fn help_text() -> String {
       "  vectum dead delete <delivery-id> [--config router.toml]",
       "  vectum prune [--dry-run] [--config router.toml]",
       "",
-      "status / events / deliveries は読み取り専用で、状態を変更しない。",
+      "status / events list|show / deliveries は読み取り専用で、状態を変更しない。",
+      "events replay は保存済み Event を新しい Event ID で clone し、",
+      "現在の routes で再評価して新しい pending Delivery を作成する。",
       "prune は [retention] の保持日数を過ぎた succeeded / dead_letter の",
       "Delivery と孤児 Event を削除する(--dry-run は削除せず件数だけ表示)。",
       "--limit は既定 50、上限 1000。",
@@ -500,6 +507,23 @@ pub fn format_event_show(
   <> format_deliveries(deliveries)
 }
 
+/// `events replay`: 新しい Event ID と作成した Delivery(destination / delivery_id)。
+pub fn format_replay(replayed: replay.Replayed) -> String {
+  let replay.Replayed(original_id:, event:, deliveries:) = replayed
+  let rows =
+    list.map(deliveries, fn(delivery) {
+      delivery.destination <> "\t" <> delivery.id
+    })
+  [
+    "original_event_id\t" <> original_id,
+    "event_id\t" <> event.id,
+    "deliveries\t" <> int.to_string(list.length(deliveries)),
+    "destination\tdelivery_id",
+    ..rows
+  ]
+  |> string.join("\n")
+}
+
 pub fn format_deliveries(deliveries: List(Delivery)) -> String {
   case deliveries {
     [] -> "no deliveries"
@@ -543,6 +567,7 @@ pub fn take_config(command: Command) -> Option(String) {
     DeadRetry(path, _) | DeadDelete(path, _) -> Some(path)
     Prune(path, _) -> Some(path)
     EventsList(path, _, _, _) | EventsShow(path, _) -> Some(path)
+    EventsReplay(path, _) -> Some(path)
     DeliveriesList(path, _, _, _) | DeliveriesShow(path, _) -> Some(path)
     Help | Usage(_) -> None
   }

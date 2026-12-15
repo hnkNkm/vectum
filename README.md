@@ -18,6 +18,7 @@ Amazon EventBridge の完全互換実装ではありません。Kafka / RabbitMQ
 - 宣言的ルーティング / フィールドフィルタ / fan-out（`[[routes.filters]]` の AND に加え、`[routes.condition]` で OR / ネスト条件を表現）
 - Exponential backoff + jitter による retry（有効な `Retry-After` はサーバ指定時刻で上書き）
 - Dead letter と CLI からの再配送
+- Basic Replay(保存済み Event の clone / 現行ルート再評価、`vectum events replay`、#32)
 - SQLite 永続化 (外部 DB 不要)
 - HMAC / Bearer Token 認証（Source の受信検証 / Destination への付与。併用時は AND）
 - 自動 retention / 手動 prune (`vectum prune`、#30)
@@ -77,6 +78,7 @@ vectum dead delete <delivery-id> --config router.toml
 vectum status --config router.toml
 vectum events list [--source S] [--type T] [--limit N] --config router.toml
 vectum events show <event-id> --config router.toml
+vectum events replay <event-id> --config router.toml
 vectum deliveries list [--status S] [--destination D] [--limit N] --config router.toml
 vectum deliveries show <delivery-id> --config router.toml
 vectum prune [--dry-run] --config router.toml
@@ -160,7 +162,7 @@ Content-Type: application/json
 User-Agent: vectum/0.1.0
 ```
 
-配送保証は **at-least-once** です。Consumer は `X-Event-Id` で重複排除できます。
+配送保証は **at-least-once** です。Consumer は `X-Event-Id` で重複排除できます。Basic Replay は新しい Event ID を作る非冪等な操作で、実行のたびに追加の Delivery を作るため、繰り返すと重複配送になり得ます(replay 元は metadata の `replayed_from` で追跡できます)。
 
 ## 開発
 

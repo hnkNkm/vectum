@@ -11,8 +11,10 @@ import vectum/clock
 import vectum/config.{ConfigError}
 import vectum/delivery
 import vectum/env
+import vectum/id
 import vectum/ingress
 import vectum/log
+import vectum/replay
 import vectum/shutdown
 import vectum/storage
 import vectum/supervisor
@@ -34,6 +36,7 @@ pub fn run_command(arguments: List(String)) -> Nil {
     cli.EventsList(path, source, event_type, limit) ->
       ops_events_list(path, source, event_type, limit)
     cli.EventsShow(path, id) -> ops_events_show(path, id)
+    cli.EventsReplay(path, id) -> ops_events_replay(path, id)
     cli.DeliveriesList(path, status, destination, limit) ->
       ops_deliveries_list(path, status, destination, limit)
     cli.DeliveriesShow(path, id) -> ops_deliveries_show(path, id)
@@ -235,6 +238,37 @@ fn ops_events_show(path: String, id: String) -> Nil {
       fail("no event with id " <> id)
     Error(error) ->
       fail("failed to load event " <> id <> ": " <> string.inspect(error))
+  }
+}
+
+/// `vectum events replay <event-id>` (#32)。保存済み Event を新しい Event ID で
+/// clone し、現行 routes で再評価した pending Delivery を 1 トランザクションで
+/// 追加する。元 Event / Delivery は変更しない。書き込みコマンドなので通常の
+/// migrate 済み store を使い、secret は要求しない(config.load_replay)。
+fn ops_events_replay(path: String, event_id: String) -> Nil {
+  case config.load_replay(path) {
+    Error(ConfigError(messages)) -> {
+      print_errors(path, messages)
+      env.halt(1)
+      panic as "unreachable"
+    }
+    Ok(replay_config) -> {
+      let store = require_store(replay_config.storage.path)
+      let now_ms = clock.now_ms()
+      case
+        replay.execute(
+          replay_config,
+          store,
+          event_id,
+          now_ms,
+          clock.rfc3339_from_ms(now_ms),
+          id.event_id(),
+        )
+      {
+        Ok(replayed) -> io.println(cli.format_replay(replayed))
+        Error(error) -> fail(replay.error_message(error))
+      }
+    }
   }
 }
 

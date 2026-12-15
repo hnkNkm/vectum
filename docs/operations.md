@@ -61,6 +61,32 @@ vectum deliveries show <delivery-id> --config router.toml
 読み取り専用接続で SELECT のみを行い、retry や削除などの操作は
 `dead retry` / `dead delete` を使う。
 
+## Basic Replay (#32)
+
+保存済み Event を再投入したい場合は `vectum events replay <event-id>` を使う。
+指定 Event を新しい Event ID と現在時刻で clone し、metadata に元 Event ID
+(`replayed_from`) を記録したうえで、現在の `[[routes]]` を再評価して一致する
+destination の pending Delivery を追加する。元の Event / Delivery は変更しない。
+
+```bash
+vectum events replay <event-id> --config router.toml
+```
+
+- サーバー稼働中でも実行できる(WAL + busy timeout)。サーバーを止めて実行した
+  場合、追加された pending Delivery は次回起動時に dispatcher が処理する。
+- HMAC / Bearer の secret は不要(`[storage] path`・source/destination 名・
+  `[[routes]]` だけ読む)。
+- 元 Event が無い、保存 Event の JSON が壊れている、元 source が設定から消えた、
+  現行ルートで一致 destination が 0 件の場合は何も書き込まず exit 1。
+- replay は非冪等。実行ごとに新しい Event ID と Delivery を作るため、繰り返すと
+  重複配送になる(at-least-once)。元 Event の Delivery が dead_letter でも replay は
+  その Delivery を変更せず、新規 Event として現行ルートへ配送する。
+- `dead retry <delivery-id>` は dead_letter の Delivery 1 件を同じ Event ID のまま
+  pending に戻す(ルート再評価なし)。設定変更後の再配送や、別 Event として追跡
+  したい replay は `events replay` を使い分ける。
+
+詳細な出力形式とエラー条件は [cli.md](./cli.md)。
+
 ## 保持期間と prune (#30)
 
 `[retention]` を設定すると、完了済みデータを保持日数後に自動削除できる
