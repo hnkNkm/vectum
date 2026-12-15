@@ -1,6 +1,7 @@
 import gleam/dict.{type Dict}
 import gleam/dynamic/decode
 import gleam/erlang/process.{type Subject}
+import gleam/int
 import gleam/json
 import gleam/list
 import gleam/option.{type Option, None}
@@ -46,6 +47,12 @@ pub type Retention {
 /// succeeded / dead_letter の区分別。
 pub type PruneCounts {
   PruneCounts(succeeded: Int, dead_letter: Int, events: Int)
+}
+
+/// 自動 prune の 1 バッチ分の結果(#80)。`more` は同じ cutoff で削除対象が
+/// まだ残っている可能性 (いずれかの区分が limit 件に達した) を表す。
+pub type PruneBatchOutcome {
+  PruneBatchOutcome(counts: PruneCounts, more: Bool)
 }
 
 pub type Message {
@@ -105,6 +112,13 @@ pub type Message {
     now_ms: Int,
     retention: Retention,
   )
+  // #80: 自動 prune 用の有界バッチ。storage actor を長時間占有しない。
+  PruneBatch(
+    reply: Subject(Result(PruneBatchOutcome, sqlight.Error)),
+    now_ms: Int,
+    retention: Retention,
+    limit: Int,
+  )
   PendingCount(reply: Subject(Result(Int, sqlight.Error)))
   Ping(reply: Subject(Result(Nil, sqlight.Error)))
   // #31: read-only ops CLI queries. 参照のみで状態を変更しない。
@@ -162,6 +176,14 @@ create table if not exists deliveries (
 
 create index if not exists idx_deliveries_due
   on deliveries(status, next_attempt_at);
+
+-- #80: retention prune の削除対象検索用。events は received_at 範囲、
+-- deliveries は status ごとの updated_at 範囲を索引で引く。
+create index if not exists idx_events_received_at
+  on events(received_at);
+
+create index if not exists idx_deliveries_status_updated_at
+  on deliveries(status, updated_at);
 "
 
 pub fn connect(path: String) -> Result(sqlight.Connection, sqlight.Error) {
@@ -674,6 +696,121 @@ fn delete_old_orphan_events(
   changed_rows(conn)
 }
 
+/// 自動 prune 用の有界バッチ削除(#80)。1 トランザクションで各区分を
+/// 最大 limit 行だけ削除する。dispatcher は limit 件に達したら次バッチを
+/// 別の storage 呼び出しで実行するため、 accept/claim が途中で割り込める。
+/// 削除規則 (terminal のみ・孤児 Event のみ・Delivery → Event の順) は
+/// `prune` と同じ。
+pub fn prune_batch(
+  conn: sqlight.Connection,
+  now_ms: Int,
+  retention: Retention,
+  limit: Int,
+) -> Result(PruneBatchOutcome, sqlight.Error) {
+  let batch_limit = int.max(limit, 1)
+  use _ <- result.try(sqlight.exec("begin immediate", conn))
+  let outcome = prune_batch_in_tx(conn, now_ms, retention, batch_limit)
+  case outcome {
+    Ok(batch) ->
+      case sqlight.exec("commit", conn) {
+        Ok(_) -> Ok(batch)
+        Error(error) -> {
+          let _ = sqlight.exec("rollback", conn)
+          Error(error)
+        }
+      }
+    Error(error) -> {
+      let _ = sqlight.exec("rollback", conn)
+      Error(error)
+    }
+  }
+}
+
+fn prune_batch_in_tx(
+  conn: sqlight.Connection,
+  now_ms: Int,
+  retention: Retention,
+  limit: Int,
+) -> Result(PruneBatchOutcome, sqlight.Error) {
+  let Retention(succeeded_days:, dead_letter_days:, events_days:) = retention
+  use succeeded <- result.try(case succeeded_days > 0 {
+    True ->
+      delete_old_deliveries_batch(
+        conn,
+        "succeeded",
+        now_ms - succeeded_days * ms_per_day,
+        limit,
+      )
+    False -> Ok(0)
+  })
+  use dead_letter <- result.try(case dead_letter_days > 0 {
+    True ->
+      delete_old_deliveries_batch(
+        conn,
+        "dead_letter",
+        now_ms - dead_letter_days * ms_per_day,
+        limit,
+      )
+    False -> Ok(0)
+  })
+  use events <- result.try(case events_days > 0 {
+    True ->
+      delete_old_orphan_events_batch(
+        conn,
+        now_ms - events_days * ms_per_day,
+        limit,
+      )
+    False -> Ok(0)
+  })
+  let more = succeeded >= limit || dead_letter >= limit || events >= limit
+  Ok(PruneBatchOutcome(
+    counts: PruneCounts(succeeded:, dead_letter:, events:),
+    more:,
+  ))
+}
+
+fn delete_old_deliveries_batch(
+  conn: sqlight.Connection,
+  status: String,
+  cutoff_ms: Int,
+  limit: Int,
+) -> Result(Int, sqlight.Error) {
+  use _ <- result.try(sqlight.query(
+    "delete from deliveries where id in (
+       select id from deliveries
+       where status = ? and updated_at < ?
+       order by updated_at
+       limit ?
+     )",
+    on: conn,
+    with: [sqlight.text(status), sqlight.int(cutoff_ms), sqlight.int(limit)],
+    expecting: decode.success(Nil),
+  ))
+  changed_rows(conn)
+}
+
+fn delete_old_orphan_events_batch(
+  conn: sqlight.Connection,
+  cutoff_ms: Int,
+  limit: Int,
+) -> Result(Int, sqlight.Error) {
+  use _ <- result.try(sqlight.query(
+    "delete from events where id in (
+       select events.id from events
+       where events.received_at < ?
+         and not exists (
+           select 1 from deliveries where deliveries.event_id = events.id
+         )
+       order by events.received_at
+       limit ?
+     )",
+    on: conn,
+    with: [sqlight.int(cutoff_ms), sqlight.int(limit)],
+    expecting: decode.success(Nil),
+  ))
+  changed_rows(conn)
+}
+
 pub fn count_pending(conn: sqlight.Connection) -> Result(Int, sqlight.Error) {
   use rows <- result.try(
     sqlight.query(
@@ -892,6 +1029,19 @@ pub fn call_prune_dry_run(
   })
 }
 
+/// #80: 自動 prune の有界バッチ。1 回の呼び出しで storage actor を占有する
+/// 時間を limit 行分に抑え、dispatcher 側は結果を見て次バッチを呼ぶ。
+pub fn call_prune_batch(
+  store: Store,
+  now_ms: Int,
+  retention: Retention,
+  limit: Int,
+) -> Result(PruneBatchOutcome, sqlight.Error) {
+  try_call(store.subject, 5000, fn(reply) {
+    PruneBatch(reply:, now_ms:, retention:, limit:)
+  })
+}
+
 pub fn call_pending_count(store: Store) -> Result(Int, sqlight.Error) {
   try_call(store.subject, 5000, PendingCount)
 }
@@ -932,6 +1082,8 @@ fn handle(
       process.send(reply, prune(conn, now_ms, retention))
     PruneDryRun(reply:, now_ms:, retention:) ->
       process.send(reply, prune_dry_run(conn, now_ms, retention))
+    PruneBatch(reply:, now_ms:, retention:, limit:) ->
+      process.send(reply, prune_batch(conn, now_ms, retention, limit))
     PendingCount(reply:) -> process.send(reply, count_pending(conn))
     Ping(reply:) -> process.send(reply, ping(conn))
     ReadStatus(reply:) -> process.send(reply, status_snapshot(conn))

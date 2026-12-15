@@ -62,8 +62,9 @@ events_days = 30
 - `events_days`: 参照する Delivery が残っていない Event(孤児)を
   `received_at` から何日残すか
 
-0 より大きい値が 1 つでもあると、dispatcher が 1 時間に最大 1 回の頻度で
-自動削除をおこなう。手動実行は `vectum prune [--dry-run]`。削除の意味論は
+0 より大きい値が 1 つでもあると、dispatcher が起動後の最初の tick で 1 回、
+以降 1 時間に最大 1 回の頻度で有界バッチに分けて自動削除をおこなう。
+手動実行は `vectum prune [--dry-run]`。削除の意味論は
 [persistence.md](./persistence.md)、運用は [operations.md](./operations.md)。
 
 `[[routes]]` のフィルタ条件には、従来の AND 専用 `[[routes.filters]]` のほか、
@@ -101,7 +102,9 @@ Source / Destination には認証用の秘密を設定できる。検証規則�
 
 インライン（`hmac_secret` / `auth_bearer`）と環境変数参照（`*_env`）は**併設できない**。値が空・空白のみの場合も設定エラー。`*_env` が指す環境変数が存在しない場合も起動時エラーになる。どちらも未設定なら検証・付与しない。
 
-HMAC と Bearer は同時に設定できる。Source は両方の検証に合格しないと受理しない（AND）。Destination は両方のヘッダを送る。
+`auth_bearer` / `auth_bearer_env` の値は RFC 6750 の `b64token` として検証する。前後・内部の空白、タブ、CR/LF、制御文字を含む場合はインライン・環境変数とも設定エラーになり、エラー文言に値は含めない。Destination で `hmac_header = "Authorization"`（大小文字無視）と Bearer を併用すると `Authorization` が重複するため設定エラーになる。
+
+HMAC と Bearer は同時に設定できる。Source は両方の検証に合格しないと受理しない（AND）。Destination は両方のヘッダを送る（ただし `hmac_header` は `Authorization` 以外）。
 
 ```toml
 [[sources]]
@@ -131,7 +134,8 @@ auth_bearer_env = "NOTIFY_API_TOKEN"
 - `[retention]` の値が 0 以上の整数であること(負数はエラー)
 - `hmac_secret_env` が指す環境変数が存在する（validate / run 時）
 - `hmac_header` が空・空白でないこと（Source / Destination とも）
-- `auth_bearer` / `auth_bearer_env` の併設、空・空白のみの値、`auth_bearer_env` が指す環境変数の欠落は設定エラー（`hmac_secret` と同じ規則）
+- `auth_bearer` / `auth_bearer_env` の併設、空・空白のみの値、`auth_bearer_env` が指す環境変数の欠落は設定エラー（`hmac_secret` と同じ規則）。値が RFC 6750 `b64token` に反する（空白・タブ・CR/LF・制御文字など）場合も設定エラー
+- Destination で `hmac_header = "Authorization"`（大小文字無視）と Bearer Token を併用すると設定エラー（Authorization 重複防止）
 - Destination `type` が `http` であること
 
 検証に失敗すると起動しない。一方、既知セクション内の未知キーは

@@ -13,7 +13,7 @@
 | TOML | [tom](https://hex.pm/packages/tom) |
 | HMAC | [gleam_crypto](https://hex.pm/packages/gleam_crypto) SHA-256。Source 既定は GitHub 互換 `sha256=<hex>` |
 | Worker | Destination 単位ではなく、共有 worker pool + SQLite からの claim |
-| Retention | `[retention]` で 0 より大きい日数を指定した区分だけ自動削除する。dispatcher が 1 時間に最大 1 回、succeeded / dead_letter の Delivery と孤児 Event を 1 トランザクションで削除。手動実行は `vectum prune [--dry-run]`。0 / 未設定は無期限保持(#30) |
+| Retention | `[retention]` で 0 より大きい日数を指定した区分だけ自動削除する。dispatcher が起動後最初の tick で 1 回、以降 1 時間に最大 1 回、別プロセスの有界バッチ (各区分最大 500 行/トランザクション) で succeeded / dead_letter の Delivery と孤児 Event を削除。手動実行は `vectum prune [--dry-run]`(全体を 1 トランザクション)。0 / 未設定は無期限保持(#30,#80) |
 | Source 認証 | Source ごとの HMAC(`hmac_secret` / `hmac_secret_env`)と / または Bearer Token(`auth_bearer` / `auth_bearer_env`)。両方設定時は両方の合格が必要(AND、#38) |
 | Destination 秘密情報 | HMAC は `hmac_secret` / `hmac_secret_env`、Bearer Token は `auth_bearer` / `auth_bearer_env`(#38) |
 | Metrics | `GET /metrics` の Prometheus テキスト |

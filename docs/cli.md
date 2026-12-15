@@ -127,7 +127,8 @@ d-4	evt-3	audit	retry_scheduled	3	1770000100000	1770000090000	1770000000000	1770
 `[retention]` の保持日数を過ぎた terminal な行を削除する。`--dry-run` を
 付けると削除せずに削除対象の件数だけを表示する。`pending` / `delivering` /
 `retry_scheduled` は決して削除しない。削除は 1 トランザクションで
-「Delivery → 孤児になった Event」の順に実行される。
+「Delivery → 孤児になった Event」の順に実行される(自動 prune は
+dispatcher が有界バッチに分割して実行する)。
 
 HMAC secret は不要。`[storage] path` と `[retention]` だけを読み、
 sources / destinations の検証エラーがあっても実行できる。
@@ -157,6 +158,9 @@ deleted 3 deliveries and 3 events
 
 - `--status` / `--destination` / `--source` / `--type` / `--limit` は
   list 系コマンド専用。`show` / `status` / `run` / `dead` に付けるとエラーになる。
+- `--dry-run` は `prune` 専用。他のコマンドに付けるとエラーになる。
+  `prune` は HMAC secret 不要で `[storage] path` と `[retention]` だけを読み、
+  `[retention]` の値がすべて 0 の場合は何もせず終了コード 0 で終わる。
 - 大量データでも全件読み込まないよう、list 系は必ず `LIMIT` 付きの
   parameterized query で読む。
 - 出力の時刻は生の epoch ミリ秒。人間向け整形は将来の表示層の課題。

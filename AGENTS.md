@@ -4,7 +4,7 @@
 
 `vectum` v0.1.0 is a lightweight, self-hosted event router built with Gleam on the BEAM. HTTP webhooks are normalized into a common envelope, routed by TOML rules, and delivered to HTTP destinations. SQLite provides local persistence, at-least-once delivery, retries, and dead-letter operations without an external database.
 
-The supported deployment is single-node and offline-capable except for destination network access. There is no broker/cluster, web UI, or hot reload. Retention of completed data is automatic: when any `[retention]` value is above 0 the dispatcher prunes once an hour at most, and `vectum prune [--dry-run]` triggers the same transactional prune manually (#30).
+The supported deployment is single-node and offline-capable except for destination network access. There is no broker/cluster, web UI, or hot reload. Retention of completed data is automatic: when any `[retention]` value is above 0 the dispatcher prunes on the first tick after startup and at most once an hour thereafter using bounded batch transactions, and `vectum prune [--dry-run]` triggers a single-transaction prune manually (#30, #80).
 
 ## Architecture & Data Flow
 
@@ -12,7 +12,7 @@ The supported deployment is single-node and offline-capable except for destinati
 - Ingress: `src/vectum/ingress.gleam` serves `GET /health`, `/ready`, `/metrics`, and `POST` on each source's receive path (configured `path`, default `/events/<name>`). It resolves live actor references through `registry`, enforces shutdown admission and body limits, and maps typed rejection errors to HTTP status codes.
 - Admission: `src/vectum/accept.gleam` validates source/content type/HMAC & Bearer auth/JSON/event type, normalizes metadata, and calls `route.select_destinations`. `storage.call_accept` atomically persists the event and one pending delivery per unique destination before returning `202`. With both HMAC and Bearer configured on a source, both must pass (AND).
 - Core: `event`, `filter`, `route`, `config`, `hmac`, `bearer`, and `retry` are transport-independent value/validation modules. Keep HTTP, OTP, and FFI concerns at the edges.
-- Egress: `src/vectum/dispatcher.gleam` ticks every 200 ms, computes available concurrency, claims due rows, and runs guarded workers. `delivery.build_outgoing` creates the envelope and idempotency headers; results become success, retry (capped exponential backoff/jitter, or the server-specified time when a valid `Retry-After` is present), or dead letter. The same tick loop runs the retention prune at most once per hour when any `[retention]` value is above 0.
+- Egress: `src/vectum/dispatcher.gleam` ticks every 200 ms, computes available concurrency, claims due rows, and runs guarded workers. `delivery.build_outgoing` creates the envelope and idempotency headers; results become success, retry (capped exponential backoff/jitter, or the server-specified time when a valid `Retry-After` is present), or dead letter. The same tick loop schedules the retention prune on the first tick after startup and at most once per hour when any `[retention]` value is above 0; actual deletion runs asynchronously in bounded batches so ticks and intake are not blocked (#80).
 - Runtime: `supervisor.gleam` owns Metrics, Storage, and Dispatcher under a `OneForOne` tree. `storage.gleam` serializes SQLite access. `registry.gleam` stores live actor subjects and must be consulted after restarts; do not cache subjects across actor death.
 - Shutdown: `shutdown.gleam` plus the Erlang signal handler stop new intake/claims, drain accepted requests and workers until `VECTUM_SHUTDOWN_GRACE_MS` (default 10 seconds), then halt.
 
@@ -20,7 +20,7 @@ The supported deployment is single-node and offline-capable except for destinati
 
 - `src/vectum/`: flat snake_case Gleam modules; pure domain modules and OTP/HTTP edge modules live side by side.
 - `src/`: executable entrypoint plus `vectum_ffi.erl`, `vectum_signal_handler.erl`, and `vectum_httpc_ffi.erl` (direct inets httpc for delivery POSTs).
-- `test/`: gleeunit tests, local fixtures, and `http_ffi.erl` for raw TCP ingress checks.
+- `test/`: gleeunit tests, local fixtures, `http_ffi.erl` for raw TCP ingress checks, and `log_capture_ffi.erl` for stdout capture in secret-leak tests.
 - `examples/`: `minimal.toml` for secret-free validation, `router.toml` for HMAC / source `path`s / filters / fan-out, and `docker.toml` for container defaults.
 - `docs/`: specification and operational decisions; read `docs/README.md` for the intended order.
 - `.github/workflows/`: the CI workflow (`test` + `e2e-smoke` jobs). `tmp/` and `/data` are runtime/test storage locations and are ignored.
@@ -57,9 +57,9 @@ docker run --rm -p 8080:8080 -v ./data:/data vectum:0.1.0
 - Keep modules flat; use snake_case module/function names and PascalCase tagged unions/constructors.
 - Prefer pure functions over actor coupling. Return `Result` with typed errors; ingress translates errors to HTTP responses instead of raising.
 - Inject boundaries used by tests, such as environment lookup and outbound send functions. Stateful tests use real SQLite actors with `:memory:` databases and local stub closures.
-- Treat the Storage actor as the SQLite serialization boundary. Preserve transaction atomicity, the unique `(event_id, destination)` invariant, the `status = 'delivering'` guard, and the claim-token check on mark operations (a late completion from a reaped worker must not overwrite a newer claim). Retention prune deletes terminal rows in one transaction (deliveries first, then orphaned events).
+- Treat the Storage actor as the SQLite serialization boundary. Preserve transaction atomicity, the unique `(event_id, destination)` invariant, the `status = 'delivering'` guard, and the claim-token check on mark operations (a late completion from a reaped worker must not overwrite a newer claim). Manual retention prune deletes terminal rows in one transaction (deliveries first, then orphaned events); automatic dispatcher prune uses bounded batch transactions with the same ordering (#80).
 - Routing uses exact or `*` event types, dotted paths, and stable destination deduplication. `[[routes.filters]]` combine with AND; `[routes.condition]` groups (`op` = `all` / `any`) express OR / nested conditions (max 4 levels) and cannot coexist with `filters` on the same route. Metadata keys are normalized case-insensitively.
-- Outbound requests always include `Content-Type: application/json`, `X-Event-Id`, and `Idempotency-Key` (both IDs match); destination HMAC and Bearer (`Authorization`, via `auth_bearer`/`auth_bearer_env`) headers are optional per-destination settings.
+- Outbound requests always include `Content-Type: application/json`, `X-Event-Id`, and `Idempotency-Key` (both IDs match); destination HMAC and Bearer (`Authorization`, via `auth_bearer`/`auth_bearer_env`) headers are optional per-destination settings. Bearer token values must match RFC 6750 `b64token` (config rejects whitespace/control characters without echoing the value); a destination cannot combine Bearer with `hmac_header = "Authorization"` (#79).
 - Use `registry` lookups for actor references on every request/tick. FFI belongs in the Erlang `*_ffi.erl` files with a thin Gleam wrapper.
 - Logs are single-line JSON on stdout. `[log]` TOML configuration is not implemented. A source's configured `path` is its matched receive path; the default is `/events/<name>` when unset. Config changes require a restart.
 
@@ -84,9 +84,9 @@ docker run --rm -p 8080:8080 -v ./data:/data vectum:0.1.0
 
 ## Testing & QA
 
-- Framework: gleeunit, entered through `test/vectum_test.gleam` calling `gleeunit.main()`. There are 18 `*_test.gleam` files (17 test modules plus the runner) with 219 exported `pub fn *_test` tests.
+- Framework: gleeunit, entered through `test/vectum_test.gleam` calling `gleeunit.main()`. There are 18 `*_test.gleam` files (17 test modules plus the runner) with 231 exported `pub fn *_test` tests.
 - Run `gleam test` for the full suite; no per-file command, coverage configuration, upload, or minimum coverage gate is documented.
 - Pure tests construct `Event`, filters, routes, retry policies, config TOML, HMAC inputs, and CLI values inline. Stateful tests use real `sqlight` `:memory:` connections/actors, injected send closures, process kills, panic closures, and bounded polling helpers.
-- Test isolation is explicit because gleeunit has no shared setup/teardown. File-backed cases clean `tmp/vectum-{recover,wal,durability,corrupt}-test.db` and SQLite sidecars.
+- Test isolation is explicit because gleeunit has no shared setup/teardown. File-backed cases clean `tmp/vectum-*-test.db` and SQLite sidecars.
 - Ingress tests start real Mist listeners bound to port 0 (OS-assigned), receive the actual port through mist's `after_start` callback, and send raw TCP requests. One delivery test intentionally attempts `127.0.0.1:9`; the suite is mostly local but is not purely in-memory.
 - CI (`.github/workflows/test.yml`) provisions OTP 29, Gleam 1.18.1, rebar3, and SQLite headers. The `test` job runs `gleam deps download`, `gleam test`, `gleam build`, example-config `validate`, and `gleam format --check src test`; a separate `e2e-smoke` job runs `scripts/e2e_smoke.sh`.

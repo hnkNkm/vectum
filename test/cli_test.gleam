@@ -1,9 +1,17 @@
 import gleam/dict
+import gleam/dynamic/decode
 import gleam/option.{None, Some}
 import gleam/string
+import simplifile
+import sqlight
+import vectum/app
 import vectum/cli
+import vectum/clock
 import vectum/event
 import vectum/storage.{Delivery}
+
+@external(erlang, "log_capture_ffi", "capture")
+fn capture_output(body: fn() -> Nil) -> String
 
 pub fn parse_run_and_validate_test() {
   let assert cli.Run("router.toml") = cli.parse([])
@@ -307,4 +315,162 @@ pub fn format_status_output_test() {
   let text2 = cli.format_status("p.db", empty, 200_000)
   assert string.contains(text2, "oldest_open_since_ms") == False
   assert string.contains(text2, "oldest_open_age_s") == False
+}
+
+// --- #80: prune CLI の実 DB dry-run / live テスト ---
+
+fn remove_cli_prune_files(path: String) -> Nil {
+  let _ = simplifile.delete(path)
+  let _ = simplifile.delete(path <> "-wal")
+  let _ = simplifile.delete(path <> "-shm")
+  let _ = simplifile.delete(path <> "-journal")
+  Nil
+}
+
+fn scalar(conn: sqlight.Connection, sql: String) -> Int {
+  let assert Ok(rows) =
+    sqlight.query(sql, on: conn, with: [], expecting: {
+      use n <- decode.field(0, decode.int)
+      decode.success(n)
+    })
+  case rows {
+    [n] -> n
+    _ -> 0
+  }
+}
+
+fn seed_cli_prune_db(conn: sqlight.Connection, now_ms: Int) -> Nil {
+  let old = now_ms - 2 * 86_400_000
+  let insert_event = fn(id: String, received_at: Int) {
+    let assert Ok(_) =
+      sqlight.query(
+        "insert into events
+         (id, source, event_type, timestamp, received_at, payload, metadata)
+         values (?, 'internal', 'ping', '2026-01-01T00:00:00.000Z', ?, '{}', '{}')",
+        on: conn,
+        with: [sqlight.text(id), sqlight.int(received_at)],
+        expecting: decode.success(Nil),
+      )
+    Nil
+  }
+  let insert_delivery = fn(
+    id: String,
+    event_id: String,
+    status: String,
+    updated_at: Int,
+  ) {
+    let assert Ok(_) =
+      sqlight.query(
+        "insert into deliveries
+         (id, event_id, destination, status, attempts, next_attempt_at,
+          last_attempt_at, last_error, created_at, updated_at)
+         values (?, ?, 'audit', ?, 0, 0, null, null, ?, ?)",
+        on: conn,
+        with: [
+          sqlight.text(id),
+          sqlight.text(event_id),
+          sqlight.text(status),
+          sqlight.int(updated_at),
+          sqlight.int(updated_at),
+        ],
+        expecting: decode.success(Nil),
+      )
+    Nil
+  }
+
+  insert_event("e-succ-old", old)
+  insert_delivery("d-succ-old", "e-succ-old", "succeeded", old)
+  insert_event("e-dead-old", old)
+  insert_delivery("d-dead-old", "e-dead-old", "dead_letter", old)
+  // 保護対象: delivering / pending は古くても残る
+  insert_event("e-deliv-old", old)
+  insert_delivery("d-deliv-old", "e-deliv-old", "delivering", old)
+  insert_event("e-pending-old", old)
+  insert_delivery("d-pending-old", "e-pending-old", "pending", old)
+  // 新しい terminal 行は残る
+  insert_event("e-fresh", now_ms)
+  insert_delivery("d-fresh", "e-fresh", "succeeded", now_ms)
+  // 古い孤児 Event は削除対象
+  insert_event("e-orphan-old", old)
+  Nil
+}
+
+/// #80: 実 DB に対して `vectum prune --dry-run` が件数のみ表示して削除せず、
+/// 続く live 実行が期限切れ terminal 行と孤児 Event だけ削除し、protected
+/// 行 (`delivering` / `pending`) を残すこと。
+pub fn cli_prune_dry_run_and_live_on_real_db_test() {
+  let config_path = "tmp/vectum-cli-prune-test.toml"
+  let db_path = "tmp/vectum-cli-prune-test.db"
+  let _ = simplifile.create_directory("tmp")
+  remove_cli_prune_files(db_path)
+  let _ = simplifile.delete(config_path)
+
+  let config_text =
+    "
+[storage]
+path = \"tmp/vectum-cli-prune-test.db\"
+
+[retention]
+succeeded_days = 1
+dead_letter_days = 1
+events_days = 1
+"
+  let assert Ok(_) = simplifile.write(config_path, config_text)
+
+  let now = clock.now_ms()
+  let assert Ok(conn) = storage.connect(db_path)
+  let assert Ok(_) = storage.migrate(conn)
+  seed_cli_prune_db(conn, now)
+  let assert Ok(_) = sqlight.close(conn)
+
+  let dry_output =
+    capture_output(fn() {
+      app.run_command(["prune", "--dry-run", "--config", config_path])
+      Nil
+    })
+  assert string.contains(dry_output, "succeeded_deliveries\t1")
+  assert string.contains(dry_output, "dead_letter_deliveries\t1")
+  assert string.contains(dry_output, "events\t3")
+  assert string.contains(dry_output, "would delete 2 deliveries and 3 events")
+  assert string.contains(dry_output, "no changes made")
+
+  // dry-run は 1 行も変更しない
+  let assert Ok(check) = sqlight.open(db_path)
+  assert scalar(check, "select count(*) from deliveries") == 5
+  assert scalar(check, "select count(*) from events") == 6
+  let assert Ok(_) = sqlight.close(check)
+
+  let live_output =
+    capture_output(fn() {
+      app.run_command(["prune", "--config", config_path])
+      Nil
+    })
+  assert string.contains(live_output, "deleted 2 deliveries and 3 events")
+
+  let assert Ok(after) = sqlight.open(db_path)
+  assert scalar(after, "select count(*) from deliveries") == 3
+  assert scalar(after, "select count(*) from events") == 3
+  // protected 行とその Event は残る
+  assert scalar(
+      after,
+      "select count(*) from deliveries where id = 'd-deliv-old' and status = 'delivering'",
+    )
+    == 1
+  assert scalar(
+      after,
+      "select count(*) from deliveries where id = 'd-pending-old' and status = 'pending'",
+    )
+    == 1
+  assert scalar(after, "select count(*) from events where id = 'e-deliv-old'")
+    == 1
+  assert scalar(after, "select count(*) from events where id = 'e-pending-old'")
+    == 1
+  assert scalar(after, "select count(*) from events where id = 'e-succ-old'")
+    == 0
+  assert scalar(after, "select count(*) from events where id = 'e-orphan-old'")
+    == 0
+  let assert Ok(_) = sqlight.close(after)
+
+  let _ = simplifile.delete(config_path)
+  remove_cli_prune_files(db_path)
 }

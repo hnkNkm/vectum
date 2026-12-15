@@ -686,7 +686,7 @@ fn seed_prune_db(conn: sqlight.Connection) -> #(Int, Int, Int) {
     "dead_letter",
     ago(25),
   )
-  // 未完了は古くても絶対に残る
+  // 未完了は古くても絶対に残る (pending / delivering / retry_scheduled)
   insert_event_at(conn, "e-rsv-old", ago(70))
   insert_delivery_at(
     conn,
@@ -698,6 +698,15 @@ fn seed_prune_db(conn: sqlight.Connection) -> #(Int, Int, Int) {
   )
   insert_event_at(conn, "e-open-old", ago(70))
   insert_delivery_at(conn, "d-open-old", "e-open-old", "ci", "pending", ago(70))
+  insert_event_at(conn, "e-deliv-old", ago(70))
+  insert_delivery_at(
+    conn,
+    "d-deliv-old",
+    "e-deliv-old",
+    "ci",
+    "delivering",
+    ago(70),
+  )
   // 孤児 Event: 古いのは削除、新しいのは残る
   insert_event_at(conn, "e-orphan-old", ago(70))
   insert_event_at(conn, "e-orphan-fresh", ago(5))
@@ -765,15 +774,18 @@ pub fn prune_deletes_only_expired_terminal_rows_test() {
   let assert Ok(rsv) =
     storage.list_deliveries(conn, Some(storage.RetryScheduled), None, 100)
   assert list.map(rsv, fn(d) { d.id }) == ["d-rsv-old"]
+  let assert Ok(delivering) =
+    storage.list_deliveries(conn, Some(storage.Delivering), None, 100)
+  assert list.map(delivering, fn(d) { d.id }) == ["d-deliv-old"]
 
   // 残る Event: 未完了 Delivery が残る古いもの、新しいもの、孤児でないもの
   let assert Ok(events) = storage.list_events(conn, None, None, 100)
   let event_ids = list.map(events, fn(e) { e.id })
-  assert list.length(event_ids) == 7
+  assert list.length(event_ids) == 8
   list.each(
     [
-      "e-dead-new", "e-open-old", "e-orphan-fresh", "e-rsv-old", "e-succ-edge",
-      "e-succ-new", "e-succ-old",
+      "e-dead-new", "e-deliv-old", "e-open-old", "e-orphan-fresh", "e-rsv-old",
+      "e-succ-edge", "e-succ-new", "e-succ-old",
     ],
     fn(id) {
       assert list.contains(event_ids, id)
@@ -891,6 +903,85 @@ pub fn prune_dry_run_reports_counts_without_mutating_test() {
   // dry-run の後に実 prune すると同じ件数だけ消える
   let assert Ok(pruned) = storage.prune(conn, 100 * day_ms, retention)
   assert pruned == first
+}
+
+/// #80: 自動 prune 用の有界バッチは limit 件ずつ削除し、more で継続を
+/// 示す。全バッチを回し切ると一括 prune と同じ件数が消え、未完了
+/// (`delivering` / `pending` / `retry_scheduled`) は残る。
+fn drain_prune_batches(
+  conn: sqlight.Connection,
+  now_ms: Int,
+  retention: storage.Retention,
+  limit: Int,
+  totals: storage.PruneCounts,
+) -> storage.PruneCounts {
+  let assert Ok(batch) = storage.prune_batch(conn, now_ms, retention, limit)
+  assert batch.counts.succeeded <= limit
+  assert batch.counts.dead_letter <= limit
+  assert batch.counts.events <= limit
+  let totals =
+    storage.PruneCounts(
+      succeeded: totals.succeeded + batch.counts.succeeded,
+      dead_letter: totals.dead_letter + batch.counts.dead_letter,
+      events: totals.events + batch.counts.events,
+    )
+  case batch.more {
+    True -> drain_prune_batches(conn, now_ms, retention, limit, totals)
+    False -> totals
+  }
+}
+
+pub fn prune_batch_paginates_and_preserves_protected_rows_test() {
+  use conn <- with_db
+  let #(expected_succ, expected_dead, expected_events) = seed_prune_db(conn)
+  let retention =
+    storage.Retention(succeeded_days: 10, dead_letter_days: 30, events_days: 20)
+  let now = 100 * day_ms
+  let assert Ok(first) = storage.prune_batch(conn, now, retention, 1)
+  // 各区分 1 件ずつ削除し、まだ残りがあるので more=true
+  assert first.counts.succeeded == 1
+  assert first.counts.dead_letter == 1
+  assert first.counts.events <= 1
+  assert first.more == True
+
+  let totals = drain_prune_batches(conn, now, retention, 1, first.counts)
+  assert totals
+    == storage.PruneCounts(
+      succeeded: expected_succ,
+      dead_letter: expected_dead,
+      events: expected_events,
+    )
+
+  // 保護対象(未完了 3 状態)とその Event は残る
+  let assert Ok(delivering) =
+    storage.list_deliveries(conn, Some(storage.Delivering), None, 100)
+  assert list.map(delivering, fn(d) { d.id }) == ["d-deliv-old"]
+  let assert Ok(pending) =
+    storage.list_deliveries(conn, Some(storage.Pending), None, 100)
+  assert list.map(pending, fn(d) { d.id }) == ["d-open-old"]
+  let assert Ok(rsv) =
+    storage.list_deliveries(conn, Some(storage.RetryScheduled), None, 100)
+  assert list.map(rsv, fn(d) { d.id }) == ["d-rsv-old"]
+  let assert Ok(_) = storage.get_event(conn, "e-deliv-old")
+  let assert Ok(_) = storage.get_event(conn, "e-open-old")
+  let assert Ok(_) = storage.get_event(conn, "e-rsv-old")
+}
+
+/// #80: retention prune の範囲検索に使う索引が schema に存在する。
+pub fn retention_prune_indexes_exist_test() {
+  use conn <- with_db
+  let assert Ok(rows) =
+    sqlight.query(
+      "select name from sqlite_master where type = 'index'",
+      on: conn,
+      with: [],
+      expecting: {
+        use name <- decode.field(0, decode.string)
+        decode.success(name)
+      },
+    )
+  assert list.contains(rows, "idx_events_received_at")
+  assert list.contains(rows, "idx_deliveries_status_updated_at")
 }
 
 /// prune 中に 1 文でも失敗したら全体がロールバックされ、状態が変わらない。

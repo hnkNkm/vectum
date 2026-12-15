@@ -46,7 +46,7 @@
 - 実行中に滞留した delivering を dispatcher の reaper が定期的に検出して pending に戻す(閾値は実効タイムアウト最大値 ×2、最低 10 秒)
 - `GET /health`、`GET /ready`、構造化 JSON ログ
 - Read-only 運用 CLI(`status` / `events list|show` / `deliveries list|show`)。SELECT のみで状態を変えず、`--limit` 既定 50・上限 1000。存在しない ID は非 0 終了(#31)
-- 自動 retention と手動 prune を実装: `[retention]` の保持日数(0 は無期限保持)を過ぎた terminal な Delivery(`succeeded` / `dead_letter`)と孤児 Event を、dispatcher が 1 時間に最大 1 回、または `vectum prune [--dry-run]` で同一トランザクション削除する。`pending` / `delivering` / `retry_scheduled` は対象外(#30)
+- 自動 retention と手動 prune を実装: `[retention]` の保持日数(0 は無期限保持)を過ぎた terminal な Delivery(`succeeded` / `dead_letter`)と孤児 Event を削除する。dispatcher は起動後の最初の tick で 1 回、以降 1 時間に最大 1 回、有界バッチに分割して自動実行する。手動の `vectum prune [--dry-run]` は同一トランザクションで削除する。`pending` / `delivering` / `retry_scheduled` は対象外(#30,#80)
 - オフライン起動（Destination が Internet 上ならその通信のみ必要）
 - HTTPS Destination は httpc TLS。Ingress TLS は reverse proxy 前提
 

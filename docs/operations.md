@@ -61,19 +61,22 @@ SELECT のみで、retry や削除などの操作は `dead retry` / `dead delete
 ## 保持期間と prune (#30)
 
 `[retention]` を設定すると、完了済みデータを保持日数後に自動削除できる
-(未設定・0 なら無期限保持)。dispatcher が 1 時間に最大 1 回、
-次のルールで削除する。
+(未設定・0 なら無期限保持)。dispatcher は起動後の最初の tick で 1 回
+prune し、以降 1 時間に最大 1 回、次のルールで削除する。
 
 - `succeeded` の Delivery: `updated_at` が `succeeded_days` より古い行
 - `dead_letter` の Delivery: `updated_at` が `dead_letter_days` より古い行
 - Event: `received_at` が `events_days` より古く、参照する Delivery が
   残っていない孤児だけ
 
-`pending` / `delivering` / `retry_scheduled` は削除しない。削除は 1
-トランザクション(Delivery → 孤児 Event の順)で、失敗時は全体が
-ロールバックされる。実行はログ `retention_pruned`、メトリクス
-`retention_deleted_deliveries_total` / `retention_deleted_events_total`
-で観測できる。
+`pending` / `delivering` / `retry_scheduled` は削除しない。自動 prune は
+別プロセスが有界バッチ(各区分最大 500 行/トランザクション)に分割して
+実行するため、dispatcher の tick や受付・claim を長時間ブロックしない。
+各バッチは「Delivery → 孤児 Event」の順で、失敗時はそのバッチが
+ロールバックされる。手動の `vectum prune` は従来どおり全体を 1
+トランザクションで削除する。実行はログ `retention_pruned` /
+`retention_prune_failed`、メトリクス `retention_deleted_deliveries_total` /
+`retention_deleted_events_total` で観測できる。
 
 手動実行もできる(HMAC secret 不要。`[storage] path` と `[retention]` だけ読む)。
 
