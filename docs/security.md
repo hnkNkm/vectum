@@ -25,14 +25,14 @@ Source 受信と Destination 配送の両方で `Authorization: Bearer <token>` 
 Authorization: Bearer <token>
 ```
 
-設定は `auth_bearer`（インライン）または `auth_bearer_env`（環境変数参照）。規則は HMAC secret と同じ: 併設は拒否、空・空白のみの値は拒否、`auth_bearer_env` が指す変数が無いと `validate` / `run` は失敗する。秘密を TOML に直書きせず環境変数を使うことを推奨する。
+設定は `auth_bearer`（インライン）または `auth_bearer_env`（環境変数参照）。規則は HMAC secret と同じ: 併設は拒否、空・空白のみの値は拒否、`auth_bearer_env` が指す変数が無いと `validate` / `run` は失敗する。さらに値は RFC 6750 の `b64token`（`1*( ALPHA / DIGIT / "-" / "." / "_" / "~" / "+" / "/" ) *"="`）として検証し、前後・内部の空白、タブ、CR/LF、制御文字を含む場合はインライン・環境変数の双方で設定エラーにする。エラー文言に値は含めない。秘密を TOML に直書きせず環境変数を使うことを推奨する。
 
 | 用途 | 挙動 |
 | --- | --- |
-| Source | `Authorization` の scheme を大小文字非依存で解釈し、token を定数時間比較（`crypto.secure_compare`、hmac と同様）で検証する。欠落・不一致は `401` で拒否 |
-| Destination | 設定されていれば配送リクエストに常に `Authorization: Bearer <token>` を付与する |
+| Source | `Authorization` の scheme を大小文字非依存で解釈し、scheme と token の区切りは RFC 7235 の `1*SP`（1 つ以上の半角スペース）を許容する（タブは拒否）。token は SHA-256 ダイジェスト同士を `crypto.secure_compare` で定数時間比較する。`secure_compare` は長さ不一致で即 false になるため、生トークンではなく固定長ダイジェストを比較して長さの漏洩を避ける。欠落・不一致は `401` で拒否 |
+| Destination | 設定されていれば配送リクエストに常に `Authorization: Bearer <token>` を付与する。`hmac_header` を `Authorization`（大小文字無視）にしたまま Bearer を併用すると Authorization が重複するため設定エラー |
 
-HMAC と Bearer は併用できる。両方設定した Source は**両方の検証に合格しないと受理しない（AND）**。Destination は両方設定していれば署名ヘッダと Authorization の両方を送る。
+HMAC と Bearer は併用できる。両方設定した Source は**両方の検証に合格しないと受理しない（AND）**。Destination は両方設定していれば署名ヘッダと Authorization の両方を送る（`hmac_header` が Authorization の場合は設定エラー）。
 
 token は構造化ログ・Event Metadata・エラー文言・`last_error` に一切載せない。受信 Metadata は `Authorization` ヘッダを設定の有無にかかわらず常に除外する。
 

@@ -1,5 +1,7 @@
 import gleam/erlang/process
-import gleam/option.{None, Some}
+import gleam/list
+import gleam/option.{None, Some, unwrap}
+import gleam/string
 import vectum/accept
 import vectum/clock
 import vectum/config
@@ -8,6 +10,9 @@ import vectum/dispatcher
 import vectum/id
 import vectum/metrics
 import vectum/storage
+
+@external(erlang, "log_capture_ffi", "capture")
+fn capture_output(body: fn() -> Nil) -> String
 
 const toml = "
 [storage]
@@ -211,4 +216,92 @@ pub fn reaped_delivery_redelivers_and_counts_test() {
   let assert Ok(snap) = metrics.snapshot(metrics)
   assert snap.reaped == 1
   assert snap.deliveries_success == 1
+}
+
+// --- #79: Destination Bearer token の漏洩防止 ---
+
+const bearer_dest_token = "tok-last-error-secret"
+
+const bearer_dest_toml = "
+[storage]
+path = \":memory:\"
+
+[[sources]]
+name = \"internal\"
+type_from_json = \"type\"
+
+[[destinations]]
+name = \"audit\"
+url = \"http://127.0.0.1:9/events\"
+auth_bearer = \"tok-last-error-secret\"
+
+[[routes]]
+name = \"all\"
+source = \"internal\"
+event = \"*\"
+destinations = [\"audit\"]
+
+[delivery]
+max_attempts = 2
+jitter = false
+initial_backoff_ms = 1
+max_backoff_ms = 1
+"
+
+/// #79: Destination の token は Authorization ヘッダ以外 (URL / body /
+/// 他ヘッダ) に出ず、配送ログ・last_error にも現れない。
+pub fn bearer_token_does_not_leak_into_last_error_or_logs_test() {
+  let assert Ok(parsed) =
+    config.parse_with(bearer_dest_toml, fn(_) { Error(Nil) })
+  let assert Ok(store) = storage.start(":memory:")
+  let assert Ok(metrics) = metrics.start()
+  let assert Ok(accepted) =
+    accept.normalize(
+      parsed,
+      "internal",
+      "application/json",
+      [],
+      "{\"type\":\"ping\"}",
+      clock.now_rfc3339(),
+      "evt-bearer-leak",
+    )
+  let assert Ok([_queued]) =
+    storage.call_accept(
+      store,
+      accepted.event,
+      accepted.destinations,
+      clock.now_ms(),
+      ["bearer-leak-d"],
+    )
+  let assert Ok([claimed]) = storage.call_claim_due(store, clock.now_ms(), 10)
+
+  let captured =
+    capture_output(fn() {
+      dispatcher.process_one(
+        parsed,
+        store,
+        metrics,
+        fn(outgoing) {
+          assert list.key_find(outgoing.headers, "authorization")
+            == Ok("Bearer " <> bearer_dest_token)
+          let leaked =
+            list.filter(outgoing.headers, fn(pair) {
+              pair.0 != "authorization"
+              && string.contains(pair.1, bearer_dest_token)
+            })
+          assert leaked == []
+          assert !string.contains(outgoing.body, bearer_dest_token)
+          assert !string.contains(outgoing.url, bearer_dest_token)
+          delivery.Status(400, None)
+        },
+        claimed,
+      )
+      Nil
+    })
+  assert string.contains(captured, "delivery_dead")
+  assert !string.contains(captured, bearer_dest_token)
+
+  let assert Ok([dead]) = storage.call_list_dead(store)
+  assert dead.last_error == Some("http 400")
+  assert !string.contains(unwrap(dead.last_error, or: ""), bearer_dest_token)
 }

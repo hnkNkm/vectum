@@ -1,9 +1,17 @@
 import gleam/dict
 import gleam/list
+import gleam/option.{None}
 import gleam/string
 import vectum/accept
 import vectum/config
+import vectum/event
 import vectum/hmac
+import vectum/ingress
+import vectum/metrics
+import vectum/storage
+
+@external(erlang, "log_capture_ffi", "capture")
+fn capture_output(body: fn() -> Nil) -> String
 
 const toml = "
 [[sources]]
@@ -213,6 +221,21 @@ pub fn bearer_scheme_is_case_insensitive_test() {
     )
 }
 
+/// #79: RFC 7235 の credentials は `1*SP` を許容するため、scheme と token
+/// の間の複数スペースを受理する (タブは同 RFC の SP ではないので拒否)。
+pub fn bearer_multiple_spaces_after_scheme_is_accepted_test() {
+  let assert Ok(accept.Accepted(..)) =
+    accept.normalize(
+      bearer_cfg(),
+      "tok",
+      "application/json",
+      [#("authorization", "Bearer   " <> bearer_token)],
+      "{}",
+      "t",
+      "id",
+    )
+}
+
 pub fn bearer_missing_token_is_401_test() {
   let assert Error(accept.Reject(401, "bearer failure")) =
     accept.normalize(
@@ -233,6 +256,7 @@ pub fn bearer_wrong_or_malformed_token_is_401_test() {
     "Basic dXNlcjpwYXNz",
     "bearer",
     "Bearer a b",
+    "Bearer\t" <> bearer_token,
     "Bearer " <> bearer_token <> " extra",
     "",
   ]
@@ -324,4 +348,55 @@ pub fn bearer_not_configured_source_still_passes_without_auth_test() {
       "t",
       "id",
     )
+}
+
+/// #79: Bearer token が受理/拒否ログ、Event Metadata、Event envelope、
+/// エラー文言のいずれにも現れないことを固定する。
+pub fn bearer_token_does_not_leak_into_logs_or_event_test() {
+  let assert Ok(store) = storage.start(":memory:")
+  let assert Ok(m) = metrics.start()
+
+  let accepted_logs =
+    capture_output(fn() {
+      let _ =
+        ingress.persist_admitted(
+          bearer_cfg(),
+          store,
+          m,
+          "tok",
+          "application/json",
+          [#("authorization", "Bearer " <> bearer_token)],
+          "{}",
+        )
+      Nil
+    })
+  assert string.contains(accepted_logs, "event_accepted")
+  assert !string.contains(accepted_logs, bearer_token)
+
+  // 永続化された Event の Metadata / envelope にも token は載らない。
+  let assert Ok([persisted]) = storage.call_list_events(store, None, None, 10)
+  assert dict.get(persisted.metadata, "authorization") == Error(Nil)
+  assert list.all(dict.values(persisted.metadata), fn(value) {
+    !string.contains(value, bearer_token)
+  })
+  assert !string.contains(event.envelope_string(persisted), bearer_token)
+
+  // 拒否ログ・理由にも設定 token も提示 token も載らない。
+  let rejected_logs =
+    capture_output(fn() {
+      let _ =
+        ingress.persist_admitted(
+          bearer_cfg(),
+          store,
+          m,
+          "tok",
+          "application/json",
+          [#("authorization", "Bearer wrong-LEAKMARK-token")],
+          "{}",
+        )
+      Nil
+    })
+  assert string.contains(rejected_logs, "event_rejected")
+  assert !string.contains(rejected_logs, bearer_token)
+  assert !string.contains(rejected_logs, "wrong-LEAKMARK-token")
 }

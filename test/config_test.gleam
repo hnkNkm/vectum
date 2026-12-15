@@ -1100,6 +1100,162 @@ auth_bearer = \"dst-inline\"
   assert src.bearer_token == Some("src-token")
 }
 
+// --- #79: Bearer Token の値検証・Authorization 重複拒否 ---
+
+const leak_marker = "LEAKMARK"
+
+/// Source / Destination × inline で、前後空白・内部空白・タブ・CRLF・
+/// 制御文字を含む auth_bearer が拒否されること。
+pub fn invalid_inline_bearer_values_are_rejected_test() {
+  // TOML basic string としての literal と、検証対象の値。
+  let cases = [
+    #("\"  LEAKMARK\"", "  LEAKMARK"),
+    // 先頭空白
+    #("\"LEAKMARK  \"", "LEAKMARK  "),
+    // 末尾空白
+    #("\"LEAK MARK\"", "LEAK MARK"),
+    // 内部空白
+    #("\"LEAK\\tMARK\"", "LEAK\tMARK"),
+    // タブ
+    #("\"LEAK\\r\\nMARK\"", "LEAK\r\nMARK"),
+    // CRLF
+    #("\"LEAK\\u0001MARK\"", "LEAK\u{0001}MARK"),
+    // 制御文字
+  ]
+  list.each(["source", "destination"], fn(kind) {
+    list.each(cases, fn(pair) {
+      let #(toml_value, raw) = pair
+      let toml = bearer_toml(kind, "auth_bearer = " <> toml_value <> "\n")
+      let assert Error(config.ConfigError(messages)) =
+        config.parse_with(toml, getenv)
+      assert list.any(messages, fn(m) {
+        string.contains(m, "auth_bearer") && string.contains(m, "invalid")
+      })
+      assert list.all(messages, fn(m) { !string.contains(m, raw) })
+      assert list.all(messages, fn(m) { !string.contains(m, leak_marker) })
+    })
+  })
+}
+
+/// Source / Destination × env で、同じ不正値が拒否され、エラーに値も
+/// 環境変数名以外の秘密も出ないこと。
+pub fn invalid_env_bearer_values_are_rejected_test() {
+  let cases = [
+    "  LEAKMARK",
+    "LEAKMARK  ",
+    "LEAK MARK",
+    "LEAK\tMARK",
+    "LEAK\r\nMARK",
+    "LEAK\u{0001}MARK",
+  ]
+  list.each(["source", "destination"], fn(kind) {
+    list.each(cases, fn(value) {
+      let toml = bearer_toml(kind, "auth_bearer_env = \"LEAK_TOKEN\"\n")
+      let assert Error(config.ConfigError(messages)) =
+        config.parse_with(toml, fn(_) { Ok(value) })
+      assert list.any(messages, fn(m) {
+        string.contains(m, "auth_bearer")
+        && string.contains(m, "invalid")
+        && string.contains(m, "LEAK_TOKEN")
+      })
+      assert list.all(messages, fn(m) { !string.contains(m, value) })
+      assert list.all(messages, fn(m) { !string.contains(m, leak_marker) })
+    })
+  })
+}
+
+/// RFC 6750 b64token の形態 (`=` padding は末尾のみ) を検証する。
+pub fn invalid_b64token_shapes_are_rejected_test() {
+  let invalid = ["=", "==", "=abc", "abc=d"]
+  list.each(["source", "destination"], fn(kind) {
+    list.each(invalid, fn(token) {
+      let toml = bearer_toml(kind, "auth_bearer = \"" <> token <> "\"\n")
+      let assert Error(config.ConfigError(messages)) =
+        config.parse_with(toml, getenv)
+      assert list.any(messages, fn(m) {
+        string.contains(m, "invalid auth_bearer")
+      })
+    })
+  })
+}
+
+/// b64token で許される全文字種と `=` padding は受理される。
+pub fn valid_b64token_values_are_accepted_test() {
+  let valid_tokens = [
+    "tok-123",
+    "abc.DEF_123~+/",
+    "dG9rZW4=",
+    "a===",
+  ]
+  list.each(["source", "destination"], fn(kind) {
+    list.each(valid_tokens, fn(token) {
+      let toml = bearer_toml(kind, "auth_bearer = \"" <> token <> "\"\n")
+      let assert Ok(parsed) = config.parse_with(toml, getenv)
+      case kind {
+        "source" -> {
+          let assert Ok(src) = config.find_source(parsed, "s")
+          assert src.bearer_token == Some(token)
+        }
+        _ -> {
+          let assert Ok(config.HttpDestination(bearer_token:, ..)) =
+            config.find_destination(parsed, "ok")
+          assert bearer_token == Some(token)
+        }
+      }
+    })
+  })
+}
+
+/// Destination で hmac_header = Authorization と Bearer を併用すると
+/// Authorization が重複するため設定エラー。Bearer が無ければ許可。
+pub fn destination_authorization_hmac_header_with_bearer_is_rejected_test() {
+  let toml =
+    "
+[[sources]]
+name = \"s\"
+type_fixed = \"ping\"
+[[destinations]]
+name = \"out\"
+url = \"http://127.0.0.1/x\"
+hmac_secret = \"hmac-secret\"
+hmac_header = \"Authorization\"
+auth_bearer = \"tok-secret\"
+"
+  let assert Error(config.ConfigError(messages)) =
+    config.parse_with(toml, getenv)
+  assert list.any(messages, fn(m) {
+    string.contains(m, "destination out")
+    && string.contains(m, "hmac_header")
+    && string.contains(m, "Authorization")
+  })
+  assert list.all(messages, fn(m) {
+    !string.contains(m, "tok-secret") && !string.contains(m, "hmac-secret")
+  })
+
+  // ヘッダ名の大小文字を無視して検出する。
+  let lower =
+    string.replace(
+      toml,
+      "hmac_header = \"Authorization\"",
+      "hmac_header = \"authorization\"",
+    )
+  let assert Error(config.ConfigError(_)) = config.parse_with(lower, getenv)
+
+  // env 形式の Bearer でも同様に拒否する。
+  let env_bearer =
+    string.replace(
+      toml,
+      "auth_bearer = \"tok-secret\"",
+      "auth_bearer_env = \"DEST_BEARER_TOKEN\"",
+    )
+  let assert Error(config.ConfigError(_)) =
+    config.parse_with(env_bearer, getenv)
+
+  // Bearer を併用しなければ Authorization を HMAC ヘッダに使える。
+  let no_bearer = string.replace(toml, "auth_bearer = \"tok-secret\"\n", "")
+  let assert Ok(_) = config.parse_with(no_bearer, getenv)
+}
+
 // --- #30: [retention] ---
 
 /// source / destination が揃った最小 TOML の雛形。body に設定を足す。
