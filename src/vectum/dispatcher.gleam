@@ -8,6 +8,7 @@ import gleam/result
 import gleam/string
 import vectum/clock
 import vectum/config.{type Config}
+import vectum/config_store
 import vectum/delivery.{type Outgoing, type SendResult}
 import vectum/log
 import vectum/metrics.{type Metrics}
@@ -98,7 +99,10 @@ fn handle(state: State, message: Msg) -> actor.Next(State, Msg) {
     Tick -> {
       case registry.get_store_alive(), registry.get_metrics_alive() {
         Ok(store), Ok(metrics) -> {
-          case tick(state.config, store, metrics, state.send) {
+          // hot reload された live snapshot を tick 冒頭で 1 回だけ読む。
+          // この tick から spawn する worker は同じスナップショットを使う。
+          let config = current_config(state.config)
+          case tick(config, store, metrics, state.send) {
             Ok(_) -> Nil
             Error(error) ->
               log.error([
@@ -106,8 +110,8 @@ fn handle(state: State, message: Msg) -> actor.Next(State, Msg) {
                 #("error", error),
               ])
           }
-          let state = reap_if_due(state, store, metrics)
-          let state = prune_if_due(state, store, metrics)
+          let state = reap_if_due(state, config, store, metrics)
+          let state = prune_if_due(state, config, store, metrics)
           let _ = process.send_after(state.self, poll_interval_ms, Tick)
           actor.continue(state)
         }
@@ -120,12 +124,26 @@ fn handle(state: State, message: Msg) -> actor.Next(State, Msg) {
   }
 }
 
-fn reap_if_due(state: State, store: Store, metrics: Metrics) -> State {
+/// hot reload の live config を返す。未 publish(テスト等)の場合は
+/// start_supervised に渡された起動時 config を fallback に使う。
+fn current_config(fallback: Config) -> Config {
+  case config_store.current() {
+    Ok(config) -> config
+    Error(_) -> fallback
+  }
+}
+
+fn reap_if_due(
+  state: State,
+  config: Config,
+  store: Store,
+  metrics: Metrics,
+) -> State {
   let now = clock.now_ms()
   case now - state.last_reap_ms >= reap_interval_ms {
     False -> state
     True -> {
-      let cutoff = now - stale_after_ms(state.config)
+      let cutoff = now - stale_after_ms(config)
       case storage.call_reap_stale(store, cutoff, now) {
         Ok(0) -> Nil
         Ok(count) -> {
@@ -156,15 +174,20 @@ pub fn prune_due(retention: Retention, now_ms: Int, last_run_ms: Int) -> Bool {
 /// 有界バッチ (`call_prune_batch`) を順次投げるため、dispatcher tick を
 /// ブロックせず、batch 間に accept / claim が割り込める。
 /// shutdown 中は新規 prune を開始しない (実行中バッチは WAL で安全に中断).
-fn prune_if_due(state: State, store: Store, metrics: Metrics) -> State {
+fn prune_if_due(
+  state: State,
+  config: Config,
+  store: Store,
+  metrics: Metrics,
+) -> State {
   let now = clock.now_ms()
   case state.prune_in_flight || shutdown.is_shutting_down() {
     True -> state
     False ->
-      case prune_due(state.config.retention, now, state.last_retention_ms) {
+      case prune_due(config.retention, now, state.last_retention_ms) {
         False -> state
         True -> {
-          launch_prune(state, store, metrics, now)
+          launch_prune(state, config.retention, store, metrics, now)
           State(..state, last_retention_ms: now, prune_in_flight: True)
         }
       }
@@ -173,11 +196,11 @@ fn prune_if_due(state: State, store: Store, metrics: Metrics) -> State {
 
 fn launch_prune(
   state: State,
+  retention: Retention,
   store: Store,
   metrics: Metrics,
   now_ms: Int,
 ) -> Nil {
-  let retention = state.config.retention
   let dispatcher = state.self
   let _ =
     process.spawn_unlinked(fn() {

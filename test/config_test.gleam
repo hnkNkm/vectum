@@ -1671,3 +1671,48 @@ drop = [\"a..b\"]
     string.contains(message, "is not a valid dotted path")
   })
 }
+
+pub fn immutable_changes_allows_reloadable_fields_test() {
+  let assert Ok(base) = config.parse_with(valid, getenv)
+  assert config.immutable_changes(base, base) == []
+
+  let reloadable =
+    valid
+    |> string.replace("port = 8080", "port = 8080\nmax_body_bytes = 2048")
+    |> string.replace(
+      "url = \"http://127.0.0.1:9091/events\"",
+      "url = \"http://127.0.0.1:9092/events\"",
+    )
+    |> string.replace("max_attempts = 4", "max_attempts = 6")
+  let assert Ok(next) = config.parse_with(reloadable, getenv)
+  assert config.immutable_changes(base, next) == []
+  assert next.server.max_body_bytes == 2048
+  assert next.delivery.max_attempts == 6
+}
+
+pub fn immutable_changes_rejects_server_and_storage_test() {
+  let assert Ok(base) = config.parse_with(valid, getenv)
+
+  let host_toml =
+    string.replace(valid, "host = \"127.0.0.1\"", "host = \"0.0.0.0\"")
+  let assert Ok(host_changed) = config.parse_with(host_toml, getenv)
+  let host_messages = config.immutable_changes(base, host_changed)
+  assert list.any(host_messages, fn(message) {
+    string.contains(message, "server.host")
+  })
+
+  let port_toml = string.replace(valid, "port = 8080", "port = 8081")
+  let assert Ok(port_changed) = config.parse_with(port_toml, getenv)
+  let port_messages = config.immutable_changes(base, port_changed)
+  assert list.any(port_messages, fn(message) {
+    string.contains(message, "server.port")
+  })
+
+  let storage_toml =
+    string.replace(valid, "path = \":memory:\"", "path = \"./other.db\"")
+  let assert Ok(storage_changed) = config.parse_with(storage_toml, getenv)
+  let storage_messages = config.immutable_changes(base, storage_changed)
+  assert list.any(storage_messages, fn(message) {
+    string.contains(message, "storage.path")
+  })
+}

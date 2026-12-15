@@ -1,12 +1,77 @@
 # 設定
 
-設定は TOML。起動時に検証し、不正なら起動しない。ホットリロードはしない。変更後はプロセスを再起動する。
+設定は TOML。起動時に検証し、不正なら起動しない。実行中は SIGHUP で同じ設定ファイルを再読み込み（hot reload）できる。変更できない設定（`server.host` / `server.port` / `storage.path`）を変更した場合は reload を拒否して旧設定を維持するため、その場合のみプロセスを再起動する。
 
 ## ファイルの探し方
 
 1. `--config <path>`
 2. 環境変数 `VECTUM_CONFIG`
 3. カレントディレクトリの `router.toml`
+
+## Configuration Hot Reload (#40)
+
+実行中のサーバーへ SIGHUP を送ると、起動時に解決した設定ファイル
+(`--config` > `VECTUM_CONFIG` > `./router.toml` の順で決まったパス) を
+読み直し、検証後に live 設定を atomic に差し替える。起動後に `VECTUM_CONFIG`
+を変えても reload 先のパスは変わらない。
+
+- 新しいファイルを完全に read / parse / validate してから切り替える。
+  read 失敗・TOML 構文エラー・設定検証エラー・secret 環境変数の欠落・
+  immutable 設定の変更はすべて失敗として扱い、旧設定を完全に維持したまま
+  処理を継続する。
+- 成功時は `config_reloaded`、失敗時は `config_reload_failed`
+  (`reason` は `invalid_config` / `immutable_change`) の構造化 JSON ログを出す。
+  secret の値はログに出さない。
+- `hmac_secret_env` / `auth_bearer_env` は reload 時点の環境変数で解決する。
+- HTTP リクエストは冒頭で 1 回、dispatcher は tick 冒頭で 1 回 live snapshot を
+  読み、その処理内では同じ snapshot を使う。reload 中でも新旧が混ざった
+  設定は見えない。
+
+### reload 可能な設定
+
+- `[[sources]]` 全体(名前、`path`、event type 抽出、HMAC / Bearer 認証)。
+  `path` の変更は listener を張り直さず、次のリクエストから適用される。
+- `[[destinations]]` 全体(URL、`timeout_ms`、HMAC / Bearer)。
+- `[[routes]]` 全体(filters / condition / `[routes.transform]` を含む)。
+- `[delivery]` 全体(`max_attempts` / backoff / `timeout_ms` / `jitter` /
+  `concurrency`)。
+- `[retention]` 全体。
+- `[server].max_body_bytes`。
+- 未知キーの warning(再計算される)。
+
+### reload できない設定
+
+次のキーを変更する新設定は、他の項目が正しくても reload 全体を拒否し、
+旧設定を維持する。
+
+| キー | 理由 |
+| --- | --- |
+| `[server].host`, `[server].port` | HTTP listener の bind を変更するため |
+| `[storage].path` | SQLite の open / migrate / recovery が必要なため |
+
+### 既存 Event / Delivery への反映
+
+- 受理済み Event と永続化済み Delivery は reload で削除・書き換えしない。
+  既存 Delivery の outbound payload snapshot(`deliveries.payload`)も維持され、
+  route の transform を変更しても再送・`dead retry` は受理時の body を送る。
+- route / source の変更は新しく受理する Event に適用する。既存の pending Delivery は
+  受理時の destination 名を保持し、reload で再ルーティングしない。
+- Destination 設定(URL / `timeout_ms` / HMAC / Bearer)は、reload 後の tick で
+  新たに dispatch される試行から適用する。reload 時点で実行中の worker は
+  その試行では同じ snapshot のまま完了する。
+- Destination を削除しても、それを参照する既存 Delivery は消えない。
+  dispatcher は既存の内部エラーと同じく `unknown destination <name>` として
+  retry ポリシー(`max_attempts` / backoff / jitter)を適用し、上限到達で
+  dead-letter にする。destination を戻してから `dead retry` すれば再配送できる。
+- `[delivery]` の変更は次の claim / 判定 / 新規 worker から適用する。
+  `concurrency` は reload 後の空き枠計算に反映される(実行中 worker は完了を待つ)。
+- `[retention]` の変更は次の prune schedule から適用する。実行中の prune は
+  開始時の retention 設定を使う。
+- reaper の stale 判定閾値(timeout 最大値 ×2)は次の reaper チェックから
+  新しい Destination 設定を反映する。
+- `vectum events replay` は別プロセスで毎回設定ファイルを読むため、その時点の
+  route / transform を使う(サーバーの live snapshot とは独立)。
+- SIGHUP は reloader で直列化される。shutdown 開始後の SIGHUP は無視される。
 
 ## 全体例
 
@@ -173,7 +238,8 @@ auth_bearer_env = "NOTIFY_API_TOKEN"
 
 `vectum events replay` はルーティング評価に必要な `[storage] path`・source / destination 名・`[[routes]]` だけを読み、HMAC / Bearer secret と env 参照は検証しない(prune / dead 系と同じ)。
 
-検証に失敗すると起動しない。一方、未知のトップレベルセクション/キー
+検証に失敗すると起動しない。SIGHUP による hot reload でも同じ検証を実行し、
+エラー時は旧設定を維持して `config_reload_failed` ログを出す。一方、未知のトップレベルセクション/キー
 (例: `[log]`, `[servr]`) や既知セクション内の未知キーは、`warning:` として
 stderr へ出力するだけで失敗させない (validate / run の続行)。
 ただし `[routes.transform]` 内の未知キーは例外で、変換の誤設定を黙って無視しないよう

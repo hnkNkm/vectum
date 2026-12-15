@@ -20,6 +20,7 @@
 - Basic Replay(保存済み Event 1 件の clone / 現行ルート再評価、`vectum events replay`、#32)
 - 自動 retention と `vectum prune`(`[retention]`、#30)
 - 宣言的 Event Transformation(`[routes.transform]`: rename / map / select / drop / set / event type mapping、#35)
+- Configuration Hot Reload(SIGHUP、#40)
 - Metrics
 
 充足の細部は [spec-compliance.md](./spec-compliance.md)。
@@ -29,7 +30,6 @@
 - MQTT Adapter
 - NATS Adapter
 - より詳しい CLI 参照
-- Configuration hot reload
 
 ## v0.3 候補
 
@@ -65,4 +65,3 @@
 - MQTT / NATS / SQS / Kafka / WebSocket
 - クラスタ
 - exactly-once
-- ホットリロード

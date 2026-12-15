@@ -1,0 +1,1002 @@
+//// #40: 設定ファイルの Hot Reload テスト。
+////
+//// - live snapshot の atomic swap と失敗時の旧設定維持
+//// - immutable 設定 (server.host / server.port / storage.path) の変更拒否
+//// - reload 時の secret env 解決
+//// - SIGHUP 経路 (reloader 直列化 + 実シグナル)
+//// - Ingress / Dispatcher が reload 後の snapshot を使うこと
+//// - 既存 Delivery の payload snapshot 維持と destination 削除時の挙動
+//// - retention 変更が次の prune schedule に反映されること
+
+import gleam/bit_array
+import gleam/dict
+import gleam/dynamic/decode
+import gleam/erlang/process
+import gleam/int
+import gleam/list
+import gleam/option.{type Option, None, Some}
+import gleam/otp/actor
+import gleam/string
+import mist
+import simplifile
+import sqlight
+import vectum/accept
+import vectum/clock
+import vectum/config
+import vectum/config_store
+import vectum/delivery
+import vectum/dispatcher
+import vectum/hmac
+import vectum/ingress
+import vectum/metrics
+import vectum/registry
+import vectum/shutdown
+import vectum/storage
+
+@external(erlang, "log_capture_ffi", "capture")
+fn capture_output(body: fn() -> Nil) -> String
+
+@external(erlang, "http_ffi", "send_raw")
+fn send_raw(port: Int, packet: BitArray) -> BitArray
+
+@external(erlang, "signal_ffi", "send_sighup")
+fn send_sighup() -> Nil
+
+@external(erlang, "signal_ffi", "restore_default_handler")
+fn restore_default_handler() -> Nil
+
+fn no_env(_name: String) -> Result(String, Nil) {
+  Error(Nil)
+}
+
+fn env(pairs: List(#(String, String))) -> fn(String) -> Result(String, Nil) {
+  let values = dict.from_list(pairs)
+  fn(name) { dict.get(values, name) }
+}
+
+fn basic_toml(
+  storage_path storage_path_value: String,
+  max_body_bytes max_body_bytes_value: Int,
+  source_path source_path_value: String,
+  source_extra source_extra_value: String,
+  dest_name dest_name_value: String,
+  dest_url dest_url_value: String,
+  dest_timeout_ms dest_timeout_ms_value: Int,
+  route_event route_event_value: String,
+  route_transform route_transform_value: String,
+  max_attempts max_attempts_value: Int,
+  concurrency concurrency_value: Int,
+) -> String {
+  "[server]\n"
+  <> "host = \"127.0.0.1\"\n"
+  <> "port = 8080\n"
+  <> "max_body_bytes = "
+  <> int.to_string(max_body_bytes_value)
+  <> "\n\n"
+  <> "[storage]\n"
+  <> "path = \""
+  <> storage_path_value
+  <> "\"\n\n"
+  <> "[[sources]]\n"
+  <> "name = \"internal\"\n"
+  <> "path = \""
+  <> source_path_value
+  <> "\"\n"
+  <> "type_from_json = \"type\"\n"
+  <> source_extra_value
+  <> "\n"
+  <> "[[destinations]]\n"
+  <> "name = \""
+  <> dest_name_value
+  <> "\"\n"
+  <> "url = \""
+  <> dest_url_value
+  <> "\"\n"
+  <> "timeout_ms = "
+  <> int.to_string(dest_timeout_ms_value)
+  <> "\n\n"
+  <> "[[routes]]\n"
+  <> "name = \"r\"\n"
+  <> "source = \"internal\"\n"
+  <> "event = \""
+  <> route_event_value
+  <> "\"\n"
+  <> "destinations = [\""
+  <> dest_name_value
+  <> "\"]\n"
+  <> route_transform_value
+  <> "\n"
+  <> "[delivery]\n"
+  <> "max_attempts = "
+  <> int.to_string(max_attempts_value)
+  <> "\n"
+  <> "timeout_ms = 1000\n"
+  <> "initial_backoff_ms = 1000\n"
+  <> "max_backoff_ms = 1000\n"
+  <> "jitter = false\n"
+  <> "concurrency = "
+  <> int.to_string(concurrency_value)
+  <> "\n"
+}
+
+fn basic_old_toml() -> String {
+  basic_toml(
+    storage_path: ":memory:",
+    max_body_bytes: 1024,
+    source_path: "/old",
+    source_extra: "",
+    dest_name: "audit",
+    dest_url: "http://old.invalid/events",
+    dest_timeout_ms: 1111,
+    route_event: "old",
+    route_transform: "",
+    max_attempts: 1,
+    concurrency: 1,
+  )
+}
+
+fn prepare_path(name: String) -> String {
+  let _ = simplifile.create_directory("tmp")
+  let path = "tmp/vectum-reload-" <> name
+  let _ = simplifile.delete(path)
+  path
+}
+
+fn write_file(path: String, text: String) -> Nil {
+  let assert Ok(_) = simplifile.write(path, text)
+  Nil
+}
+
+fn remove_db(path: String) -> Nil {
+  let _ = simplifile.delete(path)
+  let _ = simplifile.delete(path <> "-wal")
+  let _ = simplifile.delete(path <> "-shm")
+  let _ = simplifile.delete(path <> "-journal")
+  Nil
+}
+
+fn kill_pid(pid: process.Pid) -> Nil {
+  process.unlink(pid)
+  process.kill(pid)
+  Nil
+}
+
+fn kill_subject(subject: process.Subject(a)) -> Nil {
+  case process.subject_owner(subject) {
+    Ok(pid) -> kill_pid(pid)
+    Error(_) -> Nil
+  }
+  Nil
+}
+
+fn restore_live(saved: Result(config.Config, Nil)) -> Nil {
+  case saved {
+    Ok(live) -> config_store.publish(live)
+    Error(_) -> config_store.clear()
+  }
+  Nil
+}
+
+type SavedRegistry {
+  SavedRegistry(
+    store: Result(storage.Store, Nil),
+    metrics: Result(metrics.Metrics, Nil),
+  )
+}
+
+fn save_registry() -> SavedRegistry {
+  SavedRegistry(store: registry.get_store(), metrics: registry.get_metrics())
+}
+
+fn restore_registry(saved: SavedRegistry) -> Nil {
+  case saved.store {
+    Ok(store) -> registry.put_store(store)
+    Error(_) -> Nil
+  }
+  case saved.metrics {
+    Ok(m) -> registry.put_metrics(m)
+    Error(_) -> Nil
+  }
+  Nil
+}
+
+fn save_shutdown() -> Bool {
+  let saved = shutdown.is_shutting_down()
+  shutdown.set_shutting_down(False)
+  saved
+}
+
+fn restore_shutdown(saved: Bool) -> Nil {
+  shutdown.set_shutting_down(saved)
+}
+
+fn wait_until(cond: fn() -> Bool, timeout_ms: Int) -> Bool {
+  case cond() {
+    True -> True
+    False ->
+      case timeout_ms <= 0 {
+        True -> False
+        False -> {
+          process.sleep(25)
+          wait_until(cond, timeout_ms - 25)
+        }
+      }
+  }
+}
+
+fn live_source_path() -> Option(String) {
+  case config_store.current() {
+    Ok(cfg) ->
+      case config.find_source(cfg, "internal") {
+        Ok(source) -> Some(source.path)
+        Error(_) -> None
+      }
+    Error(_) -> None
+  }
+}
+
+// ---------------------------------------------------------------------------
+// config_store reload unit tests
+// ---------------------------------------------------------------------------
+
+pub fn reload_swaps_snapshot_and_logs_test() {
+  let saved_live = config_store.current()
+  let path = prepare_path("swap.toml")
+  let old_toml = basic_old_toml()
+  let assert Ok(old_cfg) = config.parse_with(old_toml, no_env)
+  config_store.publish(old_cfg)
+
+  let secret = "reload-secret-token-xyz"
+  let new_toml =
+    basic_toml(
+      storage_path: ":memory:",
+      max_body_bytes: 2048,
+      source_path: "/new",
+      source_extra: "auth_bearer_env = \"RELOAD_TOKEN\"\n",
+      dest_name: "audit2",
+      dest_url: "http://new.invalid/events",
+      dest_timeout_ms: 2222,
+      route_event: "push",
+      route_transform: "[routes.transform]\nset.\"version\" = \"v2\"\n",
+      max_attempts: 3,
+      concurrency: 4,
+    )
+    <> "\n[retention]\nsucceeded_days = 7\ndead_letter_days = 90\nevents_days = 30\n"
+  write_file(path, new_toml)
+
+  let logs =
+    capture_output(fn() {
+      let assert Ok(refreshed) =
+        config_store.reload_with(path, env([#("RELOAD_TOKEN", secret)]))
+      let assert Ok(live) = config_store.current()
+      assert live == refreshed
+      assert live.server.max_body_bytes == 2048
+      assert live.concurrency == 4
+      assert live.delivery.max_attempts == 3
+      assert live.retention == storage.Retention(7, 90, 30)
+      let assert Ok(source) = config.find_source(live, "internal")
+      assert source.path == "/new"
+      assert source.bearer_token == Some(secret)
+      let assert Ok(dest) = config.find_destination(live, "audit2")
+      assert config.destination_name(dest) == "audit2"
+      let assert [route] = live.routes
+      assert route.event == "push"
+      assert route.transform != None
+      assert live.warnings == []
+      Nil
+    })
+  assert string.contains(logs, "config_reloaded")
+  assert string.contains(logs, path)
+  assert !string.contains(logs, secret)
+
+  restore_live(saved_live)
+  let _ = simplifile.delete(path)
+  Nil
+}
+
+pub fn reload_invalid_keeps_old_config_test() {
+  let saved_live = config_store.current()
+  let path = prepare_path("invalid.toml")
+  let old_toml = basic_old_toml()
+  let assert Ok(old_cfg) = config.parse_with(old_toml, no_env)
+  config_store.publish(old_cfg)
+
+  let invalid_validation =
+    "[server]\nhost = \"127.0.0.1\"\nport = 8080\n\n"
+    <> "[storage]\npath = \":memory:\"\n\n"
+    <> "[[sources]]\nname = \"internal\"\ntype_from_json = \"type\"\n\n"
+    <> "[[destinations]]\nname = \"audit\"\nurl = \"http://127.0.0.1:9/events\"\n\n"
+    <> "[[routes]]\nname = \"bad\"\nsource = \"internal\"\nevent = \"*\"\ndestinations = [\"missing\"]\n"
+  write_file(path, invalid_validation)
+  let logs1 =
+    capture_output(fn() {
+      let assert Error(config_store.ConfigInvalid(messages)) =
+        config_store.reload_with(path, no_env)
+      assert list.any(messages, fn(message) {
+        string.contains(message, "unknown destination")
+      })
+      assert config_store.current() == Ok(old_cfg)
+      Nil
+    })
+  assert string.contains(logs1, "config_reload_failed")
+  assert string.contains(logs1, "invalid_config")
+
+  write_file(path, "[server]\nport = \n")
+  let assert Error(config_store.ConfigInvalid(_)) =
+    config_store.reload_with(path, no_env)
+  assert config_store.current() == Ok(old_cfg)
+
+  let missing = "tmp/vectum-reload-missing.toml"
+  let _ = simplifile.delete(missing)
+  let assert Error(config_store.ConfigInvalid(_)) =
+    config_store.reload_with(missing, no_env)
+  assert config_store.current() == Ok(old_cfg)
+
+  let secret_toml =
+    basic_toml(
+      storage_path: ":memory:",
+      max_body_bytes: 1024,
+      source_path: "/old",
+      source_extra: "hmac_secret_env = \"MISSING_RELOAD_SECRET\"\n",
+      dest_name: "audit",
+      dest_url: "http://old.invalid/events",
+      dest_timeout_ms: 1111,
+      route_event: "old",
+      route_transform: "",
+      max_attempts: 1,
+      concurrency: 1,
+    )
+  write_file(path, secret_toml)
+  let logs2 =
+    capture_output(fn() {
+      let assert Error(config_store.ConfigInvalid(messages)) =
+        config_store.reload_with(path, no_env)
+      assert list.any(messages, fn(message) {
+        string.contains(message, "MISSING_RELOAD_SECRET")
+      })
+      assert config_store.current() == Ok(old_cfg)
+      Nil
+    })
+  assert string.contains(logs2, "config_reload_failed")
+
+  restore_live(saved_live)
+  let _ = simplifile.delete(path)
+  Nil
+}
+
+pub fn reload_rejects_immutable_changes_test() {
+  let saved_live = config_store.current()
+  let path = prepare_path("immutable.toml")
+  let old_toml = basic_old_toml()
+  let assert Ok(old_cfg) = config.parse_with(old_toml, no_env)
+  config_store.publish(old_cfg)
+
+  let with_port = string.replace(old_toml, "port = 8080", "port = 8081")
+  write_file(path, with_port)
+  let logs =
+    capture_output(fn() {
+      let assert Error(config_store.ImmutableChange(messages)) =
+        config_store.reload_with(path, no_env)
+      assert list.any(messages, fn(m) { string.contains(m, "server.port") })
+      assert config_store.current() == Ok(old_cfg)
+      Nil
+    })
+  assert string.contains(logs, "config_reload_failed")
+  assert string.contains(logs, "immutable_change")
+
+  let with_host =
+    string.replace(old_toml, "host = \"127.0.0.1\"", "host = \"0.0.0.0\"")
+  write_file(path, with_host)
+  let assert Error(config_store.ImmutableChange(messages)) =
+    config_store.reload_with(path, no_env)
+  assert list.any(messages, fn(m) { string.contains(m, "server.host") })
+  assert config_store.current() == Ok(old_cfg)
+
+  let with_storage =
+    string.replace(old_toml, "path = \":memory:\"", "path = \"./other.db\"")
+  write_file(path, with_storage)
+  let assert Error(config_store.ImmutableChange(messages)) =
+    config_store.reload_with(path, no_env)
+  assert list.any(messages, fn(m) { string.contains(m, "storage.path") })
+  assert config_store.current() == Ok(old_cfg)
+
+  restore_live(saved_live)
+  let _ = simplifile.delete(path)
+  Nil
+}
+
+pub fn reload_resolves_secret_env_at_reload_time_test() {
+  let saved_live = config_store.current()
+  let path = prepare_path("secret-env.toml")
+  let toml =
+    basic_toml(
+      storage_path: ":memory:",
+      max_body_bytes: 1024,
+      source_path: "/old",
+      source_extra: "hmac_secret_env = \"RELOAD_SOURCE_SECRET\"\n",
+      dest_name: "audit",
+      dest_url: "http://old.invalid/events",
+      dest_timeout_ms: 1111,
+      route_event: "old",
+      route_transform: "",
+      max_attempts: 1,
+      concurrency: 1,
+    )
+  write_file(path, toml)
+  let assert Ok(old_cfg) =
+    config.load_with(path, env([#("RELOAD_SOURCE_SECRET", "old-secret")]))
+  config_store.publish(old_cfg)
+
+  let new_secret = "new-secret-value"
+  let logs =
+    capture_output(fn() {
+      let assert Ok(updated) =
+        config_store.reload_with(
+          path,
+          env([#("RELOAD_SOURCE_SECRET", new_secret)]),
+        )
+      let assert Ok(source) = config.find_source(updated, "internal")
+      assert source.hmac_secret == Some(new_secret)
+      let assert Ok(live) = config_store.current()
+      assert live == updated
+      Nil
+    })
+  assert string.contains(logs, "config_reloaded")
+  assert !string.contains(logs, new_secret)
+  assert !string.contains(logs, "old-secret")
+
+  let assert Error(config_store.ConfigInvalid(_)) =
+    config_store.reload_with(path, no_env)
+  let assert Ok(live_after) = config_store.current()
+  let assert Ok(source_after) = config.find_source(live_after, "internal")
+  assert source_after.hmac_secret == Some(new_secret)
+
+  restore_live(saved_live)
+  let _ = simplifile.delete(path)
+  Nil
+}
+
+pub fn reloader_processes_repeated_requests_test() {
+  let saved_live = config_store.current()
+  let path = prepare_path("reloader.toml")
+  let base = basic_old_toml()
+  let assert Ok(initial) = config.parse_with(base, no_env)
+  config_store.publish(initial)
+
+  let #(reloader, reloader_pid) = config_store.start_reloader(path)
+  write_file(path, string.replace(base, "path = \"/old\"", "path = \"/v1\""))
+  config_store.request_reload(reloader)
+  config_store.request_reload(reloader)
+  let first_ok = wait_until(fn() { live_source_path() == Some("/v1") }, 3000)
+
+  write_file(path, string.replace(base, "path = \"/old\"", "path = \"/v2\""))
+  config_store.request_reload(reloader)
+  let second_ok = wait_until(fn() { live_source_path() == Some("/v2") }, 3000)
+
+  process.kill(reloader_pid)
+  restore_live(saved_live)
+  let _ = simplifile.delete(path)
+  assert first_ok
+  assert second_ok
+}
+
+pub fn sighup_reloads_config_and_keeps_process_alive_test() {
+  let saved_live = config_store.current()
+  let path = prepare_path("sighup.toml")
+  let old_toml = basic_old_toml()
+  write_file(path, old_toml)
+  let assert Ok(old_cfg) = config.parse_with(old_toml, no_env)
+  config_store.publish(old_cfg)
+  let #(reloader, reloader_pid) = config_store.start_reloader(path)
+  shutdown.install_handler(fn() { Nil }, fn() {
+    config_store.request_reload(reloader)
+  })
+
+  write_file(
+    path,
+    string.replace(old_toml, "path = \"/old\"", "path = \"/first\""),
+  )
+  send_sighup()
+  let first_ok = wait_until(fn() { live_source_path() == Some("/first") }, 5000)
+
+  write_file(
+    path,
+    string.replace(old_toml, "path = \"/old\"", "path = \"/second\""),
+  )
+  send_sighup()
+  send_sighup()
+  let second_ok =
+    wait_until(fn() { live_source_path() == Some("/second") }, 5000)
+
+  process.kill(reloader_pid)
+  restore_default_handler()
+  restore_live(saved_live)
+  let _ = simplifile.delete(path)
+  assert first_ok
+  assert second_ok
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Ingress live reload
+// ---------------------------------------------------------------------------
+
+fn post_packet(
+  path: String,
+  body: String,
+  extra_headers: List(#(String, String)),
+) -> BitArray {
+  let headers =
+    list.fold(extra_headers, "", fn(acc, header) {
+      acc <> header.0 <> ": " <> header.1 <> "\r\n"
+    })
+  bit_array.from_string(
+    "POST "
+    <> path
+    <> " HTTP/1.1\r\n"
+    <> "host: 127.0.0.1\r\n"
+    <> "content-type: application/json\r\n"
+    <> "content-length: "
+    <> int.to_string(string.byte_size(body))
+    <> "\r\n"
+    <> headers
+    <> "connection: close\r\n\r\n"
+    <> body,
+  )
+}
+
+fn status_line(response: BitArray) -> String {
+  let text = case bit_array.to_string(response) {
+    Ok(text) -> text
+    Error(_) -> ""
+  }
+  case string.split(text, "\r\n") {
+    [first, ..] -> first
+    [] -> text
+  }
+}
+
+pub fn http_ingress_applies_reloaded_config_without_rebind_test() {
+  let saved_live = config_store.current()
+  let saved_registry = save_registry()
+  let saved_shutdown = save_shutdown()
+  let path = prepare_path("http.toml")
+  let old_toml =
+    basic_toml(
+      storage_path: ":memory:",
+      max_body_bytes: 1024,
+      source_path: "/old",
+      source_extra: "",
+      dest_name: "audit",
+      dest_url: "http://127.0.0.1:9/events",
+      dest_timeout_ms: 1111,
+      route_event: "old",
+      route_transform: "",
+      max_attempts: 1,
+      concurrency: 1,
+    )
+  write_file(path, old_toml)
+  let assert Ok(old_cfg) = config.load_with(path, no_env)
+  config_store.publish(old_cfg)
+
+  let assert Ok(store) = storage.start(":memory:")
+  let assert Ok(m) = metrics.start()
+  registry.put_store(store)
+  registry.put_metrics(m)
+
+  let port_subject = process.new_subject()
+  let assert Ok(started) =
+    ingress.service_from_registry()
+    |> mist.new
+    |> mist.after_start(fn(port, _scheme, _address) {
+      process.send(port_subject, port)
+      Nil
+    })
+    |> mist.bind("127.0.0.1")
+    |> mist.port(0)
+    |> mist.start
+  let assert Ok(port) = process.receive(port_subject, 5000)
+
+  let old_body = "{\"type\":\"old\"}"
+  let old_response = send_raw(port, post_packet("/old", old_body, []))
+  assert string.starts_with(status_line(old_response), "HTTP/1.1 202")
+
+  let big_body = "{\"type\":\"old\",\"pad\":\"xxxxxxxxxxxxxxxxxxxxxxxx\"}"
+  assert string.byte_size(big_body) > 16
+  let old_big = send_raw(port, post_packet("/old", big_body, []))
+  assert string.starts_with(status_line(old_big), "HTTP/1.1 202")
+
+  let new_toml =
+    basic_toml(
+      storage_path: ":memory:",
+      max_body_bytes: 16,
+      source_path: "/new",
+      source_extra: "hmac_secret = \"reload-secret\"\n",
+      dest_name: "new-dest",
+      dest_url: "http://127.0.0.1:9/new",
+      dest_timeout_ms: 1111,
+      route_event: "new",
+      route_transform: "",
+      max_attempts: 1,
+      concurrency: 1,
+    )
+  write_file(path, new_toml)
+  let assert Ok(new_cfg) = config_store.reload_with(path, no_env)
+
+  let old_path_after = send_raw(port, post_packet("/old", old_body, []))
+  assert string.starts_with(status_line(old_path_after), "HTTP/1.1 404")
+
+  let new_body = "{\"type\":\"new\"}"
+  assert string.byte_size(new_body) <= 16
+  let unauthorized = send_raw(port, post_packet("/new", new_body, []))
+  assert string.starts_with(status_line(unauthorized), "HTTP/1.1 401")
+
+  let signature = hmac.sign_string("reload-secret", new_body)
+  let accepted =
+    send_raw(
+      port,
+      post_packet("/new", new_body, [#("x-hub-signature-256", signature)]),
+    )
+  assert string.starts_with(status_line(accepted), "HTTP/1.1 202")
+
+  let big_new_body = "{\"type\":\"new\",\"pad\":\"xxxxxxxxxxxxxxxxxxxxxxxx\"}"
+  let big_signature = hmac.sign_string("reload-secret", big_new_body)
+  let too_large =
+    send_raw(
+      port,
+      post_packet("/new", big_new_body, [
+        #("x-hub-signature-256", big_signature),
+      ]),
+    )
+  assert string.starts_with(status_line(too_large), "HTTP/1.1 413")
+
+  let assert Ok(new_deliveries) =
+    storage.call_list_deliveries(store, None, Some("new-dest"), 10)
+  assert list.length(new_deliveries) == 1
+  // 旧 destination への既存 Delivery は残り、新 route では作られない
+  let assert Ok(audit_deliveries) =
+    storage.call_list_deliveries(store, None, Some("audit"), 10)
+  assert list.length(audit_deliveries) == 2
+
+  // invalid reload は旧 (new_cfg) を維持する
+  let invalid_toml =
+    "[server]\nhost = \"127.0.0.1\"\nport = 8080\nmax_body_bytes = 16\n\n"
+    <> "[storage]\npath = \":memory:\"\n\n"
+    <> "[[sources]]\nname = \"internal\"\npath = \"/broken\"\ntype_from_json = \"type\"\n\n"
+    <> "[[destinations]]\nname = \"d\"\nurl = \"http://127.0.0.1:9/events\"\n\n"
+    <> "[[routes]]\nname = \"r\"\nsource = \"internal\"\nevent = \"*\"\ndestinations = [\"missing\"]\n"
+  write_file(path, invalid_toml)
+  let assert Error(config_store.ConfigInvalid(_)) =
+    config_store.reload_with(path, no_env)
+  let assert Ok(live_after) = config_store.current()
+  assert live_after == new_cfg
+  let still_new =
+    send_raw(
+      port,
+      post_packet("/new", new_body, [#("x-hub-signature-256", signature)]),
+    )
+  assert string.starts_with(status_line(still_new), "HTTP/1.1 202")
+
+  kill_pid(started.pid)
+  kill_subject(store.subject)
+  kill_subject(m.subject)
+  restore_registry(saved_registry)
+  restore_live(saved_live)
+  restore_shutdown(saved_shutdown)
+  let _ = simplifile.delete(path)
+  Nil
+}
+
+// ---------------------------------------------------------------------------
+// Dispatcher live reload / existing delivery semantics
+// ---------------------------------------------------------------------------
+
+pub fn dispatcher_applies_reloaded_destination_and_keeps_payload_test() {
+  let saved_live = config_store.current()
+  let saved_registry = save_registry()
+  let saved_shutdown = save_shutdown()
+  let path = prepare_path("dispatch-dest.toml")
+  let old_toml =
+    basic_toml(
+      storage_path: ":memory:",
+      max_body_bytes: 1024,
+      source_path: "/events/internal",
+      source_extra: "",
+      dest_name: "audit",
+      dest_url: "http://old.invalid/events",
+      dest_timeout_ms: 1111,
+      route_event: "*",
+      route_transform: "[routes.transform]\nset.\"version\" = \"v1\"\n",
+      max_attempts: 1,
+      concurrency: 1,
+    )
+  let assert Ok(old_cfg) = config.parse_with(old_toml, no_env)
+  let initial_live = config.Config(..old_cfg, concurrency: 0)
+  config_store.publish(initial_live)
+
+  let assert Ok(store) = storage.start(":memory:")
+  let assert Ok(m) = metrics.start()
+  registry.put_store(store)
+  registry.put_metrics(m)
+
+  let assert Ok(accepted) =
+    accept.normalize(
+      old_cfg,
+      "internal",
+      "application/json",
+      [],
+      "{\"type\":\"ping\",\"version\":\"original\"}",
+      clock.now_rfc3339(),
+      "evt-reload-dest",
+    )
+  let assert Ok([_]) =
+    storage.call_accept_with_payloads(
+      store,
+      accepted.event,
+      list.map(accepted.deliveries, fn(item) { item.destination }),
+      list.map(accepted.deliveries, fn(item) { item.payload }),
+      clock.now_ms(),
+      ["dlv-reload-dest"],
+    )
+  let assert Some(_) = case accepted.deliveries {
+    [planned, ..] -> planned.payload
+    [] -> None
+  }
+
+  let sent = process.new_subject()
+  let send = fn(outgoing: delivery.Outgoing) -> delivery.SendResult {
+    process.send(sent, outgoing)
+    delivery.Status(200, None)
+  }
+  let assert Ok(actor.Started(pid: dispatcher_pid, ..)) =
+    dispatcher.start_supervised(old_cfg, send)
+
+  let new_toml =
+    basic_toml(
+      storage_path: ":memory:",
+      max_body_bytes: 1024,
+      source_path: "/events/internal",
+      source_extra: "",
+      dest_name: "audit",
+      dest_url: "http://new.invalid/events",
+      dest_timeout_ms: 2222,
+      route_event: "*",
+      route_transform: "[routes.transform]\nset.\"version\" = \"v2\"\n",
+      max_attempts: 1,
+      concurrency: 1,
+    )
+  write_file(path, new_toml)
+  let assert Ok(_) = config_store.reload_with(path, no_env)
+
+  let assert Ok(outgoing) = process.receive(sent, 5000)
+  assert outgoing.url == "http://new.invalid/events"
+  assert outgoing.timeout_ms == 2222
+  assert string.contains(outgoing.body, "\"v1\"")
+  assert !string.contains(outgoing.body, "\"v2\"")
+
+  let settled =
+    wait_until(
+      fn() {
+        case storage.call_get_delivery(store, "dlv-reload-dest") {
+          Ok(delivery) -> delivery.status == storage.Succeeded
+          Error(_) -> False
+        }
+      },
+      5000,
+    )
+  assert settled
+
+  kill_pid(dispatcher_pid)
+  kill_subject(store.subject)
+  kill_subject(m.subject)
+  restore_registry(saved_registry)
+  restore_live(saved_live)
+  restore_shutdown(saved_shutdown)
+  let _ = simplifile.delete(path)
+  Nil
+}
+
+pub fn dispatcher_removed_destination_retries_to_dead_letter_test() {
+  let saved_live = config_store.current()
+  let saved_registry = save_registry()
+  let saved_shutdown = save_shutdown()
+  let path = prepare_path("dispatch-remove.toml")
+  let old_toml =
+    basic_toml(
+      storage_path: ":memory:",
+      max_body_bytes: 1024,
+      source_path: "/events/internal",
+      source_extra: "",
+      dest_name: "audit",
+      dest_url: "http://old.invalid/events",
+      dest_timeout_ms: 1111,
+      route_event: "*",
+      route_transform: "",
+      max_attempts: 5,
+      concurrency: 1,
+    )
+  let assert Ok(old_cfg) = config.parse_with(old_toml, no_env)
+  let initial_live = config.Config(..old_cfg, concurrency: 0)
+  config_store.publish(initial_live)
+
+  let assert Ok(store) = storage.start(":memory:")
+  let assert Ok(m) = metrics.start()
+  registry.put_store(store)
+  registry.put_metrics(m)
+
+  let assert Ok(accepted) =
+    accept.normalize(
+      old_cfg,
+      "internal",
+      "application/json",
+      [],
+      "{\"type\":\"ping\"}",
+      clock.now_rfc3339(),
+      "evt-removed-dest",
+    )
+  let assert Ok([_]) =
+    storage.call_accept_with_payloads(
+      store,
+      accepted.event,
+      list.map(accepted.deliveries, fn(item) { item.destination }),
+      list.map(accepted.deliveries, fn(item) { item.payload }),
+      clock.now_ms(),
+      ["dlv-removed-dest"],
+    )
+
+  let sent = process.new_subject()
+  let send = fn(outgoing: delivery.Outgoing) -> delivery.SendResult {
+    process.send(sent, outgoing)
+    delivery.Status(200, None)
+  }
+  let assert Ok(actor.Started(pid: dispatcher_pid, ..)) =
+    dispatcher.start_supervised(old_cfg, send)
+
+  let new_toml =
+    basic_toml(
+      storage_path: ":memory:",
+      max_body_bytes: 1024,
+      source_path: "/events/internal",
+      source_extra: "",
+      dest_name: "other",
+      dest_url: "http://new.invalid/events",
+      dest_timeout_ms: 2222,
+      route_event: "*",
+      route_transform: "",
+      max_attempts: 1,
+      concurrency: 1,
+    )
+  write_file(path, new_toml)
+  let assert Ok(_) = config_store.reload_with(path, no_env)
+
+  let dead =
+    wait_until(
+      fn() {
+        case storage.call_get_delivery(store, "dlv-removed-dest") {
+          Ok(delivery) -> delivery.status == storage.DeadLetter
+          Error(_) -> False
+        }
+      },
+      5000,
+    )
+  assert dead
+  let assert Ok(actual) = storage.call_get_delivery(store, "dlv-removed-dest")
+  assert actual.attempts == 1
+  assert actual.last_error == Some("unknown destination audit")
+  let assert Ok(_) = storage.call_get_event(store, "evt-removed-dest")
+  let assert Error(_) = process.receive(sent, 0)
+
+  kill_pid(dispatcher_pid)
+  kill_subject(store.subject)
+  kill_subject(m.subject)
+  restore_registry(saved_registry)
+  restore_live(saved_live)
+  restore_shutdown(saved_shutdown)
+  let _ = simplifile.delete(path)
+  Nil
+}
+
+fn seed_terminal_rows(conn: sqlight.Connection, now_ms: Int) -> Nil {
+  let old = now_ms - 2 * 86_400_000
+  let assert Ok(_) =
+    sqlight.query(
+      "insert into events
+       (id, source, event_type, timestamp, received_at, payload, metadata)
+       values (?, 'internal', 'ping', '2026-01-01T00:00:00.000Z', ?, '{}', '{}')",
+      on: conn,
+      with: [sqlight.text("evt-reload-old"), sqlight.int(old)],
+      expecting: decode.success(Nil),
+    )
+  let assert Ok(_) =
+    sqlight.query(
+      "insert into deliveries
+       (id, event_id, destination, status, attempts, next_attempt_at,
+        last_attempt_at, last_error, created_at, updated_at)
+       values (?, ?, 'audit', 'succeeded', 0, 0, null, null, ?, ?)",
+      on: conn,
+      with: [
+        sqlight.text("dlv-reload-old"),
+        sqlight.text("evt-reload-old"),
+        sqlight.int(old),
+        sqlight.int(old),
+      ],
+      expecting: decode.success(Nil),
+    )
+  Nil
+}
+
+pub fn dispatcher_applies_reloaded_retention_test() {
+  let saved_live = config_store.current()
+  let saved_registry = save_registry()
+  let saved_shutdown = save_shutdown()
+  let db_path = prepare_path("retention.db")
+  remove_db(db_path)
+  let now = clock.now_ms()
+  let assert Ok(conn) = storage.connect(db_path)
+  let assert Ok(_) = storage.migrate(conn)
+  seed_terminal_rows(conn, now)
+  let assert Ok(_) = sqlight.close(conn)
+
+  let path = prepare_path("retention.toml")
+  let old_toml =
+    basic_toml(
+      storage_path: db_path,
+      max_body_bytes: 1024,
+      source_path: "/events/internal",
+      source_extra: "",
+      dest_name: "audit",
+      dest_url: "http://127.0.0.1:9/events",
+      dest_timeout_ms: 1111,
+      route_event: "*",
+      route_transform: "",
+      max_attempts: 1,
+      concurrency: 1,
+    )
+  let assert Ok(old_cfg) = config.parse_with(old_toml, no_env)
+  config_store.publish(old_cfg)
+
+  let assert Ok(store) = storage.start(db_path)
+  let assert Ok(m) = metrics.start()
+  registry.put_store(store)
+  registry.put_metrics(m)
+
+  let assert Ok(actor.Started(pid: dispatcher_pid, ..)) =
+    dispatcher.start_supervised(old_cfg, fn(_outgoing) {
+      delivery.Status(200, None)
+    })
+
+  let new_toml =
+    old_toml
+    <> "\n[retention]\n"
+    <> "succeeded_days = 1\n"
+    <> "dead_letter_days = 1\n"
+    <> "events_days = 1\n"
+  write_file(path, new_toml)
+  let assert Ok(_) = config_store.reload_with(path, no_env)
+
+  let pruned =
+    wait_until(
+      fn() {
+        case metrics.snapshot(m) {
+          Ok(snap) ->
+            snap.retention_deleted_deliveries >= 1
+            && snap.retention_deleted_events >= 1
+          Error(_) -> False
+        }
+      },
+      5000,
+    )
+  assert pruned
+  assert storage.call_list_deliveries(store, Some(storage.Succeeded), None, 10)
+    == Ok([])
+  assert storage.call_list_events(store, None, None, 10) == Ok([])
+
+  kill_pid(dispatcher_pid)
+  kill_subject(store.subject)
+  kill_subject(m.subject)
+  restore_registry(saved_registry)
+  restore_live(saved_live)
+  restore_shutdown(saved_shutdown)
+  let _ = simplifile.delete(path)
+  remove_db(db_path)
+  Nil
+}
