@@ -21,8 +21,8 @@ vectum prune [--dry-run] --config router.toml
 
 | コマンド | 説明 |
 | --- | --- |
-| `run` | HTTP Ingress と dispatcher を起動する |
-| `validate` | 設定を検証して終了する |
+| `run` | HTTP Ingress、dispatcher、NATS Source Adapter(設定時)を起動する |
+| `validate` | 設定を検証して終了する(NATS の broker / subject / credentials env も検証) |
 | `status` | storage path・Delivery の status 別件数・未完了合計・最古の pending/retry を表示する(読み取り専用) |
 | `events list` | Event を受信の新しい順に一覧する(読み取り専用) |
 | `events show` | 指定 Event と、それに紐づく Delivery 一覧を表示する(読み取り専用) |
@@ -35,6 +35,13 @@ vectum prune [--dry-run] --config router.toml
 | `prune` | `[retention]` の保持日数を過ぎた succeeded / dead_letter の Delivery と孤児 Event を削除する。`--dry-run` は削除せず件数だけ表示する |
 
 `--config` を省略すると `VECTUM_CONFIG`、それが無ければ `router.toml`。
+
+## NATS Adapter と CLI (#34)
+
+- `validate` / `run` は `type = "nats"` の source / destination スキーマ、subject / broker / queue_group、`token_env` / `password_env` の環境変数解決まで検証する。`examples/nats.toml` は秘密情報なしで validate できる
+- `run` は設定済み NATS source を NatsManager 配下で起動する。SIGHUP reload で source を追加・削除・変更すると、CLI から見える挙動は `config_reloaded` / `nats_worker_*` / `nats_connected` ログで確認できる
+- `status` / `events` / `deliveries` / `dead` / `prune` / `events replay` は従来どおり NATS source/destination 名をそのまま扱う。read-only コマンドは従来どおり secret 不要(`[storage] path` と必要最小限の設定のみ読む)。`events replay` は NATS source/destination を含む設定でも動作し、新しい pending Delivery を dispatcher が NATS / HTTP Destination へ配送する
+- NATS 接続の管理用 CLI サブコマンドは追加していない(状態は構造化ログと `/metrics` で観測)
 
 ## 読み取り専用コマンド (#31)
 

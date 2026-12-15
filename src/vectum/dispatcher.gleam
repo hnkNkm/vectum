@@ -2,7 +2,6 @@ import gleam/crypto
 import gleam/erlang/process.{type Subject}
 import gleam/int
 import gleam/list
-import gleam/option
 import gleam/otp/actor
 import gleam/result
 import gleam/string
@@ -43,8 +42,10 @@ const prune_batch_size = 500
 pub fn stale_after_ms(config: Config) -> Int {
   let max_timeout =
     list.fold(config.destinations, config.delivery.timeout_ms, fn(acc, dest) {
-      let config.HttpDestination(timeout_ms:, ..) = dest
-      int.max(acc, option.unwrap(timeout_ms, config.delivery.timeout_ms))
+      int.max(
+        acc,
+        config.destination_timeout_ms(dest, config.delivery.timeout_ms),
+      )
     })
   int.max(max_timeout * 2, 10_000)
 }

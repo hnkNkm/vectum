@@ -12,6 +12,7 @@ import vectum/config.{type Config}
 import vectum/delivery.{type Outgoing, type SendResult}
 import vectum/dispatcher
 import vectum/metrics
+import vectum/nats_manager
 import vectum/registry
 import vectum/storage
 
@@ -25,6 +26,7 @@ pub fn start_tree(
   |> static_supervisor.add(metrics_child())
   |> static_supervisor.add(storage_child(config.storage.path))
   |> static_supervisor.add(dispatcher_child(config, send))
+  |> static_supervisor.add(nats_manager_child(config))
   |> static_supervisor.start
   |> result.map(fn(_) { Nil })
   |> result.map_error(fn(error) { string.inspect(error) })
@@ -56,4 +58,8 @@ fn storage_child(path: String) {
 
 fn dispatcher_child(config: Config, send: fn(Outgoing) -> SendResult) {
   supervision.worker(fn() { dispatcher.start_supervised(config, send) })
+}
+
+fn nats_manager_child(config: Config) {
+  supervision.worker(fn() { nats_manager.start_supervised(config) })
 }

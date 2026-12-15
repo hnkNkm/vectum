@@ -42,6 +42,7 @@ pub type StorageConfig {
 pub type Source {
   Source(
     name: String,
+    adapter: SourceAdapter,
     path: String,
     type_from_header: Option(String),
     type_from_json: Option(String),
@@ -52,6 +53,24 @@ pub type Source {
   )
 }
 
+/// Source の Transport Adapter。`type` 未指定の既存設定は HttpSource。
+pub type SourceAdapter {
+  HttpSource
+  NatsSource(
+    broker: String,
+    subject: String,
+    queue_group: Option(String),
+    auth: NatsAuth,
+  )
+}
+
+/// NATS の認証方式。秘密値はログ・エラーメッセージへ出さない。
+pub type NatsAuth {
+  NatsNoAuth
+  NatsTokenAuth(token: String)
+  NatsUserPassAuth(username: String, password: String)
+}
+
 pub type Destination {
   HttpDestination(
     name: String,
@@ -60,6 +79,13 @@ pub type Destination {
     hmac_secret: Option(String),
     hmac_header: String,
     bearer_token: Option(String),
+  )
+  NatsDestination(
+    name: String,
+    broker: String,
+    subject: String,
+    timeout_ms: Option(Int),
+    auth: NatsAuth,
   )
 }
 
@@ -159,8 +185,30 @@ pub fn find_destination(
 }
 
 pub fn destination_name(destination: Destination) -> String {
-  let HttpDestination(name:, ..) = destination
-  name
+  case destination {
+    HttpDestination(name:, ..) -> name
+    NatsDestination(name:, ..) -> name
+  }
+}
+
+/// Destination の実効タイムアウト(個別指定が無ければ既定値)。
+pub fn destination_timeout_ms(destination: Destination, default: Int) -> Int {
+  case destination {
+    HttpDestination(timeout_ms:, ..) -> option.unwrap(timeout_ms, default)
+    NatsDestination(timeout_ms:, ..) -> option.unwrap(timeout_ms, default)
+  }
+}
+
+pub fn source_is_http(source: Source) -> Bool {
+  case source.adapter {
+    HttpSource -> True
+    NatsSource(..) -> False
+  }
+}
+
+/// 設定済みの NATS Source 一覧。Source adapter manager が利用する。
+pub fn nats_sources(config: Config) -> List(Source) {
+  list.filter(config.sources, fn(source) { !source_is_http(source) })
 }
 
 /// Hot reload で変更できない設定の差分を返す。空なら reload 可能。
@@ -466,11 +514,91 @@ fn decode_sources(
   map_collect(tables, fn(table) { decode_source(table, getenv) })
 }
 
+const nats_source_only_keys = [
+  "broker",
+  "subject",
+  "queue_group",
+  "token",
+  "token_env",
+  "username",
+  "password",
+  "password_env",
+]
+
+const http_source_only_keys = [
+  "path",
+  "type_from_header",
+  "hmac_header",
+  "hmac_secret",
+  "hmac_secret_env",
+  "auth_bearer",
+  "auth_bearer_env",
+]
+
+const nats_destination_only_keys = [
+  "broker",
+  "subject",
+  "token",
+  "token_env",
+  "username",
+  "password",
+  "password_env",
+]
+
+const http_destination_only_keys = [
+  "url",
+  "hmac_header",
+  "hmac_secret",
+  "hmac_secret_env",
+  "auth_bearer",
+  "auth_bearer_env",
+]
+
+fn reject_present_keys(
+  table: Dict(String, Toml),
+  keys: List(String),
+  subject: String,
+  reason: String,
+) -> Result(Nil, List(String)) {
+  let present = list.filter(keys, fn(key) { dict.has_key(table, key) })
+  case present {
+    [] -> Ok(Nil)
+    _ ->
+      Error(
+        list.map(present, fn(key) {
+          subject <> " sets " <> key <> " which " <> reason
+        }),
+      )
+  }
+}
+
 fn decode_source(
   table: Dict(String, Toml),
   getenv: fn(String) -> Result(String, Nil),
 ) -> Result(Source, List(String)) {
   use name <- result.try(req_string(table, ["name"]))
+  use source_type <- result.try(opt_string(table, ["type"], "http"))
+  case source_type {
+    "http" -> decode_http_source(table, name, getenv)
+    "nats" -> decode_nats_source(table, name, getenv)
+    other ->
+      Error([
+        "source " <> name <> " has unsupported adapter type: " <> other,
+      ])
+  }
+}
+
+fn decode_http_source(
+  table: Dict(String, Toml),
+  name: String,
+  getenv: fn(String) -> Result(String, Nil),
+) -> Result(Source, List(String)) {
+  use _ <- result.try(reject_present_keys(
+    table,
+    nats_source_only_keys,
+    "source " <> name,
+    "is only valid for type = \"nats\"",
+  ))
   use path <- result.try(opt_string(table, ["path"], "/events/" <> name))
   use type_from_header <- result.try(
     opt_string_opt(table, ["type_from_header"]),
@@ -496,6 +624,7 @@ fn decode_source(
   ))
   Ok(Source(
     name:,
+    adapter: HttpSource,
     path:,
     type_from_header:,
     type_from_json:,
@@ -504,6 +633,82 @@ fn decode_source(
     hmac_header:,
     bearer_token:,
   ))
+}
+
+fn decode_nats_source(
+  table: Dict(String, Toml),
+  name: String,
+  getenv: fn(String) -> Result(String, Nil),
+) -> Result(Source, List(String)) {
+  use _ <- result.try(reject_present_keys(
+    table,
+    http_source_only_keys,
+    "source " <> name,
+    "is not valid for type = \"nats\"",
+  ))
+  use broker <- result.try(req_string(table, ["broker"]))
+  use subject <- result.try(req_string(table, ["subject"]))
+  use queue_group <- result.try(opt_string_opt(table, ["queue_group"]))
+  use type_from_json <- result.try(opt_string_opt(table, ["type_from_json"]))
+  use type_fixed <- result.try(opt_string_opt(table, ["type_fixed"]))
+  use auth <- result.try(decode_nats_auth(table, name, "source", getenv))
+  Ok(Source(
+    name:,
+    adapter: NatsSource(broker:, subject:, queue_group:, auth:),
+    // HTTP の受信パスは NATS Source では使わない。
+    path: "",
+    type_from_header: None,
+    type_from_json:,
+    type_fixed:,
+    hmac_secret: None,
+    hmac_header: default_hmac_source_header,
+    bearer_token: None,
+  ))
+}
+
+/// NATS credentials の解決。token / token_env、username + password / password_env。
+/// 値はエラー文言・ログへ一切出さない。
+fn decode_nats_auth(
+  table: Dict(String, Toml),
+  name: String,
+  kind: String,
+  getenv: fn(String) -> Result(String, Nil),
+) -> Result(NatsAuth, List(String)) {
+  use token <- result.try(resolve_secret_pair(
+    table,
+    name,
+    kind,
+    "token",
+    "token_env",
+    getenv,
+  ))
+  use username <- result.try(opt_string_opt(table, ["username"]))
+  use password <- result.try(resolve_secret_pair(
+    table,
+    name,
+    kind,
+    "password",
+    "password_env",
+    getenv,
+  ))
+  let subject = kind <> " " <> name
+  case token, username, password {
+    Some(_), Some(_), _ | Some(_), _, Some(_) ->
+      Error([
+        subject <> " must not combine token/token_env with username/password",
+      ])
+    Some(token), None, None -> Ok(NatsTokenAuth(token))
+    None, Some(username), Some(password) ->
+      case string.trim(username) {
+        "" -> Error([subject <> " has empty username"])
+        _ -> Ok(NatsUserPassAuth(username, password))
+      }
+    None, Some(_), None ->
+      Error([subject <> " sets username without password/password_env"])
+    None, None, Some(_) ->
+      Error([subject <> " sets password/password_env without username"])
+    None, None, None -> Ok(NatsNoAuth)
+  }
 }
 
 fn decode_destinations(
@@ -520,6 +725,27 @@ fn decode_destination(
 ) -> Result(Destination, List(String)) {
   use name <- result.try(req_string(table, ["name"]))
   use dest_type <- result.try(opt_string(table, ["type"], "http"))
+  case dest_type {
+    "http" -> decode_http_destination(table, name, getenv)
+    "nats" -> decode_nats_destination(table, name, getenv)
+    other ->
+      Error([
+        "destination " <> name <> " has unsupported adapter type: " <> other,
+      ])
+  }
+}
+
+fn decode_http_destination(
+  table: Dict(String, Toml),
+  name: String,
+  getenv: fn(String) -> Result(String, Nil),
+) -> Result(Destination, List(String)) {
+  use _ <- result.try(reject_present_keys(
+    table,
+    nats_destination_only_keys,
+    "destination " <> name,
+    "is only valid for type = \"nats\"",
+  ))
   use url <- result.try(req_string(table, ["url"]))
   use timeout_ms <- result.try(opt_int_opt(table, ["timeout_ms"]))
   use hmac_header <- result.try(opt_string(
@@ -539,21 +765,32 @@ fn decode_destination(
     "destination",
     getenv,
   ))
-  case dest_type {
-    "http" ->
-      Ok(HttpDestination(
-        name:,
-        url:,
-        timeout_ms:,
-        hmac_secret:,
-        hmac_header:,
-        bearer_token:,
-      ))
-    other ->
-      Error([
-        "destination " <> name <> " has unsupported adapter type: " <> other,
-      ])
-  }
+  Ok(HttpDestination(
+    name:,
+    url:,
+    timeout_ms:,
+    hmac_secret:,
+    hmac_header:,
+    bearer_token:,
+  ))
+}
+
+fn decode_nats_destination(
+  table: Dict(String, Toml),
+  name: String,
+  getenv: fn(String) -> Result(String, Nil),
+) -> Result(Destination, List(String)) {
+  use _ <- result.try(reject_present_keys(
+    table,
+    http_destination_only_keys,
+    "destination " <> name,
+    "is not valid for type = \"nats\"",
+  ))
+  use broker <- result.try(req_string(table, ["broker"]))
+  use subject <- result.try(req_string(table, ["subject"]))
+  use timeout_ms <- result.try(opt_int_opt(table, ["timeout_ms"]))
+  use auth <- result.try(decode_nats_auth(table, name, "destination", getenv))
+  Ok(NatsDestination(name:, broker:, subject:, timeout_ms:, auth:))
 }
 
 fn decode_routes(doc: Dict(String, Toml)) -> Result(List(Route), List(String)) {
@@ -1271,26 +1508,194 @@ fn validate_source(source: Source) -> List(String) {
         True -> [
           "source \""
           <> source.name
-          <> "\" must not contain '/' (POST /events/:source is a single path segment)",
+          <> "\" must not contain '/' (source name is a single path segment)",
         ]
         False -> []
       }
   }
-  let type_errors = case
-    source.type_from_header,
-    source.type_from_json,
-    source.type_fixed
-  {
-    None, None, None -> [
-      "source "
-      <> source.name
-      <> " must set type_from_header, type_from_json, or type_fixed",
-    ]
-    _, _, _ -> []
+  case source.adapter {
+    HttpSource -> {
+      let type_errors = case
+        source.type_from_header,
+        source.type_from_json,
+        source.type_fixed
+      {
+        None, None, None -> [
+          "source "
+          <> source.name
+          <> " must set type_from_header, type_from_json, or type_fixed",
+        ]
+        _, _, _ -> []
+      }
+      let hmac_errors =
+        validate_hmac_header(source.hmac_header, "source " <> source.name)
+      list.append(name_errors, list.append(type_errors, hmac_errors))
+    }
+    NatsSource(broker:, subject:, queue_group:, ..) -> {
+      let label = "source " <> source.name
+      let type_errors = case source.type_from_json, source.type_fixed {
+        None, None -> [
+          label <> " must set type_from_json or type_fixed for type = \"nats\"",
+        ]
+        _, _ -> []
+      }
+      let broker_errors = validate_nats_broker(broker, label)
+      let subject_errors =
+        validate_nats_subject(subject, label <> " subject", True)
+      let queue_errors = validate_nats_queue_group(queue_group, label)
+      list.flatten([
+        name_errors,
+        type_errors,
+        broker_errors,
+        subject_errors,
+        queue_errors,
+      ])
+    }
   }
-  let hmac_errors =
-    validate_hmac_header(source.hmac_header, "source " <> source.name)
-  list.append(name_errors, list.append(type_errors, hmac_errors))
+}
+
+fn validate_nats_broker(broker: String, subject: String) -> List(String) {
+  case has_control_or_whitespace(broker) {
+    True -> [subject <> " broker URL must not contain whitespace"]
+    False ->
+      case uri.parse(broker) {
+        Error(_) -> [subject <> " has invalid broker URL"]
+        Ok(parsed) -> {
+          let scheme_errors = case parsed.scheme {
+            Some("nats") | Some("tls") -> []
+            Some(scheme) -> [
+              subject
+              <> " broker URL scheme must be nats or tls, got "
+              <> scheme,
+            ]
+            None -> [subject <> " has invalid broker URL"]
+          }
+          let userinfo_errors = case parsed.userinfo {
+            None -> []
+            Some(_) -> [
+              subject
+              <> " broker URL must not embed credentials; use token_env or password_env",
+            ]
+          }
+          let host_errors = case parsed.host {
+            Some(host) if host != "" -> []
+            _ -> [subject <> " broker URL must include a host"]
+          }
+          let port_errors = case parsed.port {
+            None -> []
+            Some(port) if port >= 1 && port <= 65_535 -> []
+            Some(_) -> [
+              subject <> " broker URL port must be between 1 and 65535",
+            ]
+          }
+          let rest_errors = case
+            parsed.path == "" || parsed.path == "/",
+            parsed.query,
+            parsed.fragment
+          {
+            True, None, None -> []
+            _, _, _ -> [
+              subject <> " broker URL must not include path, query, or fragment",
+            ]
+          }
+          list.flatten([
+            scheme_errors,
+            userinfo_errors,
+            host_errors,
+            port_errors,
+            rest_errors,
+          ])
+        }
+      }
+  }
+}
+
+/// NATS subject 検証。`allow_wildcards = True` は購読用 (`*` 単一 token、
+/// `>` 最終 token)、False は publish 用の具体 subject(ワイルドカード禁止)。
+fn validate_nats_subject(
+  value: String,
+  subject: String,
+  allow_wildcards: Bool,
+) -> List(String) {
+  case value {
+    "" -> [subject <> " must not be empty"]
+    _ ->
+      case has_control_or_whitespace(value) {
+        True -> [
+          subject <> " must not contain whitespace or control characters",
+        ]
+        False -> {
+          let tokens = string.split(value, ".")
+          let empty_tokens = list.any(tokens, fn(token) { token == "" })
+          let #(_last, token_errors) =
+            list.fold(tokens, #(0, []), fn(acc, token) {
+              let #(index, errors) = acc
+              let is_last = index == list.length(tokens) - 1
+              let token_errors = case token, allow_wildcards {
+                "", _ -> []
+                "*", True -> []
+                "*", False -> [subject <> " must be concrete (no wildcards)"]
+                ">", True if !is_last -> [
+                  subject <> " wildcard '>' must be the final token",
+                ]
+                ">", True -> []
+                ">", False -> [subject <> " must be concrete (no wildcards)"]
+                _, _ ->
+                  case
+                    string.contains(token, "*") || string.contains(token, ">")
+                  {
+                    True -> [
+                      subject
+                      <> " has invalid wildcard token (wildcards must be a whole token)",
+                    ]
+                    False -> []
+                  }
+              }
+              #(index + 1, list.append(errors, token_errors))
+            })
+          list.append(
+            case empty_tokens {
+              True -> [subject <> " must not contain empty tokens"]
+              False -> []
+            },
+            token_errors,
+          )
+        }
+      }
+  }
+}
+
+fn validate_nats_queue_group(
+  queue_group: Option(String),
+  label: String,
+) -> List(String) {
+  case queue_group {
+    None -> []
+    Some(value) ->
+      case value {
+        "" -> [label <> " queue_group must not be empty"]
+        _ ->
+          case has_control_or_whitespace(value) {
+            True -> [
+              label
+              <> " queue_group must not contain whitespace or control characters",
+            ]
+            False ->
+              case string.contains(value, "*") || string.contains(value, ">") {
+                True -> [label <> " queue_group must not contain wildcards"]
+                False -> []
+              }
+          }
+      }
+  }
+}
+
+fn has_control_or_whitespace(text: String) -> Bool {
+  string.to_utf_codepoints(text)
+  |> list.any(fn(codepoint) {
+    let code = string.utf_codepoint_to_int(codepoint)
+    code <= 32 || code == 127
+  })
 }
 
 /// `sources.path` の個別の構文規則。重複・予約パス衝突は全体照合で扱う。
@@ -1319,12 +1724,14 @@ fn validate_source_path(source: Source) -> List(String) {
   list.append(empty, list.append(starts, list.append(root, chars)))
 }
 
-/// 全 source の受信パス照合: 個別の構文規則・重複・予約パス衝突を拒否する。
+/// HTTP source の受信パス照合: 個別の構文規則・重複・予約パス衝突を拒否する。
+/// NATS source は HTTP パスを持たないため対象外。
 fn validate_source_paths(sources: List(Source)) -> List(String) {
-  let syntax = list.flat_map(sources, validate_source_path)
+  let http_sources = list.filter(sources, source_is_http)
+  let syntax = list.flat_map(http_sources, validate_source_path)
   let reserved = ["/health", "/ready", "/metrics"]
   let #(_seen, dups, collided) =
-    list.fold(sources, #(dict.new(), [], []), fn(acc, source) {
+    list.fold(http_sources, #(dict.new(), [], []), fn(acc, source) {
       let #(seen, dups, collided) = acc
       let dups = case dict.get(seen, source.path) {
         Ok(_) -> [
@@ -1366,47 +1773,66 @@ fn has_whitespace(text: String) -> Bool {
   || string.contains(text, "\r")
 }
 
-fn validate_destination(destination: Destination) -> List(String) {
-  let HttpDestination(name:, url:, timeout_ms:, hmac_header:, bearer_token:, ..) =
-    destination
-  let url_errors = case uri.parse(url) {
-    Error(_) -> ["destination " <> name <> " has invalid URL"]
-    Ok(parsed) ->
-      case parsed.scheme, parsed.host {
-        Some("http"), Some(_) | Some("https"), Some(_) -> []
-        Some(scheme), _ -> [
-          "destination "
-          <> name
-          <> " has invalid URL: scheme must be http or https, got "
-          <> scheme,
-        ]
-        None, _ -> ["destination " <> name <> " has invalid URL"]
-      }
-  }
-  let timeout_errors = case timeout_ms {
+fn validate_timeout_ms(
+  timeout_ms: Option(Int),
+  subject: String,
+) -> List(String) {
+  case timeout_ms {
     None -> []
     Some(ms) if ms >= 1 -> []
-    Some(_) -> ["destination " <> name <> " timeout_ms must be >= 1"]
+    Some(_) -> [subject <> " timeout_ms must be >= 1"]
   }
-  let hmac_errors = validate_hmac_header(hmac_header, "destination " <> name)
-  // #79: HMAC と Bearer を併用したとき hmac_header が Authorization だと
-  // Authorization ヘッダが重複するため設定エラーにする(大文字小文字は無視)。
-  let auth_conflict = case bearer_token {
-    Some(_) ->
-      case string.lowercase(hmac_header) == "authorization" {
-        True -> [
-          "destination "
-          <> name
-          <> " hmac_header must not be Authorization when auth_bearer or auth_bearer_env is configured",
-        ]
-        False -> []
+}
+
+fn validate_destination(destination: Destination) -> List(String) {
+  case destination {
+    HttpDestination(name:, url:, timeout_ms:, hmac_header:, bearer_token:, ..) -> {
+      let url_errors = case uri.parse(url) {
+        Error(_) -> ["destination " <> name <> " has invalid URL"]
+        Ok(parsed) ->
+          case parsed.scheme, parsed.host {
+            Some("http"), Some(_) | Some("https"), Some(_) -> []
+            Some(scheme), _ -> [
+              "destination "
+              <> name
+              <> " has invalid URL: scheme must be http or https, got "
+              <> scheme,
+            ]
+            None, _ -> ["destination " <> name <> " has invalid URL"]
+          }
       }
-    None -> []
+      let timeout_errors =
+        validate_timeout_ms(timeout_ms, "destination " <> name)
+      let hmac_errors =
+        validate_hmac_header(hmac_header, "destination " <> name)
+      // #79: HMAC と Bearer を併用したとき hmac_header が Authorization だと
+      // Authorization ヘッダが重複するため設定エラーにする(大文字小文字は無視)。
+      let auth_conflict = case bearer_token {
+        Some(_) ->
+          case string.lowercase(hmac_header) == "authorization" {
+            True -> [
+              "destination "
+              <> name
+              <> " hmac_header must not be Authorization when auth_bearer or auth_bearer_env is configured",
+            ]
+            False -> []
+          }
+        None -> []
+      }
+      list.append(
+        url_errors,
+        list.append(timeout_errors, list.append(hmac_errors, auth_conflict)),
+      )
+    }
+    NatsDestination(name:, broker:, subject:, timeout_ms:, ..) -> {
+      let label = "destination " <> name
+      let broker_errors = validate_nats_broker(broker, label)
+      let subject_errors =
+        validate_nats_subject(subject, label <> " subject", False)
+      let timeout_errors = validate_timeout_ms(timeout_ms, label)
+      list.flatten([broker_errors, subject_errors, timeout_errors])
+    }
   }
-  list.append(
-    url_errors,
-    list.append(timeout_errors, list.append(hmac_errors, auth_conflict)),
-  )
 }
 
 fn validate_route_names(
@@ -1627,6 +2053,15 @@ const delivery_keys = [
 
 const source_keys = [
   "name",
+  "type",
+  "broker",
+  "subject",
+  "queue_group",
+  "token",
+  "token_env",
+  "username",
+  "password",
+  "password_env",
   "path",
   "type_from_header",
   "type_from_json",
@@ -1642,6 +2077,13 @@ const destination_keys = [
   "name",
   "type",
   "url",
+  "broker",
+  "subject",
+  "token",
+  "token_env",
+  "username",
+  "password",
+  "password_env",
   "timeout_ms",
   "hmac_header",
   "hmac_secret",

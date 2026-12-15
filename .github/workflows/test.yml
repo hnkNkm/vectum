@@ -30,6 +30,7 @@ jobs:
             gleam run -- validate --config examples/router.toml
           gleam run -- validate --config examples/transform.toml
           gleam run -- validate --config examples/docker.toml
+          gleam run -- validate --config examples/nats.toml
       - run: gleam format --check src test
 
   e2e-smoke:

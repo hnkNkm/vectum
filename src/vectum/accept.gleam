@@ -1,10 +1,10 @@
 import gleam/dict
 import gleam/list
-import gleam/option.{None, Some}
+import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import vectum/bearer
-import vectum/config.{type Config, type Source}
+import vectum/config.{type Config, type Source, HttpSource, NatsSource}
 import vectum/event.{type Event, Event}
 import vectum/hmac
 import vectum/id
@@ -27,7 +27,7 @@ pub fn normalize(
   timestamp: String,
   event_id: String,
 ) -> Result(Accepted, Reject) {
-  use source <- result.try(require_source(config, source_name))
+  use source <- result.try(require_http_source(config, source_name))
   use _ <- result.try(require_json_content_type(content_type))
   use _ <- result.try(verify_hmac(source, headers, body))
   use _ <- result.try(verify_bearer(source, headers))
@@ -42,7 +42,44 @@ pub fn normalize(
       data:,
       metadata: collect_metadata(headers, source.hmac_header),
     )
+  finish(config, event, False)
+}
+
+/// NATS Source の受信正規化。HTTP 固有の Content-Type / HMAC / Bearer 検証は
+/// 行わず、JSON payload と `type_from_json` / `type_fixed` から Event を作る。
+/// metadata には NATS subject / reply / queue_group を小文字キーで入れる。
+pub fn normalize_nats(
+  config: Config,
+  source_name: String,
+  subject: String,
+  reply: String,
+  queue_group: Option(String),
+  body: String,
+  timestamp: String,
+  event_id: String,
+) -> Result(Accepted, Reject) {
+  use source <- result.try(require_nats_source(config, source_name))
+  use data <- result.try(parse_body(body))
+  use event_type <- result.try(extract_nats_event_type(source, data))
+  let event =
+    Event(
+      id: event_id,
+      source: source.name,
+      event_type:,
+      timestamp:,
+      data:,
+      metadata: collect_nats_metadata(subject, reply, queue_group),
+    )
+  finish(config, event, True)
+}
+
+fn finish(
+  config: Config,
+  event: Event,
+  reject_empty_routes: Bool,
+) -> Result(Accepted, Reject) {
   case route.plan_deliveries(config.routes, event) {
+    Ok([]) if reject_empty_routes -> Error(Reject(422, "no matching routes"))
     Ok(deliveries) -> Ok(Accepted(event:, deliveries:))
     Error(plan_error) ->
       Error(Reject(422, route.plan_error_message(plan_error)))
@@ -71,6 +108,60 @@ pub fn normalize_new(
 fn require_source(config: Config, name: String) -> Result(Source, Reject) {
   config.find_source(config, name)
   |> result.replace_error(Reject(404, "unknown source"))
+}
+
+fn require_http_source(config: Config, name: String) -> Result(Source, Reject) {
+  use source <- result.try(require_source(config, name))
+  case source.adapter {
+    HttpSource -> Ok(source)
+    NatsSource(..) -> Error(Reject(404, "unknown source"))
+  }
+}
+
+fn require_nats_source(config: Config, name: String) -> Result(Source, Reject) {
+  use source <- result.try(require_source(config, name))
+  case source.adapter {
+    NatsSource(..) -> Ok(source)
+    HttpSource -> Error(Reject(404, "unknown source"))
+  }
+}
+
+fn extract_nats_event_type(
+  source: Source,
+  data: event.EventValue,
+) -> Result(String, Reject) {
+  let from_json = case source.type_from_json {
+    Some(path) ->
+      case event.get_path(data, path) {
+        Ok(event.String(value)) -> non_blank(Ok(value))
+        _ -> Error(Nil)
+      }
+    None -> Error(Nil)
+  }
+  let from_fixed = case source.type_fixed {
+    Some(value) -> Ok(value)
+    None -> Error(Nil)
+  }
+  from_json
+  |> result.or(from_fixed)
+  |> result.replace_error(Reject(400, "missing event type"))
+}
+
+fn collect_nats_metadata(
+  subject: String,
+  reply: String,
+  queue_group: Option(String),
+) -> dict.Dict(String, String) {
+  let metadata = dict.from_list([#("nats.subject", subject)])
+  let metadata = case reply {
+    "" -> metadata
+    _ -> dict.insert(metadata, "nats.reply", reply)
+  }
+  case queue_group {
+    Some(group) if group != "" ->
+      dict.insert(metadata, "nats.queue_group", group)
+    _ -> metadata
+  }
 }
 
 fn require_json_content_type(content_type: String) -> Result(Nil, Reject) {

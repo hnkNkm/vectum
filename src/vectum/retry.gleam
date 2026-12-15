@@ -26,14 +26,20 @@ pub type AttemptResult {
   HttpStatus(Int)
   Timeout
   ConnectionError
+  /// NATS publish が PONG で確認された。
+  Delivered
+  /// 認証拒否など再試行しても回復しない設定・権限エラー。
+  Permanent
 }
 
 pub fn classify(result: AttemptResult) -> Outcome {
   case result {
+    Delivered -> Success
     HttpStatus(status) if status >= 200 && status < 300 -> Success
     HttpStatus(408) | HttpStatus(429) -> Retry
     HttpStatus(status) if status >= 500 && status < 600 -> Retry
     Timeout | ConnectionError -> Retry
+    Permanent -> Fail
     HttpStatus(_) -> Fail
   }
 }

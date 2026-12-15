@@ -21,14 +21,14 @@
 - 自動 retention と `vectum prune`(`[retention]`、#30)
 - 宣言的 Event Transformation(`[routes.transform]`: rename / map / select / drop / set / event type mapping、#35)
 - Configuration Hot Reload(SIGHUP、#40)
+- NATS Source / Destination Adapter(Core NATS、#34)
 - Metrics
 
 充足の細部は [spec-compliance.md](./spec-compliance.md)。
 
 ## v0.2 候補
 
-- MQTT Adapter
-- NATS Adapter
+- MQTT Adapter(共通 transport 基盤は NATS Adapter で整備済み)
 - より詳しい CLI 参照
 
 ## v0.3 候補
@@ -52,6 +52,12 @@
 
 変換は Event `data` と Envelope `type` のみに適用し、元 Event は SQLite に保持する。変換後 body は Delivery ごとに `deliveries.payload` へ snapshot 保存する。変換失敗・同一 destination への異なる変換結果の衝突は受理時に `422` で拒否する。スキーマ・意味論は [configuration.md](./configuration.md) / [routing.md](./routing.md) / [event-model.md](./event-model.md) を参照。
 
+## NATS Adapter (#34)
+
+Core NATS Source / Destination Adapter を #34 で実装済み。NATS Server の代替ではなく、外部 NATS と Event Core を接続する Adapter。認証は token / user+password を環境変数参照で設定でき、TLS (`tls://`) はシステム CA で検証する。source は再接続・再購読・capped backoff、設定 hot reload による worker の再構成、RootSupervisor からの障害隔離に対応する。destination は 1 試行ごとに connect → CONNECT → PUB → PING/PONG 確認で配送し、retry / dead-letter は既存ポリシーを使う。
+
+対象は Core NATS のみで、JetStream(永続化 / Ack / consumer group)、NATS cluster failover、stream 範囲 replay は対象外。耐久性が必要な場合は外部 NATS 側の JetStream や別 Broker を組み合わせる。詳細は [configuration.md](./configuration.md) / [delivery.md](./delivery.md) / [ingress.md](./ingress.md) / [decisions.md](./decisions.md)。
+
 将来的な候補(未実装):
 
 - destination ごとに異なる transform の指定(`route.plan_deliveries` が destination 単位の結果を返す構造に済み)
@@ -62,6 +68,7 @@
 ## v0.1 対象外
 
 - Web UI
-- MQTT / NATS / SQS / Kafka / WebSocket
+- MQTT / SQS / Kafka / WebSocket(NATS は #34 で Core NATS として実装済み)
 - クラスタ
 - exactly-once
+- NATS JetStream

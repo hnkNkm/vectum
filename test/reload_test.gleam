@@ -768,10 +768,11 @@ pub fn dispatcher_applies_reloaded_destination_and_keeps_payload_test() {
   let assert Ok(_) = config_store.reload_with(path, no_env)
 
   let assert Ok(outgoing) = process.receive(sent, 5000)
-  assert outgoing.url == "http://new.invalid/events"
-  assert outgoing.timeout_ms == 2222
-  assert string.contains(outgoing.body, "\"v1\"")
-  assert !string.contains(outgoing.body, "\"v2\"")
+  let assert delivery.HttpOutgoing(url:, timeout_ms:, body:, ..) = outgoing
+  assert url == "http://new.invalid/events"
+  assert timeout_ms == 2222
+  assert string.contains(body, "\"v1\"")
+  assert !string.contains(body, "\"v2\"")
 
   let settled =
     wait_until(

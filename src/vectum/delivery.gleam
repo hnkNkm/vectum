@@ -4,9 +4,13 @@ import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
-import vectum/config.{type Destination, HttpDestination}
+import vectum/config.{
+  type Destination, type NatsAuth, HttpDestination, NatsDestination,
+}
 import vectum/event.{type Event}
 import vectum/hmac
+import vectum/log
+import vectum/nats_ffi
 import vectum/retry.{type Policy}
 
 /// gleam_httpc は per-request HTTP options に {autoretry, 0} を渡せないため、
@@ -27,9 +31,16 @@ fn post(
 ) -> Result(#(Int, Option(Int)), String)
 
 pub type Outgoing {
-  Outgoing(
+  HttpOutgoing(
     url: String,
     headers: List(#(String, String)),
+    body: String,
+    timeout_ms: Int,
+  )
+  NatsOutgoing(
+    broker: String,
+    subject: String,
+    auth: NatsAuth,
     body: String,
     timeout_ms: Int,
   )
@@ -42,6 +53,10 @@ pub type SendResult {
   Status(status: Int, retry_after_ms: Option(Int))
   TimedOut
   ConnectFailed(String)
+  /// NATS publish が PONG で確認された。
+  Published
+  /// 認証・権限など再試行で回復しないエラー(即 dead-letter)。
+  PermanentFailure(String)
 }
 
 pub type Update {
@@ -82,34 +97,45 @@ pub fn build_outgoing_body(
   body: String,
   default_timeout_ms: Int,
 ) -> Outgoing {
-  let HttpDestination(
-    url:,
-    timeout_ms:,
-    hmac_secret:,
-    hmac_header:,
-    bearer_token:,
-    ..,
-  ) = destination
-  let timeout = option.unwrap(timeout_ms, default_timeout_ms)
-  let headers = [
-    #("content-type", "application/json"),
-    #("user-agent", "vectum/0.1.0"),
-    #("x-event-id", event.id),
-    #("idempotency-key", event.id),
-  ]
-  let headers = case hmac_secret {
-    None -> headers
-    Some(secret) -> [
-      #(string.lowercase(hmac_header), hmac.sign_string(secret, body)),
-      ..headers
-    ]
+  case destination {
+    HttpDestination(
+      url:,
+      timeout_ms:,
+      hmac_secret:,
+      hmac_header:,
+      bearer_token:,
+      ..,
+    ) -> {
+      let timeout = option.unwrap(timeout_ms, default_timeout_ms)
+      let headers = [
+        #("content-type", "application/json"),
+        #("user-agent", "vectum/0.1.0"),
+        #("x-event-id", event.id),
+        #("idempotency-key", event.id),
+      ]
+      let headers = case hmac_secret {
+        None -> headers
+        Some(secret) -> [
+          #(string.lowercase(hmac_header), hmac.sign_string(secret, body)),
+          ..headers
+        ]
+      }
+      // ヘッダ名は他と同様に小文字で送る。値は `Bearer <token>` (RFC 6750)。
+      let headers = case bearer_token {
+        None -> headers
+        Some(token) -> [#("authorization", "Bearer " <> token), ..headers]
+      }
+      HttpOutgoing(url:, headers:, body:, timeout_ms: timeout)
+    }
+    NatsDestination(broker:, subject:, timeout_ms:, auth:, ..) ->
+      NatsOutgoing(
+        broker:,
+        subject:,
+        auth:,
+        body:,
+        timeout_ms: option.unwrap(timeout_ms, default_timeout_ms),
+      )
   }
-  // ヘッダ名は他と同様に小文字で送る。値は `Bearer <token>` (RFC 6750)。
-  let headers = case bearer_token {
-    None -> headers
-    Some(token) -> [#("authorization", "Bearer " <> token), ..headers]
-  }
-  Outgoing(url:, headers:, body:, timeout_ms: timeout)
 }
 
 pub fn decide(
@@ -149,32 +175,81 @@ pub fn decide(
 fn retry_after_ms(result: SendResult) -> Option(Int) {
   case result {
     Status(_, retry_after_ms) -> retry_after_ms
-    TimedOut | ConnectFailed(_) -> None
+    TimedOut | ConnectFailed(_) | Published | PermanentFailure(_) -> None
+  }
+}
+
+/// Destination 種別に応じて HTTP POST または NATS publish を実行する。
+pub fn send(outgoing: Outgoing) -> SendResult {
+  case outgoing {
+    HttpOutgoing(..) -> send_http(outgoing)
+    NatsOutgoing(..) -> send_nats(outgoing)
   }
 }
 
 pub fn send_http(outgoing: Outgoing) -> SendResult {
-  case request.to(outgoing.url) {
-    Error(_) -> ConnectFailed("invalid destination url")
-    Ok(_) -> {
-      let content_type =
-        outgoing.headers
-        |> list.key_find("content-type")
-        |> result.unwrap("application/json")
+  case outgoing {
+    HttpOutgoing(url:, headers:, body:, timeout_ms:) ->
+      case request.to(url) {
+        Error(_) -> ConnectFailed("invalid destination url")
+        Ok(_) -> {
+          let content_type =
+            headers
+            |> list.key_find("content-type")
+            |> result.unwrap("application/json")
+          case post(url, headers, content_type, body, timeout_ms) {
+            Ok(#(status, retry_after_ms)) -> Status(status, retry_after_ms)
+            Error("timeout") -> TimedOut
+            Error(reason) -> ConnectFailed(reason)
+          }
+        }
+      }
+    NatsOutgoing(..) -> ConnectFailed("not an http outgoing")
+  }
+}
+
+/// 1 回の publish ごとに接続し、CONNECT → PUB → PING/PONG 確認で閉じる。
+/// connect/timeout/protocol エラーは retry 対象、認証・権限エラーは即 dead letter。
+pub fn send_nats(outgoing: Outgoing) -> SendResult {
+  case outgoing {
+    NatsOutgoing(broker:, subject:, auth:, body:, timeout_ms:) -> {
+      let #(token, username, password) = nats_ffi.auth_parts(auth)
       case
-        post(
-          outgoing.url,
-          outgoing.headers,
-          content_type,
-          outgoing.body,
-          outgoing.timeout_ms,
+        nats_ffi.publish(
+          broker,
+          token,
+          username,
+          password,
+          subject,
+          body,
+          timeout_ms,
         )
       {
-        Ok(#(status, retry_after_ms)) -> Status(status, retry_after_ms)
-        Error("timeout") -> TimedOut
-        Error(reason) -> ConnectFailed(reason)
+        Ok(_) -> Published
+        Error("timeout") -> {
+          log.error([
+            #("msg", "nats_publish_failed"),
+            #("broker", broker),
+            #("subject", subject),
+            #("error", "timeout"),
+          ])
+          TimedOut
+        }
+        Error(reason) -> {
+          log.error([
+            #("msg", "nats_publish_failed"),
+            #("broker", broker),
+            #("subject", subject),
+            #("error", reason),
+          ])
+          case string.starts_with(reason, "permanent: ") {
+            True -> PermanentFailure("nats publish failed: " <> reason)
+            False -> ConnectFailed("nats publish failed: " <> reason)
+          }
+        }
       }
     }
+    HttpOutgoing(..) -> ConnectFailed("not a nats outgoing")
   }
 }
 
@@ -183,6 +258,8 @@ fn to_attempt(result: SendResult) -> retry.AttemptResult {
     Status(status, _) -> retry.HttpStatus(status)
     TimedOut -> retry.Timeout
     ConnectFailed(_) -> retry.ConnectionError
+    Published -> retry.Delivered
+    PermanentFailure(_) -> retry.Permanent
   }
 }
 
@@ -202,5 +279,7 @@ fn describe(result: SendResult) -> String {
     Status(status, _) -> "http " <> int.to_string(status)
     TimedOut -> "timeout"
     ConnectFailed(reason) -> reason
+    Published -> "published"
+    PermanentFailure(reason) -> reason
   }
 }

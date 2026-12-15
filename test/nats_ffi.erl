@@ -1,0 +1,426 @@
+-module(nats_ffi).
+-export([
+    start/0,
+    start_on/1,
+    start_silent/0,
+    start_auth_error/0,
+    stop/1,
+    publish/3,
+    publish_with_reply/4,
+    send_raw/2,
+    send_ping/1,
+    drop_connections/1,
+    connections/1,
+    active_connections/1,
+    connects/1,
+    subscribes/1,
+    published/1,
+    clear_published/1,
+    pongs/1
+]).
+
+%% Self-contained fake Core NATS server for deterministic tests.
+%%
+%% - binds 127.0.0.1:0 (ephemeral port), sends INFO on accept
+%% - handles CONNECT, SUB (with optional queue group), PING/PONG, PUB
+%% - records CONNECT JSON / SUB lines / received PUBs per port in ETS
+%% - tests can push MSG frames (with wildcard matching), raw bytes, PING,
+%%   and drop all client connections to exercise reconnect/resubscribe.
+
+-define(TAB, nats_ffi_servers).
+
+start() ->
+    start_with(0, normal).
+
+start_on(Port) when is_integer(Port) ->
+    start_with(Port, normal).
+
+start_silent() ->
+    start_with(0, silent).
+
+start_auth_error() ->
+    start_with(0, auth_error).
+
+start_with(ListenPort, Mode) ->
+    ensure_table(),
+    Self = self(),
+    Pid = spawn(fun() -> server_init(Self, ListenPort, Mode) end),
+    receive
+        {nats_server_ready, Pid, Port} ->
+            true = ets:insert(?TAB, {Port, Pid}),
+            Port
+    after 5000 ->
+            exit(nats_server_start_timeout)
+    end.
+
+stop(Port) when is_integer(Port) ->
+    case ets:lookup(?TAB, Port) of
+        [{Port, Pid}] ->
+            ets:delete(?TAB, Port),
+            _ = call_pid(Pid, stop),
+            ok;
+        [] ->
+            ok
+    end.
+
+publish(Port, Subject, Payload) ->
+    publish_with_reply(Port, Subject, <<>>, Payload).
+
+publish_with_reply(Port, Subject, Reply, Payload) ->
+    call(Port, {publish, Subject, Reply, Payload}).
+
+send_raw(Port, Bin) ->
+    call(Port, {send_raw, Bin}).
+
+send_ping(Port) ->
+    call(Port, send_ping).
+
+drop_connections(Port) ->
+    call(Port, drop_connections).
+
+connections(Port) ->
+    call(Port, connections).
+
+active_connections(Port) ->
+    call(Port, active_connections).
+
+connects(Port) ->
+    call(Port, connects).
+
+subscribes(Port) ->
+    call(Port, subscribes).
+
+published(Port) ->
+    call(Port, published).
+
+clear_published(Port) ->
+    call(Port, clear_published).
+
+pongs(Port) ->
+    call(Port, pongs).
+
+ensure_table() ->
+    case ets:info(?TAB) of
+        undefined ->
+            _ = ets:new(?TAB, [named_table, public, set]),
+            ok;
+        _ ->
+            ok
+    end.
+
+call(Port, Query) ->
+    case ets:lookup(?TAB, Port) of
+        [{Port, Pid}] ->
+            call_pid(Pid, Query);
+        [] ->
+            not_running
+    end.
+
+call_pid(Pid, Query) ->
+    Ref = make_ref(),
+    Pid ! {call, self(), Ref, Query},
+    receive
+        {Ref, Reply} -> Reply
+    after 2000 ->
+            timeout
+    end.
+
+server_init(Starter, ListenPort, Mode) ->
+    process_flag(trap_exit, true),
+    {ok, Listen} = gen_tcp:listen(
+        ListenPort,
+        [binary, {active, false}, {reuseaddr, true}, {ip, {127, 0, 0, 1}}]
+    ),
+    {ok, Port} = inet:port(Listen),
+    Main = self(),
+    Acceptor = spawn_link(fun() -> accept_loop(Listen, Main, Mode) end),
+    Starter ! {nats_server_ready, Main, Port},
+    server_loop(#{
+        listen => Listen,
+        acceptor => Acceptor,
+        conns => #{},
+        accepted => 0,
+        connects => [],
+        subscribes => [],
+        published => [],
+        pongs => 0,
+        mode => Mode
+    }).
+
+accept_loop(Listen, Main, Mode) ->
+    case gen_tcp:accept(Listen) of
+        {ok, Sock} ->
+            ConnPid = spawn(fun() ->
+                receive
+                    {go, OwnedSock} -> conn_entry(Mode, OwnedSock, Main)
+                end
+            end),
+            case gen_tcp:controlling_process(Sock, ConnPid) of
+                ok ->
+                    ConnPid ! {go, Sock},
+                    Main ! {new_conn, ConnPid};
+                {error, _} ->
+                    exit(ConnPid, kill),
+                    _ = gen_tcp:close(Sock)
+            end,
+            accept_loop(Listen, Main, Mode);
+        {error, _} ->
+            ok
+    end.
+
+conn_entry(normal, Sock, Main) ->
+    conn_init(Sock, Main);
+conn_entry(silent, Sock, Main) ->
+    conn_silent(Sock, Main);
+conn_entry(auth_error, Sock, Main) ->
+    conn_auth_error(Sock, Main).
+
+server_loop(State) ->
+    receive
+        {new_conn, ConnPid} ->
+            _ = erlang:monitor(process, ConnPid),
+            Conns = maps:put(ConnPid, true, maps:get(conns, State)),
+            server_loop(State#{
+                conns => Conns,
+                accepted => maps:get(accepted, State) + 1
+            });
+        {connect_json, _ConnPid, Json} ->
+            server_loop(State#{
+                connects => [Json | maps:get(connects, State)]
+            });
+        {subscribe_line, _ConnPid, Line} ->
+            server_loop(State#{
+                subscribes => [Line | maps:get(subscribes, State)]
+            });
+        {published, _ConnPid, Subject, Payload} ->
+            server_loop(State#{
+                published => [{Subject, Payload} | maps:get(published, State)]
+            });
+        {pong, _ConnPid} ->
+            server_loop(State#{pongs => maps:get(pongs, State) + 1});
+        {conn_closed, ConnPid} ->
+            Conns = maps:remove(ConnPid, maps:get(conns, State)),
+            server_loop(State#{conns => Conns});
+        {'DOWN', _Ref, process, ConnPid, _Reason} ->
+            Conns = maps:remove(ConnPid, maps:get(conns, State)),
+            server_loop(State#{conns => Conns});
+        {'EXIT', _Pid, _Reason} ->
+            server_loop(State);
+        {call, From, Ref, Query} ->
+            {Reply, Next} = handle_call(Query, State),
+            From ! {Ref, Reply},
+            case Next of
+                stop -> ok;
+                NewState -> server_loop(NewState)
+            end;
+        _Other ->
+            server_loop(State)
+    end.
+
+handle_call(connections, State) ->
+    {maps:get(accepted, State), State};
+handle_call(active_connections, State) ->
+    {maps:size(maps:get(conns, State)), State};
+handle_call(connects, State) ->
+    {lists:reverse(maps:get(connects, State)), State};
+handle_call(subscribes, State) ->
+    {lists:reverse(maps:get(subscribes, State)), State};
+handle_call(published, State) ->
+    {lists:reverse(maps:get(published, State)), State};
+handle_call(clear_published, State) ->
+    {ok, State#{published => []}};
+handle_call(pongs, State) ->
+    {maps:get(pongs, State), State};
+handle_call({publish, Subject, Reply, Payload}, State) ->
+    broadcast(State, {deliver, Subject, Reply, Payload}),
+    {ok, State};
+handle_call({send_raw, Bin}, State) ->
+    broadcast(State, {raw, Bin}),
+    {ok, State};
+handle_call(send_ping, State) ->
+    broadcast(State, {ping}),
+    {ok, State};
+handle_call(drop_connections, State) ->
+    broadcast(State, drop),
+    {ok, State};
+handle_call(stop, State) ->
+    _ = gen_tcp:close(maps:get(listen, State)),
+    _ = exit(maps:get(acceptor, State), kill),
+    maps:foreach(fun(Pid, _) -> exit(Pid, kill) end, maps:get(conns, State)),
+    {ok, stop};
+handle_call(_Unknown, State) ->
+    {{error, unknown}, State}.
+
+broadcast(State, Message) ->
+    maps:foreach(fun(Pid, _) -> Pid ! Message end, maps:get(conns, State)).
+
+info_frame() ->
+    <<"INFO {\"server_id\":\"fake\",\"version\":\"0.1.0\","
+      "\"proto\":1,\"max_payload\":1048576}\r\n">>.
+
+conn_init(Sock, Main) ->
+    _ = gen_tcp:send(Sock, info_frame()),
+    _ = inet:setopts(Sock, [{active, once}]),
+    conn_loop(Sock, Main, <<>>, undefined, []).
+
+conn_silent(Sock, Main) ->
+    receive
+        {tcp_closed, Sock} ->
+            Main ! {conn_closed, self()},
+            ok;
+        {tcp_error, Sock, _} ->
+            Main ! {conn_closed, self()},
+            ok;
+        _ ->
+            conn_silent(Sock, Main)
+    end.
+
+conn_auth_error(Sock, Main) ->
+    _ = gen_tcp:send(Sock, info_frame()),
+    _ = gen_tcp:recv(Sock, 0, 3000),
+    _ = gen_tcp:send(Sock, <<"-ERR 'Authorization Violation'\r\n">>),
+    timer:sleep(100),
+    _ = gen_tcp:close(Sock),
+    Main ! {conn_closed, self()},
+    ok.
+
+conn_loop(Sock, Main, Buf, Pending, Subs) ->
+    receive
+        {tcp, Sock, Data} ->
+            {Buf2, Pending2, Subs2} = parse_client(
+                Sock, Main, <<Buf/binary, Data/binary>>, Pending, Subs
+            ),
+            _ = inet:setopts(Sock, [{active, once}]),
+            conn_loop(Sock, Main, Buf2, Pending2, Subs2);
+        {deliver, Subject, Reply, Payload} ->
+            send_msgs(Sock, Subs, Subject, Reply, Payload),
+            conn_loop(Sock, Main, Buf, Pending, Subs);
+        {raw, Bin} ->
+            _ = gen_tcp:send(Sock, Bin),
+            conn_loop(Sock, Main, Buf, Pending, Subs);
+        {ping} ->
+            _ = gen_tcp:send(Sock, <<"PING\r\n">>),
+            conn_loop(Sock, Main, Buf, Pending, Subs);
+        drop ->
+            _ = gen_tcp:close(Sock),
+            Main ! {conn_closed, self()},
+            ok;
+        {tcp_closed, Sock} ->
+            Main ! {conn_closed, self()},
+            ok;
+        {tcp_error, Sock, _} ->
+            Main ! {conn_closed, self()},
+            ok
+    end.
+
+parse_client(Sock, Main, Buf, {Subject, Size} = Pending, Subs) ->
+    case byte_size(Buf) >= Size + 2 of
+        true ->
+            <<Payload:Size/binary, _CRLF:2/binary, Rest/binary>> = Buf,
+            Main ! {published, self(), Subject, Payload},
+            parse_client(Sock, Main, Rest, undefined, Subs);
+        false ->
+            {Buf, Pending, Subs}
+    end;
+parse_client(Sock, Main, Buf, undefined, Subs) ->
+    case binary:match(Buf, <<"\r\n">>) of
+        nomatch ->
+            {Buf, undefined, Subs};
+        {Pos, 2} ->
+            Line = binary:part(Buf, 0, Pos),
+            Rest = binary:part(Buf, Pos + 2, byte_size(Buf) - Pos - 2),
+            case Line of
+                <<"CONNECT ", Json/binary>> ->
+                    Main ! {connect_json, self(), Json},
+                    parse_client(Sock, Main, Rest, undefined, Subs);
+                <<"SUB ", SubRest/binary>> ->
+                    Main ! {subscribe_line, self(), Line},
+                    parse_client(Sock, Main, Rest, undefined, add_sub(SubRest, Subs));
+                <<"UNSUB ", _/binary>> ->
+                    parse_client(Sock, Main, Rest, undefined, Subs);
+                <<"PING">> ->
+                    _ = gen_tcp:send(Sock, <<"PONG\r\n">>),
+                    parse_client(Sock, Main, Rest, undefined, Subs);
+                <<"PONG">> ->
+                    Main ! {pong, self()},
+                    parse_client(Sock, Main, Rest, undefined, Subs);
+                <<"PUB ", PubRest/binary>> ->
+                    case binary:split(PubRest, <<" ">>, [global]) of
+                        [Subject, SizeBin] ->
+                            start_pub(Sock, Main, Subject, SizeBin, Rest, Subs);
+                        [Subject, _Reply, SizeBin] ->
+                            start_pub(Sock, Main, Subject, SizeBin, Rest, Subs);
+                        _ ->
+                            parse_client(Sock, Main, Rest, undefined, Subs)
+                    end;
+                <<>> ->
+                    parse_client(Sock, Main, Rest, undefined, Subs);
+                _ ->
+                    parse_client(Sock, Main, Rest, undefined, Subs)
+            end
+    end.
+
+start_pub(Sock, Main, Subject, SizeBin, Rest, Subs) ->
+    case catch binary_to_integer(SizeBin) of
+        Size when is_integer(Size), Size >= 0 ->
+            case byte_size(Rest) >= Size + 2 of
+                true ->
+                    <<Payload:Size/binary, _CRLF:2/binary, Tail/binary>> = Rest,
+                    Main ! {published, self(), Subject, Payload},
+                    parse_client(Sock, Main, Tail, undefined, Subs);
+                false ->
+                    {Rest, {Subject, Size}, Subs}
+            end;
+        _ ->
+            parse_client(Sock, Main, Rest, undefined, Subs)
+    end.
+
+add_sub(RestLine, Subs) ->
+    case binary:split(RestLine, <<" ">>, [global]) of
+        [Subject, Sid] ->
+            [{Subject, <<>>, Sid} | Subs];
+        [Subject, Queue, Sid] ->
+            [{Subject, Queue, Sid} | Subs];
+        _ ->
+            Subs
+    end.
+
+send_msgs(Sock, Subs, Subject, Reply, Payload) ->
+    lists:foreach(
+        fun({Pattern, _Queue, Sid}) ->
+            case subject_matches(Pattern, Subject) of
+                true ->
+                    SizeBin = integer_to_binary(byte_size(Payload)),
+                    Frame = case Reply of
+                        <<>> ->
+                            [<<"MSG ">>, Subject, <<" ">>, Sid, <<" ">>,
+                             SizeBin, <<"\r\n">>, Payload, <<"\r\n">>];
+                        _ ->
+                            [<<"MSG ">>, Subject, <<" ">>, Sid, <<" ">>,
+                             Reply, <<" ">>, SizeBin, <<"\r\n">>,
+                             Payload, <<"\r\n">>]
+                    end,
+                    _ = gen_tcp:send(Sock, iolist_to_binary(Frame)),
+                    ok;
+                false ->
+                    ok
+            end
+        end,
+        Subs
+    ).
+
+subject_matches(Pattern, Subject) ->
+    P = binary:split(Pattern, <<".">>, [global]),
+    S = binary:split(Subject, <<".">>, [global]),
+    match_tokens(P, S).
+
+match_tokens([], []) ->
+    true;
+match_tokens([<<"*">> | Ps], [_ | Ss]) ->
+    match_tokens(Ps, Ss);
+match_tokens([<<">">>], [_ | _]) ->
+    true;
+match_tokens([Token | Ps], [Token | Ss]) ->
+    match_tokens(Ps, Ss);
+match_tokens(_, _) ->
+    false.

@@ -91,13 +91,17 @@ fn accept_and_persist(
   original
 }
 
+type Captured {
+  Captured(url: String, headers: List(#(String, String)), body: String)
+}
+
 fn capture_one(
   config: config.Config,
   store: storage.Store,
   metrics: metrics.Metrics,
   item: storage.Delivery,
   response: delivery.SendResult,
-) -> delivery.Outgoing {
+) -> Captured {
   let subject = process.new_subject()
   dispatcher.process_one(
     config,
@@ -110,7 +114,8 @@ fn capture_one(
     item,
   )
   let assert Ok(outgoing) = process.receive(subject, 1000)
-  outgoing
+  let assert delivery.HttpOutgoing(url:, headers:, body:, ..) = outgoing
+  Captured(url:, headers:, body:)
 }
 
 pub fn transformed_payload_is_delivered_and_original_event_is_kept_test() {

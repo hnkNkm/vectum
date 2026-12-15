@@ -10,9 +10,11 @@ url = "https://ci.internal/events"
 timeout_ms = 5000
 ```
 
-v0.1 の `type` は `http` のみ。配送は `POST`。
+`type` は `http`(既定)または `nats` (#34)。
 
-付与するヘッダ:
+### HTTP Destination
+
+配送は `POST`。付与するヘッダ:
 
 - `Content-Type: application/json`
 - `User-Agent: vectum/0.1.0`
@@ -20,6 +22,38 @@ v0.1 の `type` は `http` のみ。配送は `POST`。
 - `Idempotency-Key`（Event ID と同じ値）
 - Destination に HMAC がある場合は `hmac_header`（既定 `X-Vectum-Signature`）
 - Destination に Bearer Token がある場合は `authorization: Bearer <token>`（RFC 6750、#38）
+
+### NATS Destination (#34)
+
+```toml
+[[destinations]]
+name = "bus-out"
+type = "nats"
+broker = "nats://127.0.0.1:4222"
+subject = "out.events"
+timeout_ms = 5000
+username = "vectum"
+password_env = "NATS_PASSWORD"
+```
+
+1 回の配送試行ごとに接続 → `INFO` → `CONNECT` → `PUB <subject> <bytes>` →
+`PING`/`PONG` 確認 → 切断を行う。送信 body は HTTP Destination と同じく
+「transform 済み payload snapshot があればそれ、無ければ Event Envelope JSON」で、
+subject は設定された concrete subject。HMAC / Bearer / HTTP ヘッダは付与しない
+(NATS 認証は `TOKEN` / `USER`/`PASS` で CONNECT に載せる)。
+
+- PONG 確認まで成功したら `Published`(配送成功扱い)。ただし Core NATS は
+  subscriber が存在しなくても PUB を受理するため、「PONG が返った = 誰かが処理した」
+  ではない。Vectum の配信保証は受理 Event の再試行までを含む at-least-once で、
+  NATS 側の永続化・Ack はない
+- 接続失敗・タイムアウト・プロトコルエラーは retry 対象(`[delivery]` の
+  backoff / `max_attempts` に従う)
+- server の `-ERR` が認証・権限違反の場合は再試行しても回復しない permanent
+  error として即 dead-letter にする
+- timeout は Destination の `timeout_ms`、省略時は `[delivery].timeout_ms`
+- retry / `dead retry` は保存済み payload snapshot をそのまま再 publish する。
+  重複が起こり得るため Consumer は Envelope の `id` で冪等処理することを推奨
+- JetStream (永続化 / Ack / consumer group) は対象外
 
 `timeout_ms` を省略すると `[delivery].timeout_ms`（既定 10000）を使う。
 
@@ -37,10 +71,14 @@ v0.1 の `type` は `http` のみ。配送は `POST`。
 ## Delivery 意味論
 
 - 保証は **at-least-once**。exactly-once は提供しない
-- Destination は `X-Event-Id` で冪等に処理することを推奨する
-- タイムアウトしたリクエストは成功扱いにしない
-- 2xx のみ成功。3xx はリダイレクトせず失敗
+- HTTP Destination は `X-Event-Id`、NATS Destination は Envelope の `id` で
+  Consumer が冪等に処理することを推奨する
+- タイムアウトしたリクエスト / publish は成功扱いにしない
+- HTTP は 2xx のみ成功。3xx はリダイレクトせず失敗
 - 接続失敗、DNS 失敗、TLS 失敗は retry 対象
+- Core NATS は broker 側の永続化や Ack を持たない。NATS publish のリトライ・
+  timeout は重複を起こし得る(at-least-once)が、NATS 障害で失われたメッセージを
+  broker が保持することはない
 
 ## Retry
 
@@ -57,9 +95,12 @@ concurrency = 8
 | 条件 | 扱い |
 | --- | --- |
 | HTTP 2xx | success |
+| NATS PONG 確認 (`Published`) | success |
 | HTTP 408 / 429 / 5xx | retry |
 | timeout / connection error | retry |
-| その他 4xx / 3xx | fail（dead letter へ） |
+| NATS timeout / 接続失敗 / protocol error | retry |
+| その他 HTTP 4xx / 3xx | fail（dead letter へ） |
+| NATS 認証・権限エラー (`-ERR` permanent) | fail（即 dead letter へ） |
 
 Backoff は exponential + equal jitter。上限は `max_backoff_ms`(既定 60s)。
 
@@ -87,4 +128,7 @@ pending → delivering → success
                    └→ dead_letter
 ```
 
-起動時は `delivering` を `pending` に戻す。加えて実行中も dispatcher が定期的に滞留 `delivering` を掃す(reaper)。`updated_at` が「実効タイムアウトの最大値 ×2(最低 10 秒)」より古い delivering は `pending` に戻り、自動的に再配送される。ワーカーのクラッシュ等で失われた配送の検出手段。再開された数は `deliveries_reaped_total` メトリクスと `delivery_reaped` ログで観測できる。
+起動時は `delivering` を `pending` に戻す。加えて実行中も dispatcher が定期的に滞留 `delivering` を掃す(reaper)。`updated_at` が「実効タイムアウトの最大値 ×2(最低 10 秒)」より古い delivering は `pending` に戻り、自動的に再配送される。実効タイムアウトは HTTP / NATS の全 Destination の `timeout_ms`(未指定は `[delivery].timeout_ms`)の最大値を使う。ワーカーのクラッシュ等で失われた配送の検出手段。再開された数は `deliveries_reaped_total` メトリクスと `delivery_reaped` ログで観測できる。
+
+HTTP と NATS の Destination は同じ Route に混在させて fan-out できる。配送試行は
+Destination 種別に応じて `delivery.send` が HTTP POST / NATS PUB を選ぶ。

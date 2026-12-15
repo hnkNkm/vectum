@@ -1,6 +1,10 @@
-# HTTP Ingress と Source
+# Ingress と Source
 
-v0.1 の受信は HTTP のみ。MQTT / NATS / SQS / Kafka / WebSocket は将来 Adapter。
+受信は HTTP Ingress と NATS Source Adapter (#34) に対応する。MQTT / SQS / Kafka /
+WebSocket は将来 Adapter。どちらの経路も受理後の Event 正規化、`route.plan_deliveries`
+(transform 含む)、SQLite 永続化、metrics / ログは共通の `accept` / `ingest` を使う。
+
+## HTTP Ingress
 
 ## エンドポイント
 
@@ -25,11 +29,14 @@ POST /events/:source
 
 永続化失敗時は `500`。マッチする Route がなくても Source と Event Type が取れれば `202` を返し、Delivery 件数は 0 になる。
 
-## Source 設定
+## HTTP Source 設定
+
+`type` は省略可で既定 `"http"`。
 
 ```toml
 [[sources]]
 name = "github"
+type = "http"
 path = "/hooks/github"
 type_from_header = "X-GitHub-Event"
 hmac_secret_env = "GITHUB_WEBHOOK_SECRET"
@@ -39,7 +46,8 @@ hmac_header = "X-Hub-Signature-256"
 | フィールド | 説明 |
 | --- | --- |
 | `name` | Source 識別子。受信パスの既定値 `/events/<name>` を決める |
-| `path` | 受信パス。既定は `/events/<name>`。`/` で始まり `/` 単独でなく、`?` `#` 空白を含まないこと。全 Source 間で重複不可。`/health` `/ready` `/metrics` と衝突不可 |
+| `type` | `"http"`(既定)または `"nats"` |
+| `path` | 受信パス。既定は `/events/<name>`。`/` で始まり `/` 単独でなく、`?` `#` 空白を含まないこと。HTTP Source 間で重複不可。`/health` `/ready` `/metrics` と衝突不可 |
 | `type_from_header` | HTTP ヘッダから Event Type を取る |
 | `type_from_json` | Payload の dotted path から Event Type を取る |
 | `type_fixed` | 固定の Event Type |
@@ -50,3 +58,44 @@ hmac_header = "X-Hub-Signature-256"
 Event Type の決定順は header → JSON フィールド → 固定値。いずれも取れない場合は受理しない。
 
 未知 Source / 受信パスは受理しない。未知 Event Type でも、Type 自体が抽出できれば受理する。Route にマッチしなければ Delivery は作らない。
+
+## NATS Source (#34)
+
+```toml
+[[sources]]
+name = "nats-events"
+type = "nats"
+broker = "nats://127.0.0.1:4222"
+subject = "events.>"
+queue_group = "vectum-workers"
+type_from_json = "type"
+token_env = "NATS_TOKEN"
+```
+
+- `broker` へ接続し、`subject` を購読する。切断時は capped backoff で再接続し、自動で
+  再購読する。`queue_group` 指定時は `SUB <subject> <queue_group> <sid>` で登録する
+- 受信 payload は JSON 必須。Content-Type / HMAC / Bearer の HTTP 検証は行わない
+  (NATS ではこれらを設定すると設定エラー)。認証は NATS の `CONNECT`
+  (`token` / `token_env` または `username` + `password` / `password_env`) で行う
+- Event Type は `type_from_json` → `type_fixed` の順で抽出する。`type_from_header` は不可
+- Payload 上限は `[server].max_body_bytes` と server の `max_payload` の小さい方。
+  超過メッセージは payload を破棄して拒否し、接続は維持する
+- 生成される Event の `source` は Source 名、`metadata` は小文字キーで
+  `nats.subject`(実 subject)、`nats.reply`(reply がある場合)、
+  `nats.queue_group`(設定時)を持つ。`metadata.nats.subject` のようにフィルタできる
+- 受理時は HTTP と同じ `route.plan_deliveries`(transform 含む)と
+  `ingest.persist`(元 Event + 最大 1 Delivery/destination の同一 SQLite transaction)を通る
+- 拒否時は Event を永続化せず、`nats_message_rejected` と `event_rejected` をログし、
+  `events_rejected_total` を加算する。adapter は落ちず次のメッセージを処理し続ける
+
+| 状況 | 扱い |
+| --- | --- |
+| JSON 不正 / UTF-8 不正 | 拒否 (`400`, `invalid json`) |
+| Event Type 不明 | 拒否 (`400`, `missing event type`) |
+| Payload 上限超過 | 拒否 (`413`, `payload size exceeded`) |
+| Transform 失敗 / destination 衝突 | 拒否 (`422`、HTTP と同じメッセージ) |
+| マッチする Route がない | 拒否 (`422`, `no matching routes`)。HTTP の「0 Delivery で受理」とは異なる |
+
+NATS Source の worker は `NatsManager` 配下で source ごとに起動され、live config の
+変更(追加・削除・broker/subject 変更)に追従する。worker や接続が落ちても HTTP
+Ingress / Dispatcher / Storage には影響せず、manager が再起動する。
