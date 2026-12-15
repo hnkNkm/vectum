@@ -73,6 +73,11 @@ vectum validate --config router.toml
 vectum dead list --config router.toml
 vectum dead retry <delivery-id> --config router.toml
 vectum dead delete <delivery-id> --config router.toml
+vectum status --config router.toml
+vectum events list [--source S] [--type T] [--limit N] --config router.toml
+vectum events show <event-id> --config router.toml
+vectum deliveries list [--status S] [--destination D] [--limit N] --config router.toml
+vectum deliveries show <delivery-id> --config router.toml
 ```
 
 開発中は `gleam run --` のあとに同じサブコマンドを渡せます。
@@ -119,15 +124,13 @@ jitter = true
 
 起動時に設定全体を検証し、不正があればプロセスを終了します。
 
-> Source の `path` キーは現在未使用です。受信 URL は常に `/events/<name>` 固定です(将来のカスタムパス対応に備えた記録用キー)。
-
-> Source の `path` キーは現在未使用です。受信 URL は常に `/events/<name>` 固定です(将来のカスタムパス対応に備えた記録用キー)。
+> Source の `path` で受信パスを指定できます(未指定時は `/events/<name>`)。
 
 ## HTTP API
 
 | Method | Path | 説明 |
 | --- | --- | --- |
-| `POST` | `/events/:source` | イベント受信。永続化後に `202` |
+| `POST` | `/events/:source` (既定) / Source の `path` | イベント受信。永続化後に `202` |
 | `GET` | `/health` | プロセス生存 |
 | `GET` | `/ready` | SQLite に到達できること |
 | `GET` | `/metrics` | Prometheus テキスト |
@@ -146,6 +149,7 @@ Destination へは共通 Envelope を POST し、次のヘッダを付与しま�
 X-Event-Id: <event-id>
 Idempotency-Key: <event-id>
 Content-Type: application/json
+User-Agent: vectum/0.1.0
 ```
 
 配送保証は **at-least-once** です。Consumer は `X-Event-Id` で重複排除できます。
@@ -168,9 +172,11 @@ gleam build
 ```sh
 docker build -t vectum:0.1.0 .
 docker run --rm -p 8080:8080 \
-  -v ./data:/data \
+  -v vectum-data:/data \
   vectum:0.1.0
 ```
+
+イメージは非 root の uid 10001 (`vectum` ユーザー) で起動するため、ホストディレクトリの bind mount (`-v ./data:/data`) は所有権が合わず書き込みに失敗することがあります。`-v vectum-data:/data` のような名前付きボリュームを使うか、bind mount を使う場合は所有権を揃えてください(`chown 10001` するか `--user` で起動)。
 
 設定を上書きする場合:
 
@@ -178,7 +184,7 @@ docker run --rm -p 8080:8080 \
 docker run --rm -p 8080:8080 \
   -e VECTUM_CONFIG=/config/router.toml \
   -v ./router.toml:/config/router.toml:ro \
-  -v ./data:/data \
+  -v vectum-data:/data \
   vectum:0.1.0
 ```
 
