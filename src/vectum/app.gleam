@@ -136,7 +136,7 @@ fn dead_delete(path: String, id: String) -> Nil {
   }
 }
 
-/// dead-letter / read-only 運用系は `[storage] path` のみ読む。secret 検証エラー時も操作できる。
+/// dead-letter 系は `[storage] path` のみ読む。secret 検証エラー時も操作できる。
 fn require_dead_store(path: String) -> storage.Store {
   require_store(ops_storage_path(path))
 }
@@ -173,6 +173,15 @@ fn ops_prune(path: String, dry_run: Bool) -> Nil {
   }
 }
 
+/// read-only 運用系の store。migrate や WAL 設定を行わない `mode=ro` 接続。
+fn require_readonly_store(storage_path: String) -> storage.Store {
+  case storage.start_readonly(storage_path) {
+    Ok(store) -> store
+    Error(error) ->
+      fail("failed to open storage " <> storage_path <> " read-only: " <> error)
+  }
+}
+
 /// 運用系コマンドの storage path 解決。失敗時は設定エラーを出して終了する。
 fn ops_storage_path(path: String) -> String {
   case config.load_storage_path(path) {
@@ -187,7 +196,7 @@ fn ops_storage_path(path: String) -> String {
 
 fn ops_status(path: String) -> Nil {
   let storage_path = ops_storage_path(path)
-  let store = require_store(storage_path)
+  let store = require_readonly_store(storage_path)
   case storage.call_status_snapshot(store) {
     Ok(snapshot) ->
       io.println(cli.format_status(storage_path, snapshot, clock.now_ms()))
@@ -201,7 +210,7 @@ fn ops_events_list(
   event_type: Option(String),
   limit: Int,
 ) -> Nil {
-  let store = require_dead_store(path)
+  let store = require_readonly_store(ops_storage_path(path))
   case storage.call_list_events(store, source, event_type, limit) {
     Ok(events) -> io.println(cli.format_events(events))
     Error(error) -> fail("failed to list events: " <> string.inspect(error))
@@ -209,7 +218,7 @@ fn ops_events_list(
 }
 
 fn ops_events_show(path: String, id: String) -> Nil {
-  let store = require_dead_store(path)
+  let store = require_readonly_store(ops_storage_path(path))
   case storage.call_get_event(store, id) {
     Ok(event) ->
       case storage.call_list_event_deliveries(store, id) {
@@ -235,7 +244,7 @@ fn ops_deliveries_list(
   destination: Option(String),
   limit: Int,
 ) -> Nil {
-  let store = require_dead_store(path)
+  let store = require_readonly_store(ops_storage_path(path))
   case storage.call_list_deliveries(store, status, destination, limit) {
     Ok(deliveries) -> io.println(cli.format_deliveries(deliveries))
     Error(error) -> fail("failed to list deliveries: " <> string.inspect(error))
@@ -243,7 +252,7 @@ fn ops_deliveries_list(
 }
 
 fn ops_deliveries_show(path: String, id: String) -> Nil {
-  let store = require_dead_store(path)
+  let store = require_readonly_store(ops_storage_path(path))
   case storage.call_get_delivery(store, id) {
     Ok(delivery) -> io.println(cli.format_deliveries([delivery]))
     Error(sqlight.SqlightError(sqlight.Notfound, _, _)) ->

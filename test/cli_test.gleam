@@ -177,6 +177,23 @@ pub fn parse_rejects_invalid_status_and_unexpected_flags_test() {
     cli.parse(["deliveries", "list", "--source", "github"])
 }
 
+pub fn parse_rejects_missing_flag_values_test() {
+  let assert cli.Usage(message) =
+    cli.parse(["events", "show", "--source", "--config", "router.toml"])
+  assert string.contains(message, "missing value for --source")
+
+  let assert cli.Usage(_) = cli.parse(["events", "show", "--source"])
+  let assert cli.Usage(_) =
+    cli.parse(["events", "list", "--source", "--type", "push"])
+  let assert cli.Usage(_) = cli.parse(["deliveries", "list", "--status"])
+  let assert cli.Usage(_) = cli.parse(["deliveries", "list", "--destination"])
+  let assert cli.Usage(_) =
+    cli.parse(["events", "list", "--limit", "--config", "router.toml"])
+  let assert cli.Usage(_) = cli.parse(["status", "--config"])
+  let assert cli.Usage(_) =
+    cli.parse(["--config", "--source", "x", "events", "list"])
+}
+
 pub fn help_text_lists_read_only_commands_test() {
   let text = cli.help_text()
   assert string.contains(text, "vectum status")

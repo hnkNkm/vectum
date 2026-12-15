@@ -1,4 +1,6 @@
 import gleam/dict
+import gleam/erlang/process
+import gleam/list
 import vectum/event
 import vectum/filter.{Filter}
 
@@ -228,4 +230,71 @@ pub fn parse_group_op_test() {
 pub fn group_op_to_string_test() {
   assert filter.group_op_to_string(filter.All) == "all"
   assert filter.group_op_to_string(filter.Any) == "any"
+}
+
+fn recording_resolve(
+  data: event.EventValue,
+  seen: process.Subject(String),
+) -> fn(filter.Filter) -> Result(event.EventValue, Nil) {
+  fn(f: filter.Filter) {
+    process.send(seen, f.path)
+    event.get_path(data, f.path)
+  }
+}
+
+fn drain_paths(
+  seen: process.Subject(String),
+  acc: List(String),
+) -> List(String) {
+  case process.receive(seen, 0) {
+    Ok(path) -> drain_paths(seen, [path, ..acc])
+    Error(_) -> list.reverse(acc)
+  }
+}
+
+/// #78: grouped condition は設定順 (ドキュメント順) に評価し、
+/// `any` は最初の真、`all` は最初の偽で短絡する。評価された leaf の
+/// パスを記録して順序と短絡を確認する。
+pub fn condition_short_circuits_in_order_test() {
+  let data = payment()
+
+  // any: 1 つ目 (amount >= 200_000) は偽 → 2 つ目 (currency == jpy) が真で停止。
+  // 3 つ目 (nope exists) は評価されない。
+  let any_seen = process.new_subject()
+  let any_condition =
+    filter.Condition(op: filter.Any, children: [
+      filter.Leaf(amount(200_000)),
+      filter.Leaf(filter.Filter(
+        path: "currency",
+        op: filter.Eq,
+        value: event.String("jpy"),
+      )),
+      filter.Leaf(filter.Filter(
+        path: "nope",
+        op: filter.Exists,
+        value: event.Null,
+      )),
+    ])
+  assert filter.matches_condition(
+    any_condition,
+    recording_resolve(data, any_seen),
+  )
+  assert drain_paths(any_seen, []) == ["amount", "currency"]
+
+  // all: 1 つ目の偽で停止し、後続の leaf は評価されない。
+  let all_seen = process.new_subject()
+  let all_condition =
+    filter.Condition(op: filter.All, children: [
+      filter.Leaf(amount(200_000)),
+      filter.Leaf(filter.Filter(
+        path: "currency",
+        op: filter.Eq,
+        value: event.String("jpy"),
+      )),
+    ])
+  assert !filter.matches_condition(
+    all_condition,
+    recording_resolve(data, all_seen),
+  )
+  assert drain_paths(all_seen, []) == ["amount"]
 }

@@ -559,6 +559,39 @@ bogus_filter_key = true
   })
 }
 
+pub fn unknown_top_level_sections_and_keys_are_warned_test() {
+  let toml =
+    "
+bogus_top = true
+
+[log]
+level = \"debug\"
+
+[servr]
+port = 8080
+
+[[sources]]
+name = \"s\"
+type_fixed = \"ping\"
+[[destinations]]
+name = \"ok\"
+url = \"http://127.0.0.1/x\"
+"
+  let assert Ok(parsed) = config.parse_with(toml, getenv)
+  assert list.any(parsed.warnings, fn(w) {
+    string.contains(w, "unknown config key at top level")
+    && string.contains(w, "log")
+  })
+  assert list.any(parsed.warnings, fn(w) {
+    string.contains(w, "unknown config key at top level")
+    && string.contains(w, "servr")
+  })
+  assert list.any(parsed.warnings, fn(w) {
+    string.contains(w, "unknown config key at top level")
+    && string.contains(w, "bogus_top")
+  })
+}
+
 // --- Task C: sources.path の検証 ---
 
 pub fn source_path_default_is_events_name_test() {

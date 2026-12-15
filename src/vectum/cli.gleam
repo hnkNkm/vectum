@@ -78,11 +78,17 @@ pub fn default_config_path() -> String {
 pub fn parse(arguments: List(String)) -> Command {
   // `--flag=X` を2語形に正規化し、既知フラグを位置によらず取り出す。
   let normalized = normalize_equals(arguments)
-  let #(no_config, config) = take_config_flag(normalized, default_config_path())
-  let #(rest, flags) = take_flags(no_config)
-  case parse_limit(flags.limit_raw) {
+  case take_config_flag(normalized, default_config_path()) {
     Error(message) -> Usage(message)
-    Ok(limit) -> parse_command(rest, flags, config, limit)
+    Ok(#(no_config, config)) ->
+      case take_flags(no_config) {
+        Error(message) -> Usage(message)
+        Ok(#(rest, flags)) ->
+          case parse_limit(flags.limit_raw) {
+            Error(message) -> Usage(message)
+            Ok(limit) -> parse_command(rest, flags, config, limit)
+          }
+      }
   }
 }
 
@@ -169,28 +175,49 @@ fn split_once(text: String, separator: String) -> #(String, Option(String)) {
 fn take_config_flag(
   arguments: List(String),
   default: String,
-) -> #(List(String), String) {
+) -> Result(#(List(String), String), String) {
   case remove_config_flag(arguments, []) {
-    #(rest, Some(path)) -> #(rest, path)
-    #(rest, None) -> #(rest, default)
+    Error(message) -> Error(message)
+    Ok(#(rest, Some(path))) -> Ok(#(rest, path))
+    Ok(#(rest, None)) -> Ok(#(rest, default))
   }
 }
 
 fn remove_config_flag(
   arguments: List(String),
   kept: List(String),
-) -> #(List(String), Option(String)) {
+) -> Result(#(List(String), Option(String)), String) {
   case arguments {
-    [] -> #(list.reverse(kept), None)
-    ["--config", path, ..rest] -> #(
-      list.append(list.reverse(kept), rest),
-      Some(path),
-    )
+    [] -> Ok(#(list.reverse(kept), None))
+    ["--config", ..rest] ->
+      case consume_value("--config", rest) {
+        Error(message) -> Error(message)
+        Ok(#(path, remaining)) ->
+          Ok(#(list.append(list.reverse(kept), remaining), Some(path)))
+      }
     [head, ..tail] -> remove_config_flag(tail, [head, ..kept])
   }
 }
 
-fn take_flags(arguments: List(String)) -> #(List(String), Flags) {
+/// フラグの直後から値を1つ取り出す。値が無い、または次のフラグが来た場合は
+/// 欠落としてエラーにする(positional ID として取り込まない)。
+fn consume_value(
+  flag: String,
+  arguments: List(String),
+) -> Result(#(String, List(String)), String) {
+  case arguments {
+    [value, ..rest] ->
+      case string.starts_with(value, "--") {
+        True -> Error("missing value for " <> flag)
+        False -> Ok(#(value, rest))
+      }
+    [] -> Error("missing value for " <> flag)
+  }
+}
+
+fn take_flags(
+  arguments: List(String),
+) -> Result(#(List(String), Flags), String) {
   remove_flags(arguments, [], empty_flags())
 }
 
@@ -199,19 +226,43 @@ fn remove_flags(
   arguments: List(String),
   kept: List(String),
   flags: Flags,
-) -> #(List(String), Flags) {
+) -> Result(#(List(String), Flags), String) {
   case arguments {
-    [] -> #(list.reverse(kept), flags)
-    ["--source", value, ..rest] ->
-      remove_flags(rest, kept, Flags(..flags, source: Some(value)))
-    ["--type", value, ..rest] ->
-      remove_flags(rest, kept, Flags(..flags, event_type: Some(value)))
-    ["--destination", value, ..rest] ->
-      remove_flags(rest, kept, Flags(..flags, destination: Some(value)))
-    ["--status", value, ..rest] ->
-      remove_flags(rest, kept, Flags(..flags, status_raw: Some(value)))
-    ["--limit", value, ..rest] ->
-      remove_flags(rest, kept, Flags(..flags, limit_raw: Some(value)))
+    [] -> Ok(#(list.reverse(kept), flags))
+    ["--source", ..rest] ->
+      case consume_value("--source", rest) {
+        Error(message) -> Error(message)
+        Ok(#(value, remaining)) ->
+          remove_flags(remaining, kept, Flags(..flags, source: Some(value)))
+      }
+    ["--type", ..rest] ->
+      case consume_value("--type", rest) {
+        Error(message) -> Error(message)
+        Ok(#(value, remaining)) ->
+          remove_flags(remaining, kept, Flags(..flags, event_type: Some(value)))
+      }
+    ["--destination", ..rest] ->
+      case consume_value("--destination", rest) {
+        Error(message) -> Error(message)
+        Ok(#(value, remaining)) ->
+          remove_flags(
+            remaining,
+            kept,
+            Flags(..flags, destination: Some(value)),
+          )
+      }
+    ["--status", ..rest] ->
+      case consume_value("--status", rest) {
+        Error(message) -> Error(message)
+        Ok(#(value, remaining)) ->
+          remove_flags(remaining, kept, Flags(..flags, status_raw: Some(value)))
+      }
+    ["--limit", ..rest] ->
+      case consume_value("--limit", rest) {
+        Error(message) -> Error(message)
+        Ok(#(value, remaining)) ->
+          remove_flags(remaining, kept, Flags(..flags, limit_raw: Some(value)))
+      }
     ["--dry-run", ..rest] ->
       remove_flags(rest, kept, Flags(..flags, dry_run: True))
     [head, ..tail] -> remove_flags(tail, [head, ..kept], flags)

@@ -13,6 +13,12 @@
 # Self-contained: requires only `gleam` and `python3` in PATH. Uses temp dirs,
 # traps cleanup, and exits non-zero on any failure. Runnable locally.
 #
+# The destination writes its own PID to a file because on macOS `python3` may
+# be a launcher wrapper, so `$!` is not always the PID of the actual Python
+# server. Cleanup kills the PID from that file (and the job PID as fallback).
+# captured.json is written atomically, and the DB/metrics assertions poll with
+# a bounded timeout instead of racing the delivery worker.
+#
 # Note: runs via `gleam export erlang-shipment` + `entrypoint.sh run` (not the
 # escript) because the esqlite NIF is only resolvable when priv/ dirs sit
 # alongside the ebin dirs in the shipment layout.
@@ -27,6 +33,7 @@ WORK="$(mktemp -d)"
 CONFIG="$WORK/router.toml"
 DB="$WORK/router.db"
 DEST_READY="$WORK/dest.ready"
+DEST_PIDFILE="$WORK/dest.pid"
 DEST_LOG="$WORK/dest.log"
 VECTUM_LOG="$WORK/vectum.log"
 
@@ -36,8 +43,25 @@ cleanup() {
     kill -TERM "$VECTUM_PID" 2>/dev/null
     wait "$VECTUM_PID" 2>/dev/null
   fi
-  if [[ -n "${DEST_PID:-}" ]] && kill -0 "$DEST_PID" 2>/dev/null; then
-    kill "$DEST_PID" 2>/dev/null
+  local real_dest_pid=""
+  if [[ -f "$DEST_PIDFILE" ]]; then
+    real_dest_pid="$(cat "$DEST_PIDFILE" 2>/dev/null || true)"
+  fi
+  for candidate in "$real_dest_pid" "${DEST_PID:-}"; do
+    if [[ -n "$candidate" ]] && kill -0 "$candidate" 2>/dev/null; then
+      kill -TERM "$candidate" 2>/dev/null
+    fi
+  done
+  if [[ -n "$real_dest_pid" ]]; then
+    for _ in $(seq 1 40); do
+      kill -0 "$real_dest_pid" 2>/dev/null || break
+      sleep 0.05
+    done
+    if kill -0 "$real_dest_pid" 2>/dev/null; then
+      kill -KILL "$real_dest_pid" 2>/dev/null
+    fi
+  fi
+  if [[ -n "${DEST_PID:-}" ]]; then
     wait "$DEST_PID" 2>/dev/null
   fi
   rm -rf "$WORK"
@@ -78,42 +102,73 @@ PY
 )"
 
 # --- HTTP destination (python3) ---------------------------------------------
-# Responds 200 to POST, prints "ready" once listening, and echoes headers.
-cat >"$WORK/dest.py" <<PY
+# Responds 200 to POST, writes captured.json atomically, writes its own PID so
+# cleanup can terminate the real Python process, and prints "ready" once
+# listening.
+cat >"$WORK/dest.py" <<'PY'
 import http.server
 import json
+import os
+import tempfile
 
-CAPTURED = "$WORK/captured.json"
-PORT = $DEST_PORT
+WORK = os.environ["WORK"]
+CAPTURED = os.path.join(WORK, "captured.json")
+READY = os.path.join(WORK, "dest.ready")
+PIDFILE = os.path.join(WORK, "dest.pid")
+PORT = int(os.environ["DEST_PORT"])
+
+
+def write_atomic(path, text):
+    directory = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(prefix=".tmp.", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
 
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
+
     def _handle(self):
         length = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(length).decode("utf-8", "replace")
         rec = {
             "method": self.command,
             "path": self.path,
+            "user-agent": self.headers.get("user-agent"),
             "x-event-id": self.headers.get("x-event-id"),
             "idempotency-key": self.headers.get("idempotency-key"),
             "body": body,
         }
-        with open(CAPTURED, "w") as f:
-            json.dump(rec, f)
+        write_atomic(CAPTURED, json.dumps(rec))
         self.send_response(200)
         self.end_headers()
         self.wfile.write(b"ok")
+
     do_POST = _handle
     do_GET = _handle
 
+
+with open(PIDFILE, "w", encoding="utf-8") as f:
+    f.write(str(os.getpid()))
+
 httpd = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), H)
-open("$DEST_READY", "w").write("ready")
+write_atomic(READY, "ready")
 print(f"destination listening on {PORT}", flush=True)
 httpd.serve_forever()
 PY
 
-python3 "$WORK/dest.py" >>"$DEST_LOG" 2>&1 &
+WORK="$WORK" DEST_PORT="$DEST_PORT" python3 "$WORK/dest.py" >>"$DEST_LOG" 2>&1 &
 DEST_PID=$!
 
 for _ in $(seq 1 100); do
@@ -160,9 +215,22 @@ echo ">> starting vectum on 127.0.0.1:$VECTUM_PORT (config: $CONFIG)"
 VECTUM_PID=$!
 
 # --- wait for /ready --------------------------------------------------------
+http_get_status() {
+  python3 - "$1" <<'PY'
+import sys
+import urllib.request
+
+try:
+    with urllib.request.urlopen(sys.argv[1], timeout=1) as response:
+        print(response.status)
+except Exception:
+    print(0)
+PY
+}
+
 READY=0
 for _ in $(seq 1 100); do
-  if curl -fsS "http://127.0.0.1:$VECTUM_PORT/ready" >/dev/null 2>&1; then
+  if [[ "$(http_get_status "http://127.0.0.1:$VECTUM_PORT/ready")" == "200" ]]; then
     READY=1
     break
   fi
@@ -172,14 +240,34 @@ done
 [[ "$READY" -eq 1 ]] || fail "vectum never became ready"
 
 echo ">> POST event"
-RESP="$(curl -sS -o "$WORK/post.body" -w '%{http_code}' \
-  -X POST "http://127.0.0.1:$VECTUM_PORT/events/internal" \
-  -H 'Content-Type: application/json' \
-  -d '{"type":"ping","payload":{"n":1}}')"
+RESP="$(python3 - "$VECTUM_PORT" "$WORK/post.body" <<'PY'
+import sys
+import urllib.error
+import urllib.request
+
+port, out = sys.argv[1], sys.argv[2]
+request = urllib.request.Request(
+    f"http://127.0.0.1:{port}/events/internal",
+    data=b'{"type":"ping","payload":{"n":1}}',
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+try:
+    with urllib.request.urlopen(request, timeout=5) as response:
+        status, body = response.status, response.read()
+except urllib.error.HTTPError as error:
+    status, body = error.code, error.read()
+except Exception as error:
+    status, body = 0, str(error).encode("utf-8")
+with open(out, "wb") as f:
+    f.write(body)
+print(status)
+PY
+)"
 [[ "$RESP" == "202" ]] || fail "expected 202, got $RESP: $(cat "$WORK/post.body" 2>/dev/null)"
 echo "   202 accepted"
 
-# --- wait for destination delivery + succeeded row --------------------------
+# --- wait for destination delivery ------------------------------------------
 DELIVERED=0
 for _ in $(seq 1 100); do
   if [[ -f "$WORK/captured.json" ]]; then
@@ -195,6 +283,7 @@ python3 - "$WORK/captured.json" <<'PY'
 import json, sys
 rec = json.load(open(sys.argv[1]))
 assert rec["method"] == "POST", rec
+assert rec.get("user-agent") == "vectum/0.1.0", f"unexpected user-agent: {rec.get('user-agent')}"
 assert rec["x-event-id"], "missing x-event-id header"
 assert rec["idempotency-key"], "missing idempotency-key header"
 assert rec["x-event-id"] == rec["idempotency-key"], "idempotency-key != x-event-id"
@@ -204,28 +293,48 @@ PY
 
 echo ">> verifying SQLite delivery row is succeeded"
 python3 - "$DB" "$WORK/captured.json" <<'PY'
-import json, sqlite3, sys
+import json, sqlite3, sys, time
 db, captured = sys.argv[1], sys.argv[2]
 rec = json.load(open(captured))
-con = sqlite3.connect(db)
-rows = con.execute(
-    "select status from deliveries where event_id = ?",
-    (rec["x-event-id"],),
-).fetchall()
-assert rows, f"no delivery row for event {rec['x-event-id']}"
+event_id = rec["x-event-id"]
+deadline = time.monotonic() + 10
+rows = None
+while True:
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1)
+    try:
+        rows = con.execute(
+            "select status from deliveries where event_id = ?",
+            (event_id,),
+        ).fetchall()
+    finally:
+        con.close()
+    if rows and all(r[0] == "succeeded" for r in rows):
+        break
+    if time.monotonic() >= deadline:
+        break
+    time.sleep(0.05)
+assert rows, f"no delivery row for event {event_id}"
 assert all(r[0] == "succeeded" for r in rows), f"delivery not succeeded: {rows}"
 print(f"   delivery row(s) succeeded: {rows}")
 PY
 
 echo ">> verifying /metrics"
 python3 - "http://127.0.0.1:$VECTUM_PORT/metrics" <<'PY'
-import re, sys, urllib.request
-text = urllib.request.urlopen(sys.argv[1], timeout=5).read().decode()
-m = re.search(r"^deliveries_success_total\s+(\d+)", text, re.M)
-assert m, "deliveries_success_total not found in /metrics"
-val = int(m.group(1))
-assert val >= 1, f"deliveries_success_total={val} < 1"
-print(f"   deliveries_success_total={val}")
+import re, sys, time, urllib.request
+
+url = sys.argv[1]
+deadline = time.monotonic() + 5
+value = 0
+while True:
+    text = urllib.request.urlopen(url, timeout=5).read().decode()
+    match = re.search(r"^deliveries_success_total\s+(\d+)", text, re.M)
+    assert match, "deliveries_success_total not found in /metrics"
+    value = int(match.group(1))
+    if value >= 1 or time.monotonic() >= deadline:
+        break
+    time.sleep(0.05)
+assert value >= 1, f"deliveries_success_total={value} < 1"
+print(f"   deliveries_success_total={value}")
 PY
 
 echo "E2E OK: event delivered, DB row succeeded, metrics incremented"

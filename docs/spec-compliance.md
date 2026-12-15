@@ -8,7 +8,7 @@
 
 | 機能 | 状態 | 備考 |
 | --- | --- | --- |
-| HTTP Event Ingress | 満たす | `POST /events/:source`。永続化後に 202 |
+| HTTP Event Ingress | 満たす | `POST <source.path>` (既定 `/events/:source`)。永続化後に 202 |
 | HTTP Destination | 満たす | POST + Envelope |
 | JSON Event | 満たす | |
 | Common Event Envelope | 満たす | `id` / `source` / `type` / `time` / `data` / `metadata` |
@@ -40,12 +40,12 @@
 - 2xx 成功、408 / 429 / 5xx / timeout / 接続失敗は retry、その他 4xx / 3xx は dead letter
 - retry 対象の応答では `Retry-After`(delta-seconds / HTTP-date)を尊重する。有効なら backoff・jitter なしでサーバ指定時刻に次回試行、上限 24h 超過はクランプして `last_error` に記録。不正・欠落は backoff へ、過去の HTTP-date は即時(#37)
 - Event 取得失敗や未知 Destination などの内部エラーも同じ backoff / `max_attempts` を適用する
-- Destination へ `X-Event-Id` と `Idempotency-Key` を付与
-- SIGTERM / SIGINT で受付停止(503)→ 実行中ワーカーの完了待ち → 終了。猶予は `VECTUM_SHUTDOWN_GRACE_MS`(既定 10 秒)
+- Destination へ `X-Event-Id`、`Idempotency-Key`、`User-Agent: vectum/0.1.0` を付与
+- SIGTERM / SIGINT で受付停止(503)→ 実行中ワーカーと spawn 予約の完了待ち → 終了。猶予は `VECTUM_SHUTDOWN_GRACE_MS`(既定 10 秒)
 - Storage / Metrics / Dispatcher を static_supervisor(one_for_one, permanent)配下に置き、クラッシュ時に自動再起動する。参照は registry 経由で共有
 - 実行中に滞留した delivering を dispatcher の reaper が定期的に検出して pending に戻す(閾値は実効タイムアウト最大値 ×2、最低 10 秒)
 - `GET /health`、`GET /ready`、構造化 JSON ログ
-- Read-only 運用 CLI(`status` / `events list|show` / `deliveries list|show`)。SELECT のみで状態を変えず、`--limit` 既定 50・上限 1000。存在しない ID は非 0 終了(#31)
+- Read-only 運用 CLI(`status` / `events list|show` / `deliveries list|show`)。SQLite を `mode=ro` で開き migrate せず SELECT のみで状態を変えない。`--limit` 既定 50・上限 1000。存在しない ID は非 0 終了(#31,#82)
 - 自動 retention と手動 prune を実装: `[retention]` の保持日数(0 は無期限保持)を過ぎた terminal な Delivery(`succeeded` / `dead_letter`)と孤児 Event を削除する。dispatcher は起動後の最初の tick で 1 回、以降 1 時間に最大 1 回、有界バッチに分割して自動実行する。手動の `vectum prune [--dry-run]` は同一トランザクションで削除する。`pending` / `delivering` / `retry_scheduled` は対象外(#30,#80)
 - オフライン起動（Destination が Internet 上ならその通信のみ必要）
 - HTTPS Destination は httpc TLS。Ingress TLS は reverse proxy 前提

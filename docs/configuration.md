@@ -91,7 +91,7 @@ filters = [
 group ノードは `op`(`all` / `any`)と `filters`(leaf または group の配列)を持つ。
 構文・制約(ネスト最大 4 段、空 group 禁止など)の詳細は [routing.md](./routing.md)。
 
-ログは常に構造化 JSON を標準出力へ出す。`[log]` セクションは未実装。
+ログは常に構造化 JSON を標準出力へ出す。`[log]` セクションは未実装(指定すると未知キー warning になる)。
 
 ## 認証（HMAC / Bearer Token）
 
@@ -138,5 +138,6 @@ auth_bearer_env = "NOTIFY_API_TOKEN"
 - Destination で `hmac_header = "Authorization"`（大小文字無視）と Bearer Token を併用すると設定エラー（Authorization 重複防止）
 - Destination `type` が `http` であること
 
-検証に失敗すると起動しない。一方、既知セクション内の未知キーは
-`warning:` として stderr へ出力するだけで失敗させない (validate / run の続行)。
+検証に失敗すると起動しない。一方、未知のトップレベルセクション/キー
+(例: `[log]`, `[servr]`) や既知セクション内の未知キーは、`warning:` として
+stderr へ出力するだけで失敗させない (validate / run の続行)。

@@ -36,7 +36,17 @@ vectum prune [--dry-run] --config router.toml
 
 ## 読み取り専用コマンド (#31)
 
-`status` / `events` / `deliveries` は **状態を変更しない**(SELECT のみ)。
+`status` / `events` / `deliveries` は **状態を変更しない**。SQLite を URI の
+`mode=ro` で読み取り専用接続し、migrate (WAL 設定や CREATE TABLE) を実行せず
+SELECT だけを行う (#82)。そのため通常の停止状態の DB では、DB ファイル (444) と
+ディレクトリ (555) に書き込み権限がなくても参照できる（WAL モードで `-wal` /
+`-journal` が無い場合は SQLite の `immutable=1` にフォールバックする）。
+
+サーバー稼働中など `-wal` が残っている場合は SQLite が `-shm` / `-wal` への
+アクセスを必要とするため、それらを作成・更新できない環境では読み取り専用
+オープンが失敗する。DB の状態を変える `dead retry` / `dead delete` は従来どおり
+書き込み可能な接続と migrate を使う。
+
 `--config` は `dead` 系と同じく位置を問わず使え、`--flag=value` 形式も受け付ける。
 
 ### status
@@ -161,6 +171,8 @@ deleted 3 deliveries and 3 events
 - `--dry-run` は `prune` 専用。他のコマンドに付けるとエラーになる。
   `prune` は HMAC secret 不要で `[storage] path` と `[retention]` だけを読み、
   `[retention]` の値がすべて 0 の場合は何もせず終了コード 0 で終わる。
+- 値が必要なフラグの値が省略された場合 (例:
+  `events show --source --config router.toml`) は Usage エラー (exit 2) になる。
 - 大量データでも全件読み込まないよう、list 系は必ず `LIMIT` 付きの
   parameterized query で読む。
 - 出力の時刻は生の epoch ミリ秒。人間向け整形は将来の表示層の課題。

@@ -24,6 +24,19 @@ pub fn worker_started() -> Nil
 @external(erlang, "vectum_ffi", "worker_finished")
 pub fn worker_finished() -> Nil
 
+/// spawn からワーカーの worker_started() までの予約を含めて spawn する。
+/// spawn 失敗時は予約を解放する。ワーカーは先頭で worker_started() の後に
+/// spawn_pending_finished() を呼ぶ。
+@external(erlang, "vectum_ffi", "spawn_pending_worker")
+pub fn spawn_pending_worker(body: fn() -> Nil) -> Nil
+
+@external(erlang, "vectum_ffi", "spawn_pending_finished")
+pub fn spawn_pending_finished() -> Nil
+
+/// 起動中 (spawn 済みだが worker_started 未完了) のワーカー予約数。
+@external(erlang, "vectum_ffi", "pending_spawn_count")
+pub fn pending_spawns() -> Int
+
 /// 実行中の配送ワーカー数。
 @external(erlang, "vectum_ffi", "active_worker_count")
 pub fn active_workers() -> Int
@@ -42,6 +55,7 @@ pub fn with_accept_guard(body: fn() -> a) -> a
 /// run_server 冒頭で必ず呼ぶ。
 pub fn init() -> Nil {
   let _ = active_workers()
+  let _ = pending_spawns()
   let _ = active_accepts()
   Nil
 }
@@ -87,6 +101,7 @@ pub fn run_shutdown_sequence() -> Nil {
     #("msg", "shutdown_started"),
     #("grace_ms", int.to_string(grace_ms())),
     #("active_workers", int.to_string(active_workers())),
+    #("pending_spawns", int.to_string(pending_spawns())),
     #("active_accepts", int.to_string(active_accepts())),
   ])
   // 締切は monotonic 基準。wall-clock (NTP ステップ) の影響を受けない。
@@ -95,12 +110,15 @@ pub fn run_shutdown_sequence() -> Nil {
   env.halt(0)
 }
 
+/// 配送ワーカー・起動中予約・in-flight POST 受付が全て終わっているか。
+/// spawn 直後のワーカーがまだ worker_started() を呼ぶ前でも pending_spawns が
+/// 残るため、drain 対象が 0 と誤認しない(F5)。
+pub fn draining_complete() -> Bool {
+  active_workers() <= 0 && pending_spawns() <= 0 && active_accepts() <= 0
+}
+
 fn wait_for_drain(deadline_ms: Int) -> Nil {
-  case
-    active_workers() <= 0
-    && active_accepts() <= 0
-    || monotonic_ms() >= deadline_ms
-  {
+  case draining_complete() || monotonic_ms() >= deadline_ms {
     True -> Nil
     False -> {
       process.sleep(50)

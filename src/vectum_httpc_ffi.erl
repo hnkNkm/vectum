@@ -1,5 +1,5 @@
 -module(vectum_httpc_ffi).
--export([post/5]).
+-export([post/5, tls_options/1]).
 
 %% One-shot HTTP POST via inets httpc for vectum/delivery.gleam.
 %%
@@ -82,55 +82,106 @@ header_value(Name, [{Field, Value} | Rest], _Acc) ->
 %% - delta-seconds: 数字のみ (前後空白は許容)。そのまま 1000 倍して ms にする。
 %% - HTTP-date: inets の httpd_util:convert_request_date/1 でパースし、
 %%   現在時刻からの経過 ms に換算する。過去日時は 0 ms (即時) にする。
-%% どちらでも無い値 (malformed) は none を返し、vectum の exponential
-%% backoff にフォールバックさせる。convert_request_date/1 は不正入力で
-%% bad_date を返すか例外を投げるため try/catch で両方を受ける。
+%%   obsolete な RFC 850 形式の 2 桁年は RFC 9110 5.6.7 に従い、現在より
+%%   50 年を超えて未来に見える場合は同じ下 2 桁の直近過去年として解釈する。
+%% どちらでも無い値 (空・空白のみ・malformed) は none を返し、vectum の
+%% exponential backoff にフォールバックさせる。parse 全体を try/catch で
+%% 包み、binary_to_integer を含むどんな不正入力でもクラッシュさせない。
 parse_retry_after(Value) ->
-    case is_all_digits(Value) of
-        true ->
-            {some, binary_to_integer(Value) * 1000};
-        false ->
-            try
-                DateTime = httpd_util:convert_request_date(
-                    unicode:characters_to_list(Value)
-                ),
-                EpochMs = calendar:datetime_to_gregorian_seconds(DateTime)
-                    * 1000 - 62167219200000,
-                case EpochMs - erlang:system_time(millisecond) of
-                    DelayMs when DelayMs > 0 -> {some, DelayMs};
-                    _ -> {some, 0}
+    try
+        Trimmed = string:trim(Value),
+        case Trimmed of
+            <<>> ->
+                none;
+            _ ->
+                case is_all_digits(Trimmed) of
+                    true ->
+                        {some, binary_to_integer(Trimmed) * 1000};
+                    false ->
+                        parse_http_date(Trimmed)
                 end
-            catch
-                _:_ -> none
-            end
+        end
+    catch
+        _:_ -> none
     end.
 
-is_all_digits(Bin) ->
-    is_all_digits(Bin, true).
+parse_http_date(Value) ->
+    Parsed = httpd_util:convert_request_date(
+        unicode:characters_to_list(Value)
+    ),
+    DateTime = normalize_rfc850_year(Value, Parsed),
+    EpochMs = calendar:datetime_to_gregorian_seconds(DateTime)
+        * 1000 - 62167219200000,
+    case EpochMs - erlang:system_time(millisecond) of
+        DelayMs when DelayMs > 0 -> {some, DelayMs};
+        _ -> {some, 0}
+    end.
 
-is_all_digits(<<>>, Acc) ->
-    Acc;
-is_all_digits(<<C, Rest/binary>>, _Acc) when C >= $0, C =< $9 ->
-    is_all_digits(Rest, true);
-is_all_digits(_, _Acc) ->
+%% RFC 850 の rfc850-date は 2 桁年を使う。httpd_util は 2 桁年を現在の
+%% 世紀 (2000 年代) として解釈するため、RFC 9110 5.6.7 の「50 年を超えて
+%% 未来なら直近の過去年」に合わせて 100 年引く。IMF-fixdate / asctime は
+%% 4 桁年なので対象外。
+normalize_rfc850_year(Value, {{Year, Month, Day}, Time}) ->
+    case is_rfc850_date(Value) andalso Year > current_utc_year() + 50 of
+        true -> {{Year - 100, Month, Day}, Time};
+        false -> {{Year, Month, Day}, Time}
+    end;
+normalize_rfc850_year(_Value, Parsed) ->
+    Parsed.
+
+is_rfc850_date(Value) ->
+    case re:run(
+        Value,
+        <<"^[A-Za-z]+,[ ]*[0-9]{1,2}-[A-Za-z]{3}-[0-9]{2}[ ]">>,
+        [{capture, none}]
+    ) of
+        match -> true;
+        nomatch -> false
+    end.
+
+current_utc_year() ->
+    {{Year, _, _}, _} = calendar:system_time_to_universal_time(
+        erlang:system_time(second),
+        second
+    ),
+    Year.
+
+is_all_digits(<<>>) ->
+    false;
+is_all_digits(Bin) ->
+    is_all_digits_loop(Bin).
+
+is_all_digits_loop(<<>>) ->
+    true;
+is_all_digits_loop(<<C, Rest/binary>>) when C >= $0, C =< $9 ->
+    is_all_digits_loop(Rest);
+is_all_digits_loop(_) ->
     false.
 
 %% https のみ SSL アプリを起動し、検証オプションを明示する。http の場合は
 %% ssl オプションを渡さない(ssl アプリの起動も不要)。
+%% URI スキームは大小文字を区別しないため、HTTPS:// も lowercase して照合する。
+tls_options(Url) when is_binary(Url) ->
+    tls_options(unicode:characters_to_list(Url));
 tls_options(UrlList) ->
     case uri_string:parse(UrlList) of
-        #{scheme := "https"} ->
-            ok = ensure_started(ssl),
-            [
-                {ssl, [
-                    {verify, verify_peer},
-                    {cacerts, public_key:cacerts_get()},
-                    {depth, 3},
-                    {customize_hostname_check, [
-                        {match_fun, public_key:pkix_verify_hostname_match_fun(https)}
-                    ]}
-                ]}
-            ];
+        #{scheme := Scheme} ->
+            case string:lowercase(unicode:characters_to_list(Scheme)) of
+                "https" ->
+                    ok = ensure_started(ssl),
+                    [
+                        {ssl, [
+                            {verify, verify_peer},
+                            {cacerts, public_key:cacerts_get()},
+                            {depth, 3},
+                            {customize_hostname_check, [
+                                {match_fun, public_key:pkix_verify_hostname_match_fun(https)}
+                            ]}
+                        ]}
+                    ];
+                _ ->
+                    []
+            end;
         _ ->
             []
     end.

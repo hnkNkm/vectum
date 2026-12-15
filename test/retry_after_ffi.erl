@@ -105,13 +105,53 @@ response(<<"malformed">>, _) ->
       "Connection: close\r\n"
       "\r\n">>;
 response(<<"past_date">>, _) ->
-    %% 1 時間前の HTTP-date。system_time ベースで組み立てるためホストの
-    %% タイムゾーン設定に依存しない。
-    PastSec = erlang:system_time(second) - 3600,
-    Past = calendar:system_time_to_universal_time(PastSec, second),
+    %% 固定の過去 GMT 日時。TZ に依存しない。
     <<"HTTP/1.1 429 Too Many Requests\r\n"
-      "Retry-After: ", (list_to_binary(httpd_util:rfc1123_date(Past)))/binary,
-      "\r\n"
+      "Retry-After: Wed, 21 Oct 2015 07:28:00 GMT\r\n"
+      "Content-Length: 0\r\n"
+      "Connection: close\r\n"
+      "\r\n">>;
+response(<<"future_date">>, _) ->
+    %% 2 分後の HTTP-date。UTC の universal time から直接 RFC 1123 形式を
+    %% 組み立てるため、ホストの TZ (httpd_util:rfc1123_date/1 の
+    %% ローカル時刻変換) に依存しない。
+    TargetSec = erlang:system_time(second) + 120,
+    Future = rfc1123_utc(TargetSec),
+    <<"HTTP/1.1 429 Too Many Requests\r\n"
+      "Retry-After: ", Future/binary, "\r\n"
+      "Content-Length: 0\r\n"
+      "Connection: close\r\n"
+      "\r\n">>;
+response(<<"empty">>, _) ->
+    <<"HTTP/1.1 429 Too Many Requests\r\n"
+      "Retry-After:\r\n"
+      "Content-Length: 0\r\n"
+      "Connection: close\r\n"
+      "\r\n">>;
+response(<<"whitespace">>, _) ->
+    <<"HTTP/1.1 429 Too Many Requests\r\n"
+      "Retry-After: \t   \r\n"
+      "Content-Length: 0\r\n"
+      "Connection: close\r\n"
+      "\r\n">>;
+response(<<"mixed_case">>, _) ->
+    <<"HTTP/1.1 503 Service Unavailable\r\n"
+      "rEtRy-AfTeR: 3\r\n"
+      "Content-Length: 0\r\n"
+      "Connection: close\r\n"
+      "\r\n">>;
+response(<<"rfc850_past">>, _) ->
+    %% obsolete RFC 850 形式 (2 桁年)。RFC 9110 では 50 年超の未来は
+    %% 直近の過去年 (1994) として解釈する。
+    <<"HTTP/1.1 429 Too Many Requests\r\n"
+      "Retry-After: Sunday, 06-Nov-94 08:49:37 GMT\r\n"
+      "Content-Length: 0\r\n"
+      "Connection: close\r\n"
+      "\r\n">>;
+response(<<"asctime_past">>, _) ->
+    %% obsolete asctime 形式。1994 年は過去なので即時 (0ms)。
+    <<"HTTP/1.1 429 Too Many Requests\r\n"
+      "Retry-After: Sun Nov  6 08:49:37 1994\r\n"
       "Content-Length: 0\r\n"
       "Connection: close\r\n"
       "\r\n">>;
@@ -132,6 +172,30 @@ ok_response(ReasonPhrase) ->
       "Content-Length: 0\r\n"
       "Connection: close\r\n"
       "\r\n">>.
+
+%% Unix 秒を UTC の IMF-fixdate (RFC 1123) に変換する。ホストの TZ に
+%% 依存しない (httpd_util:rfc1123_date/1 はローカル時刻を GMT に変換する)。
+rfc1123_utc(Secs) ->
+    {{Year, Month, Day}, {Hour, Minute, Second}} =
+        calendar:system_time_to_universal_time(Secs, second),
+    DayName = element(
+        calendar:day_of_the_week({Year, Month, Day}),
+        {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"}
+    ),
+    MonthName = element(Month, {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
+    }),
+    iolist_to_binary([
+        DayName, ", ", pad2(Day), " ", MonthName, " ",
+        integer_to_list(Year), " ", pad2(Hour), ":", pad2(Minute), ":",
+        pad2(Second), " GMT"
+    ]).
+
+pad2(N) when N < 10 ->
+    [$0, $0 + N];
+pad2(N) ->
+    integer_to_list(N).
 
 %% Read until the request head plus any Content-Length body has arrived, so
 %% the response is not sent while the client is still writing. gen_tcp:recv

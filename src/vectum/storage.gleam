@@ -8,6 +8,8 @@ import gleam/option.{type Option, None}
 import gleam/otp/actor
 import gleam/result
 import gleam/string
+import gleam/uri
+import simplifile
 import sqlight
 import vectum/event.{type Event, Event}
 
@@ -188,6 +190,95 @@ create index if not exists idx_deliveries_status_updated_at
 
 pub fn connect(path: String) -> Result(sqlight.Connection, sqlight.Error) {
   sqlight.open(path)
+}
+
+/// 読み取り専用接続。SQLite URI の `mode=ro` を使い、書き込みも migrate もできない。
+/// WAL モードの DB は `-wal`/`-shm` が無い状態で書き込み不可のディレクトリに置かれると
+/// `mode=ro` で開けないため、その場合だけ `-wal`/`-journal` が無いことを確認して
+/// `immutable=1` にフォールバックする。
+pub fn connect_readonly(
+  path: String,
+) -> Result(sqlight.Connection, sqlight.Error) {
+  case sqlight.open(readonly_uri(path)) {
+    Error(error) -> Error(error)
+    Ok(conn) ->
+      case probe_readonly(conn) {
+        Ok(_) -> Ok(conn)
+        Error(probe_error) -> {
+          let _ = sqlight.close(conn)
+          case can_use_immutable_fallback(path) {
+            False -> Error(probe_error)
+            True -> open_immutable_readonly(path)
+          }
+        }
+      }
+  }
+}
+
+fn open_immutable_readonly(
+  path: String,
+) -> Result(sqlight.Connection, sqlight.Error) {
+  case sqlight.open(immutable_uri(path)) {
+    Error(error) -> Error(error)
+    Ok(conn) ->
+      case probe_readonly(conn) {
+        Ok(_) -> Ok(conn)
+        Error(error) -> {
+          let _ = sqlight.close(conn)
+          Error(error)
+        }
+      }
+  }
+}
+
+/// WAL の shared-memory/インデックスを開くには書き込み権限が要る場合がある。
+/// 接続直後に schema を読ませ、mode=ro で読めない場合を検出する。
+fn probe_readonly(conn: sqlight.Connection) -> Result(Nil, sqlight.Error) {
+  sqlight.query(
+    "select count(*) from sqlite_master",
+    on: conn,
+    with: [],
+    expecting: {
+      use _ <- decode.field(0, decode.int)
+      decode.success(Nil)
+    },
+  )
+  |> result.replace(Nil)
+}
+
+fn readonly_uri(path: String) -> String {
+  case path {
+    ":memory:" -> ":memory:"
+    _ -> "file:" <> encode_uri_path(path) <> "?mode=ro"
+  }
+}
+
+fn immutable_uri(path: String) -> String {
+  "file:" <> encode_uri_path(path) <> "?mode=ro&immutable=1"
+}
+
+/// パス区切りの `/` は残し、各セグメントだけパーセントエンコードする。
+fn encode_uri_path(path: String) -> String {
+  path
+  |> string.split("/")
+  |> list.map(uri.percent_encode)
+  |> string.join("/")
+}
+
+fn can_use_immutable_fallback(path: String) -> Bool {
+  case path {
+    ":memory:" -> False
+    _ ->
+      file_absent_or_empty(path <> "-wal")
+      && file_absent_or_empty(path <> "-journal")
+  }
+}
+
+fn file_absent_or_empty(path: String) -> Bool {
+  case simplifile.file_info(path) {
+    Error(_) -> True
+    Ok(info) -> info.size == 0
+  }
 }
 
 /// プロセス起動時に一度だけ呼ぶ全件復旧。
@@ -842,25 +933,50 @@ pub fn start(path: String) -> Result(Store, String) {
   }
 }
 
+/// 読み取り専用の運用 CLI 用。migrate せず `mode=ro` 接続だけを使う。
+pub fn start_readonly(path: String) -> Result(Store, String) {
+  case start_actor(path, connect_readonly) {
+    Ok(started) -> Ok(started.data)
+    Error(error) -> Error(string.inspect(error))
+  }
+}
+
 /// Supervisor 配下用。Started をそのまま返す。
 pub fn start_supervised(
   path: String,
 ) -> Result(actor.Started(Store), actor.StartError) {
-  actor.new_with_initialiser(2000, fn(subject) {
-    case connect(path) {
-      Error(error) -> Error(string.inspect(error))
-      Ok(conn) ->
-        case migrate(conn) {
-          Error(error) -> Error(string.inspect(error))
-          // ここでは recover() を呼ばない。actor 再起動時に実行中ワーカーの
-          // 配送を即 requeue すると二重送信になるため、滞留は reaper に委ねる。
-          // 全件復旧はプロセス起動時に open_and_recover で明示的に行う。
-          Ok(_) -> {
-            actor.initialised(conn)
-            |> actor.returning(Store(subject))
-            |> Ok
-          }
+  start_actor(path, prepare_rw)
+}
+
+fn prepare_rw(path: String) -> Result(sqlight.Connection, sqlight.Error) {
+  case connect(path) {
+    Error(error) -> Error(error)
+    Ok(conn) ->
+      case migrate(conn) {
+        Error(error) -> {
+          let _ = sqlight.close(conn)
+          Error(error)
         }
+        // ここでは recover() を呼ばない。actor 再起動時に実行中ワーカーの
+        // 配送を即 requeue すると二重送信になるため、滞留は reaper に委ねる。
+        // 全件復旧はプロセス起動時に open_and_recover で明示的に行う。
+        Ok(_) -> Ok(conn)
+      }
+  }
+}
+
+fn start_actor(
+  path: String,
+  prepare: fn(String) -> Result(sqlight.Connection, sqlight.Error),
+) -> Result(actor.Started(Store), actor.StartError) {
+  actor.new_with_initialiser(2000, fn(subject) {
+    case prepare(path) {
+      Error(error) -> Error(string.inspect(error))
+      Ok(conn) -> {
+        actor.initialised(conn)
+        |> actor.returning(Store(subject))
+        |> Ok
+      }
     }
   })
   |> actor.on_message(handle)

@@ -86,6 +86,32 @@ pub fn worker_counter_counts_up_and_down_test() {
   restore_flag(saved)
 }
 
+/// F5: spawn 予約から worker_started までの間も drain 待ちの対象になる。
+/// pending_spawns が残っている間は draining_complete が False になり、
+/// ワーカーが予約を実行中カウンタへ引き継ぐと解放される。
+pub fn pending_spawn_blocks_drain_until_handshake_test() {
+  let saved = reset_global_state()
+  wait_until(fn() { shutdown.draining_complete() }, 3000)
+  assert shutdown.draining_complete() == True
+  let base_pending = shutdown.pending_spawns()
+  let entered = process.new_subject()
+  let _ignored =
+    shutdown.spawn_pending_worker(fn() {
+      let release = process.new_subject()
+      process.send(entered, release)
+      let assert Ok(Nil) = process.receive(release, 2000)
+      shutdown.spawn_pending_finished()
+    })
+  let assert Ok(release) = process.receive(entered, 2000)
+  assert shutdown.pending_spawns() == base_pending + 1
+  assert shutdown.draining_complete() == False
+  process.send(release, Nil)
+  wait_until(fn() { shutdown.draining_complete() }, 3000)
+  assert shutdown.pending_spawns() == base_pending
+  assert shutdown.draining_complete() == True
+  restore_flag(saved)
+}
+
 pub fn grace_ms_defaults_and_parses_test() {
   let saved = reset_global_state()
   env_set("VECTUM_SHUTDOWN_GRACE_MS", "2500")

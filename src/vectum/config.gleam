@@ -1359,10 +1359,21 @@ const filter_keys = ["path", "op", "value"]
 /// condition の group ノードのキー。leaf ノードは filter_keys と同じ形。
 const condition_group_keys = ["op", "filters"]
 
+const top_level_keys = [
+  "server",
+  "storage",
+  "retention",
+  "delivery",
+  "sources",
+  "destinations",
+  "routes",
+]
+
 /// 失敗させない未知キー検出。構造が想定と異なれば decode 側が別途エラーにするため、
 /// ここでは未知キーの報告のみ行い、常に非破壊で返す。
 fn collect_warnings(doc: Dict(String, Toml)) -> List(String) {
   list.flatten([
+    warn_top_level_keys(doc),
     warn_table_keys(doc, "server", server_keys),
     warn_table_keys(doc, "storage", storage_keys),
     warn_table_keys(doc, "retention", retention_keys),
@@ -1371,6 +1382,13 @@ fn collect_warnings(doc: Dict(String, Toml)) -> List(String) {
     warn_row_keys(doc, "destinations", destination_keys, "destination"),
     warn_route_tables(doc),
   ])
+}
+
+/// 未知のトップレベルセクション/キー (`[log]` や `[servr]` など)。
+fn warn_top_level_keys(doc: Dict(String, Toml)) -> List(String) {
+  dict.keys(doc)
+  |> list.filter(fn(key) { !list.contains(top_level_keys, key) })
+  |> list.map(fn(key) { "unknown config key at top level: " <> key })
 }
 
 /// 単一 `[section]` テーブルの未知キー。
