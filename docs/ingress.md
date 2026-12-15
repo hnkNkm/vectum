@@ -21,6 +21,7 @@ POST /events/:source
 | HMAC / Bearer 検証失敗 | `401` |
 | Payload 上限超過 | `413` |
 | `Content-Type` が JSON でない | `415` |
+| Event Transformation 失敗 / 異なる変換結果の destination 衝突(#35) | `422` |
 
 永続化失敗時は `500`。マッチする Route がなくても Source と Event Type が取れれば `202` を返し、Delivery 件数は 0 になる。
 

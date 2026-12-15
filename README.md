@@ -16,6 +16,7 @@ Amazon EventBridge の完全互換実装ではありません。Kafka / RabbitMQ
 - HTTP Destination (POST)
 - JSON Event と共通 Envelope
 - 宣言的ルーティング / フィールドフィルタ / fan-out（`[[routes.filters]]` の AND に加え、`[routes.condition]` で OR / ネスト条件を表現）
+- 宣言的 Event Transformation（`[routes.transform]` で rename / map / select / drop / set / event type mapping。元 Event は保持し、変換後 payload を Delivery ごとに保存）
 - Exponential backoff + jitter による retry（有効な `Retry-After` はサーバ指定時刻で上書き）
 - Dead letter と CLI からの再配送
 - Basic Replay(保存済み Event の clone / 現行ルート再評価、`vectum events replay`、#32)
@@ -118,6 +119,11 @@ source = "github"
 event = "push"
 destinations = ["audit"]
 
+# Event Transformation(任意コードなし)。変換例は examples/transform.toml を参照
+[routes.transform]
+rename."repository.name" = "repo"
+set."routed_by" = "vectum"
+
 [delivery]
 max_attempts = 8
 timeout_ms = 10000
@@ -152,6 +158,7 @@ events_days = 30
 - `401` HMAC / Bearer 検証失敗
 - `413` Payload Size Exceeded
 - `415` Invalid Content-Type
+- `422` Event Transformation 失敗 / 同一 Destination への異なる変換結果の衝突
 
 Destination へは共通 Envelope を POST し、次のヘッダを付与します。
 

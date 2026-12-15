@@ -23,6 +23,17 @@ v0.1 の `type` は `http` のみ。配送は `POST`。
 
 `timeout_ms` を省略すると `[delivery].timeout_ms`（既定 10000）を使う。
 
+## Event Transformation と配送 (#35)
+
+`[routes.transform]` がある Event は、受理時に変換済みの outbound Envelope JSON を生成し、Delivery ごとに `deliveries.payload` へ保存する。Dispatcher はその snapshot をそのまま POST body として使う。
+
+- `deliveries.payload` が NULL の Delivery(transform なし / 既存 DB の旧行)は、保存済み Event から Envelope を組み立てる
+- 同じ Delivery の retry / `dead retry` は保存済み payload を再送する。受理後に設定を変更・再起動しても、pending の Delivery の body は変わらない(snapshot 固定)
+- `X-Event-Id` / `Idempotency-Key` は元 Event の ID のまま。Destination HMAC は変換後の body に対して計算する
+- Envelope の `type` は transform の `type` で差し替えられ得る。`id` / `source` / `time` / `metadata` は変わらない
+- 元 Event は `events` に変換前のまま保存され、replay や監査に使える
+- 変換失敗・同一 destination への異なる変換結果の衝突は配送失敗ではない。Event 受理前に `422` で拒否され、Event / Delivery は作られないため retry や dead letter にはならない。詳細は [routing.md](./routing.md#event-transformation-35)
+
 ## Delivery 意味論
 
 - 保証は **at-least-once**。exactly-once は提供しない

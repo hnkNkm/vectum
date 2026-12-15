@@ -55,6 +55,33 @@ pub fn build_outgoing(
   event: Event,
   default_timeout_ms: Int,
 ) -> Outgoing {
+  let body = event.envelope_string(event)
+  build_outgoing_body(destination, event, body, default_timeout_ms)
+}
+
+/// 変換済み payload(#35)を本文として Outgoing を組み立てる。
+/// `payload` が None なら Event の Envelope をそのまま使う。
+pub fn build_outgoing_payload(
+  destination: Destination,
+  event: Event,
+  payload: Option(String),
+  default_timeout_ms: Int,
+) -> Outgoing {
+  let body = case payload {
+    Some(body) -> body
+    None -> event.envelope_string(event)
+  }
+  build_outgoing_body(destination, event, body, default_timeout_ms)
+}
+
+/// 変換済み payload(#35)を本文として Outgoing を組み立てる。
+/// HMAC 署名は渡された `body` に対して計算する。
+pub fn build_outgoing_body(
+  destination: Destination,
+  event: Event,
+  body: String,
+  default_timeout_ms: Int,
+) -> Outgoing {
   let HttpDestination(
     url:,
     timeout_ms:,
@@ -63,7 +90,6 @@ pub fn build_outgoing(
     bearer_token:,
     ..,
   ) = destination
-  let body = event.envelope_string(event)
   let timeout = option.unwrap(timeout_ms, default_timeout_ms)
   let headers = [
     #("content-type", "application/json"),

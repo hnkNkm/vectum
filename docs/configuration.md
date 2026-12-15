@@ -93,6 +93,35 @@ group ノードは `op`(`all` / `any`)と `filters`(leaf または group の配�
 
 ログは常に構造化 JSON を標準出力へ出す。`[log]` セクションは未実装(指定すると未知キー warning になる)。
 
+## Event Transformation (`[routes.transform]`)
+
+Route に宣言的な変換を 1 つ設定できる(#35)。完全な例は `examples/transform.toml`、
+`examples/router.toml` にも例がある。
+
+```toml
+[[routes]]
+name = "order-to-erp"
+source = "shop"
+event = "order.created"
+destinations = ["erp"]
+
+[routes.transform]
+rename."orderNo" = "order_id"
+map."customer.email" = "contact.email"
+select = ["orderNo", "customer", "internal"]
+drop = ["internal.debug"]
+set."channel" = "erp"
+set."flags.priority" = 1
+type = "order.synced"
+```
+
+- `rename` / `map`: table。キーが source dotted path、値が target dotted path(文字列)。`rename` は移動、`map` はコピー
+- `select` / `drop`: 文字列配列。dotted path を残す / 削除する
+- `set`: table。キーが target dotted path、値は TOML の string / int / float / bool / array / inline table(JSON 互換値のみ。日時などは不可)
+- `type`: 送信 Envelope `type` の差し替え(文字列・非空白・`*` 不可)
+- 操作順、欠損/null/衝突/非 object の挙動、destination 衝突の扱いは [routing.md](./routing.md#event-transformation-35) と [event-model.md](./event-model.md) を参照
+- 変換は Event `data` と Envelope `type` のみ対象。`metadata` や Envelope の `id` / `source` / `time` は変更しない
+
 ## 認証（HMAC / Bearer Token）
 
 Source / Destination には認証用の秘密を設定できる。検証規則はすべて同じ:
@@ -129,6 +158,10 @@ auth_bearer_env = "NOTIFY_API_TOKEN"
 - condition の group `op` が `all` / `any` であること、group が空でないこと、
   ネストが 4 段以内であること、leaf の `value` が `exists` / `not_exists`
   以外では必須であること
+- `[routes.transform]` が table であること、未知キーがないこと、各 operation の型が正しいこと
+- transform の dotted path が空 segment を含まないこと、`select` / `drop` に重複がないこと、
+  source/target の prefix 衝突や書き込み target 同士の重複・prefix 衝突がないこと、
+  `type` が空・空白のみ・`*` でないこと、`set` の値が JSON 互換の TOML 値であること
 - Destination URL が http(s) であること
 - timeout / retry が正の値であること
 - `[retention]` の値が 0 以上の整数であること(負数はエラー)
@@ -143,3 +176,5 @@ auth_bearer_env = "NOTIFY_API_TOKEN"
 検証に失敗すると起動しない。一方、未知のトップレベルセクション/キー
 (例: `[log]`, `[servr]`) や既知セクション内の未知キーは、`warning:` として
 stderr へ出力するだけで失敗させない (validate / run の続行)。
+ただし `[routes.transform]` 内の未知キーは例外で、変換の誤設定を黙って無視しないよう
+設定エラーとして扱う。

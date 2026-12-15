@@ -134,6 +134,14 @@ d-4	evt-3	audit	retry_scheduled	3	1770000100000	1770000090000	1770000000000	1770
 
 `events list` など件数 0 のときは `no events` / `no deliveries` と表示する。
 
+## Event Transformation と CLI (#35)
+
+- `vectum validate` / `run` は `[routes.transform]` を厳密に検証する。未知キー・不正 path・衝突・型不正はエラー終了(exit 1)し、有効な transform は warning を出さない
+- `events list` / `events show` が表示するのは SQLite に保存された元 Event(変換前の `data` / `type`)。変換後の payload は `deliveries.payload` に保存されるが、既存の読み取り専用 CLI の出力列・挙動は変えない
+- `events replay` は現行 `[routes.transform]` も再評価し、新しい Delivery の payload snapshot を作る。変換失敗・destination 衝突時は何も書き込まず exit 1
+- `deliveries show` / `dead` 系 / `prune` の出力形式は従来どおり。`dead retry` は保存済み payload snapshot をそのまま再送する
+- read-only コマンドは `deliveries.payload` 列を SELECT しないため、payload 列追加前の DB でも migrate せず参照できる
+
 ## events replay (#32)
 
 保存済み Event 1 件を新しい Event ID で clone し、現在の `[[routes]]` を

@@ -3,10 +3,12 @@ import gleam/float
 import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
+import gleam/result
 import gleam/set
 import gleam/string
 import vectum/event.{type Event}
 import vectum/filter.{type Condition, type Filter}
+import vectum/transform
 
 pub type Route {
   Route(
@@ -18,7 +20,142 @@ pub type Route {
     filters: List(Filter),
     /// `[routes.condition]`(#36)。設定時は `filters` の代わりに評価される。
     condition: Option(Condition),
+    /// `[routes.transform]`(#35)。未設定なら Event をそのまま配送する。
+    transform: Option(transform.Transform),
   )
+}
+
+/// `[routes.transform]` を適用した配送内容。
+/// `payload` は変換後 Envelope JSON。`None` は「元 Event の Envelope をそのまま使う」
+/// の意味(変換なし、または変換結果が元 Envelope と同一)。
+pub type PlannedDelivery {
+  PlannedDelivery(destination: String, payload: Option(String))
+}
+
+pub type PlanError {
+  TransformFailed(route: String, error: transform.TransformError)
+  TransformConflict(destination: String)
+}
+
+pub fn plan_error_message(error: PlanError) -> String {
+  case error {
+    TransformFailed(route, transform_error) ->
+      "route "
+      <> route
+      <> " transform failed: "
+      <> transform.error_message(transform_error)
+    TransformConflict(destination) ->
+      "conflicting transforms for destination " <> destination
+  }
+}
+
+/// マッチした route ごとに transform を適用し、destination 単位にまとめる。
+/// 同一 destination に複数 route がマッチした場合、変換後の outbound Envelope が
+/// 完全一致すれば 1 件に統合し、異なれば衝突として Error を返す。
+pub fn plan_deliveries(
+  routes: List(Route),
+  event: Event,
+) -> Result(List(PlannedDelivery), PlanError) {
+  let matched = matching_routes(routes, event)
+  case matched {
+    [] -> Ok([])
+    _ ->
+      case list.any(matched, has_transform) {
+        // transform が無い通常経路では Envelope のシリアライズを増やさない。
+        False -> Ok(plan_untransformed(matched, []))
+        True -> {
+          let original_body = event.envelope_string(event)
+          plan_matched_routes(matched, event, original_body, [])
+        }
+      }
+  }
+}
+
+fn has_transform(route: Route) -> Bool {
+  case route.transform {
+    Some(_) -> True
+    None -> False
+  }
+}
+
+fn plan_untransformed(
+  routes: List(Route),
+  acc: List(PlannedDelivery),
+) -> List(PlannedDelivery) {
+  case routes {
+    [] -> acc
+    [route, ..rest] -> {
+      let acc =
+        list.fold(route.destinations, acc, fn(plans, destination) {
+          case list.any(plans, fn(plan) { plan.destination == destination }) {
+            True -> plans
+            False ->
+              list.append(plans, [PlannedDelivery(destination:, payload: None)])
+          }
+        })
+      plan_untransformed(rest, acc)
+    }
+  }
+}
+
+fn plan_matched_routes(
+  routes: List(Route),
+  event: Event,
+  original_body: String,
+  acc: List(PlannedDelivery),
+) -> Result(List(PlannedDelivery), PlanError) {
+  case routes {
+    [] -> Ok(acc)
+    [route, ..rest] -> {
+      use body <- result.try(
+        route_body(route, event, original_body)
+        |> result.map_error(fn(error) { TransformFailed(route.name, error) }),
+      )
+      let payload = case body == original_body {
+        True -> None
+        False -> Some(body)
+      }
+      use acc <- result.try(add_destinations(acc, route.destinations, payload))
+      plan_matched_routes(rest, event, original_body, acc)
+    }
+  }
+}
+
+fn route_body(
+  route: Route,
+  event: Event,
+  original_body: String,
+) -> Result(String, transform.TransformError) {
+  case route.transform {
+    None -> Ok(original_body)
+    Some(rule) ->
+      transform.apply(rule, event)
+      |> result.map(event.envelope_string)
+  }
+}
+
+fn add_destinations(
+  plans: List(PlannedDelivery),
+  destinations: List(String),
+  payload: Option(String),
+) -> Result(List(PlannedDelivery), PlanError) {
+  case destinations {
+    [] -> Ok(plans)
+    [destination, ..rest] ->
+      case list.find(plans, fn(plan) { plan.destination == destination }) {
+        Ok(existing) ->
+          case existing.payload == payload {
+            True -> add_destinations(plans, rest, payload)
+            False -> Error(TransformConflict(destination))
+          }
+        Error(_) ->
+          add_destinations(
+            list.append(plans, [PlannedDelivery(destination:, payload:)]),
+            rest,
+            payload,
+          )
+      }
+  }
 }
 
 /// Collect matching destinations. Same Event × Destination is emitted once.

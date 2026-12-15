@@ -58,10 +58,11 @@ pub fn accept_then_successful_delivery_test() {
       "evt-int",
     )
   let assert Ok([_queued]) =
-    storage.call_accept(
+    storage.call_accept_with_payloads(
       store,
       accepted.event,
-      accepted.destinations,
+      list.map(accepted.deliveries, fn(item) { item.destination }),
+      list.map(accepted.deliveries, fn(item) { item.payload }),
       clock.now_ms(),
       [id.delivery_id()],
     )
@@ -96,10 +97,11 @@ pub fn failed_4xx_goes_to_dead_letter_test() {
       "evt-dead",
     )
   let assert Ok([_queued]) =
-    storage.call_accept(
+    storage.call_accept_with_payloads(
       store,
       accepted.event,
-      accepted.destinations,
+      list.map(accepted.deliveries, fn(item) { item.destination }),
+      list.map(accepted.deliveries, fn(item) { item.payload }),
       clock.now_ms(),
       ["dead-int"],
     )
@@ -134,10 +136,11 @@ fn accept_and_claim(
       event_id,
     )
   let assert Ok([_queued]) =
-    storage.call_accept(
+    storage.call_accept_with_payloads(
       store,
       accepted.event,
-      accepted.destinations,
+      list.map(accepted.deliveries, fn(item) { item.destination }),
+      list.map(accepted.deliveries, fn(item) { item.payload }),
       clock.now_ms(),
       [delivery_id],
     )
@@ -266,10 +269,11 @@ pub fn bearer_token_does_not_leak_into_last_error_or_logs_test() {
       "evt-bearer-leak",
     )
   let assert Ok([_queued]) =
-    storage.call_accept(
+    storage.call_accept_with_payloads(
       store,
       accepted.event,
-      accepted.destinations,
+      list.map(accepted.deliveries, fn(item) { item.destination }),
+      list.map(accepted.deliveries, fn(item) { item.payload }),
       clock.now_ms(),
       ["bearer-leak-d"],
     )

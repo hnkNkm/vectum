@@ -33,11 +33,14 @@ CREATE TABLE deliveries (
   last_error TEXT,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL,
+  payload TEXT, -- #35: transform 済み outbound Envelope JSON(NULL は Event から生成)
   UNIQUE(event_id, destination)
 );
 ```
 
 `UNIQUE(event_id, destination)` により同一 Event × Destination の重複配送レコードを防ぐ。
+
+`deliveries.payload` は Event Transformation(#35) の受理時 / replay 時に生成した送信 body の snapshot。元 Event は `events` に変換前のまま 1 行だけ保存し、配送先ごとに異なる変換結果を `deliveries.payload` に持たせる。NULL は transform なし(または移行前の既存行)を意味し、dispatcher が Event から Envelope を組み立てる。既存 DB には起動時の migrate が `ALTER TABLE deliveries ADD COLUMN payload TEXT` を 1 度だけ実行して後方互換で列を追加する。既存行の payload は NULL のままなので、従来どおり元 Event の Envelope が配送される。
 
 ## トランザクション
 
@@ -45,9 +48,9 @@ Event 受理と Delivery 作成は同一トランザクション。永続化完�
 
 SQLite は WAL モードかつ `synchronous = full` で運用する。各コミットはディスクへの fsync 完了後にのみ応答へ進むため、`202` を返した時点で受理は電源断に対しても耐久(コミット後の停電・プロセス死亡でも失われない)。`succeeded` / `retry_scheduled` / `dead_letter` への遷移(配送結果の確定)も同じコミット経路で fsync される。
 
-Read-only 運用 CLI (`status` / `events show|list` / `deliveries show|list`) は SQLite を URI の `mode=ro` で開き、migrate せず SELECT のみ行う。
+Read-only 運用 CLI (`status` / `events show|list` / `deliveries show|list`) は SQLite を URI の `mode=ro` で開き、migrate せず SELECT のみ行う。これらの SELECT は `deliveries.payload` 列を参照しないため、payload 列追加前の DB でもそのまま参照できる。表示される Event は元 Event(変換前)、Delivery の列構成も従来どおり。
 
-Basic Replay(#32) も Event 受理と同じトランザクション境界を使う。`vectum events replay` は新しい Event と現行ルートで選択された pending Delivery を 1 トランザクションで挿入し、元 Event / Delivery には触れない。Event metadata は `replayed_from` を含む JSON として保存される。スキーマ変更はない。write コマンドなので migrate 済みの書き込み可能な接続を使う(`mode=ro` 接続では実行できない)。
+Basic Replay(#32) も Event 受理と同じトランザクション境界を使う。`vectum events replay` は新しい Event と現行ルートで選択された pending Delivery を 1 トランザクションで挿入し、元 Event / Delivery には触れない。Event metadata は `replayed_from` を含む JSON として保存される。#35 の transform も現行ルートで再評価し、新しい Delivery の `payload` に変換後 Envelope JSON を保存する。変換失敗・destination 衝突時は書き込み前にエラー終了する。write コマンドなので migrate 済みの書き込み可能な接続を使う(`mode=ro` 接続では実行できない)。
 
 起動時は `delivering` を `pending` に戻し、クラッシュ直後の未完了配送を再開する。この全件復旧はプロセス起動時に一度だけ行う。actor 再起動時には復旧せず、実行中の滞留は reaper が拾う(即時二重送信を避けるため)。
 

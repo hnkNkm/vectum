@@ -222,10 +222,20 @@ pub fn persist_admitted(
       ])
       json_error(status, reason)
     }
-    Ok(accept.Accepted(event:, destinations:)) -> {
+    Ok(accept.Accepted(event:, deliveries:)) -> {
+      let destinations =
+        list.map(deliveries, fn(planned) { planned.destination })
+      let payloads = list.map(deliveries, fn(planned) { planned.payload })
       let ids = list_ids(destinations)
       case
-        storage.call_accept(store, event, destinations, clock.now_ms(), ids)
+        storage.call_accept_with_payloads(
+          store,
+          event,
+          destinations,
+          payloads,
+          clock.now_ms(),
+          ids,
+        )
       {
         Error(error) -> {
           metrics.record_rejected(metrics)

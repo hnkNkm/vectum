@@ -1,0 +1,55 @@
+# Event Transformation(#35) の例。秘密情報を使わないため validate / ローカル確認用。
+#
+#   gleam run -- validate --config examples/transform.toml
+#   gleam run -- run --config examples/transform.toml
+
+[server]
+host = "127.0.0.1"
+port = 8080
+
+[storage]
+path = "./router.db"
+
+[[sources]]
+name = "shop"
+type_from_json = "type"
+
+[[destinations]]
+name = "erp"
+type = "http"
+url = "http://127.0.0.1:9090/erp"
+
+[[destinations]]
+name = "audit"
+type = "http"
+url = "http://127.0.0.1:9091/audit"
+
+[[routes]]
+name = "order-to-erp"
+source = "shop"
+event = "order.created"
+destinations = ["erp"]
+
+[routes.transform]
+# rename: dotted path の値を移動する(source は削除)
+rename."orderNo" = "order_id"
+rename."customer.id" = "customer_id"
+# map: 値をコピーする(source は残る)
+map."customer.email" = "contact.email"
+# drop: 不要なフィールドを削除する
+drop = ["internal.debug"]
+# set: 静的な値を追加 / 上書きする
+set."channel" = "erp"
+# type: 送信 Envelope の type を差し替える
+type = "order.synced"
+
+[[routes]]
+name = "order-to-audit"
+source = "shop"
+event = "order.created"
+destinations = ["audit"]
+
+[routes.transform]
+# select: 指定した dotted path だけを残す
+select = ["orderNo", "customer.id", "customer.email"]
+set."channel" = "audit"

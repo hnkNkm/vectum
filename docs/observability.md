@@ -14,7 +14,7 @@
 
 - `listening` — HTTP の listen を開始
 - `event_accepted` — イベント受理(永続化後)
-- `event_rejected` — イベント拒否(受理前)
+- `event_rejected` — イベント拒否(受理前。status 422 の Event Transformation 失敗 / destination 衝突も含む)
 - `persist_failed` — イベントの永続化失敗
 - `delivery_worker_panic` — 配送ワーカーが panic(枠は解放される)
 - `delivery_claim_failed` — claim_due の取得失敗

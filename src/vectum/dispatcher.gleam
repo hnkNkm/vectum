@@ -369,7 +369,12 @@ fn process_one_inner(
       |> result.replace_error("unknown destination " <> item.destination),
     )
     let outgoing =
-      delivery.build_outgoing(dest, event, config.delivery.timeout_ms)
+      delivery.build_outgoing_payload(
+        dest,
+        event,
+        item.payload,
+        config.delivery.timeout_ms,
+      )
     let started = clock.now_ms()
     let result = send(outgoing)
     let update =

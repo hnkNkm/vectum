@@ -13,6 +13,7 @@ import vectum/filter.{type Condition, type ConditionNode, type Filter, Filter}
 import vectum/retry.{type Policy, Policy}
 import vectum/route.{type Route, Route}
 import vectum/storage.{type Retention, Retention}
+import vectum/transform
 
 pub type Config {
   Config(
@@ -539,7 +540,194 @@ fn decode_route(table: Dict(String, Toml)) -> Result(Route, List(String)) {
   )
   use filters <- result.try(decode_filters(table, name))
   use condition <- result.try(decode_condition(table, name))
-  Ok(Route(name:, source:, event:, destinations:, filters:, condition:))
+  use route_transform <- result.try(decode_transform(table, name))
+  Ok(Route(
+    name:,
+    source:,
+    event:,
+    destinations:,
+    filters:,
+    condition:,
+    transform: route_transform,
+  ))
+}
+
+fn decode_transform(
+  table: Dict(String, Toml),
+  route_name: String,
+) -> Result(option.Option(transform.Transform), List(String)) {
+  let subject = "route " <> route_name <> " transform"
+  case dict.get(table, "transform") {
+    Error(_) -> Ok(None)
+    Ok(tom.Table(inner)) | Ok(tom.InlineTable(inner)) -> {
+      let unknown =
+        dict.keys(inner)
+        |> list.filter(fn(key) { !list.contains(transform_keys, key) })
+        |> list.sort(by: string.compare)
+        |> list.map(fn(key) { subject <> ": unknown key " <> key })
+      case unknown {
+        [] -> {
+          use rename <- result.try(decode_transform_path_map(
+            inner,
+            subject,
+            "rename",
+          ))
+          use mapped <- result.try(decode_transform_path_map(
+            inner,
+            subject,
+            "map",
+          ))
+          use drop <- result.try(decode_transform_string_list(
+            inner,
+            subject,
+            "drop",
+          ))
+          use select <- result.try(decode_transform_select(inner, subject))
+          use set <- result.try(decode_transform_set(inner, subject))
+          use event_type <- result.try(decode_transform_type(inner, subject))
+          let rule =
+            transform.Transform(
+              rename:,
+              map: mapped,
+              select:,
+              drop:,
+              set:,
+              event_type:,
+            )
+          case transform.validate(rule, subject) {
+            [] -> Ok(Some(rule))
+            messages -> Error(messages)
+          }
+        }
+        messages -> Error(messages)
+      }
+    }
+    Ok(_) -> Error([subject <> " must be a table"])
+  }
+}
+
+fn decode_transform_path_map(
+  table: Dict(String, Toml),
+  subject: String,
+  key: String,
+) -> Result(List(#(String, String)), List(String)) {
+  case dict.get(table, key) {
+    Error(_) -> Ok([])
+    Ok(tom.Table(inner)) | Ok(tom.InlineTable(inner)) ->
+      inner
+      |> dict.to_list
+      |> list.sort(by: fn(a, b) { string.compare(a.0, b.0) })
+      |> list.try_map(fn(entry) {
+        let #(source, value) = entry
+        case value {
+          tom.String(target) -> Ok(#(source, target))
+          _ ->
+            Error([
+              subject <> ": " <> key <> ".\"" <> source <> "\" must be a string",
+            ])
+        }
+      })
+    Ok(_) -> Error([subject <> ": " <> key <> " must be a table"])
+  }
+}
+
+fn decode_transform_string_list(
+  table: Dict(String, Toml),
+  subject: String,
+  key: String,
+) -> Result(List(String), List(String)) {
+  case dict.get(table, key) {
+    Error(_) -> Ok([])
+    Ok(tom.Array(items)) ->
+      list.try_map(items, fn(item) {
+        case item {
+          tom.String(value) -> Ok(value)
+          _ -> Error([subject <> ": " <> key <> " must be an array of strings"])
+        }
+      })
+    Ok(_) -> Error([subject <> ": " <> key <> " must be an array of strings"])
+  }
+}
+
+fn decode_transform_select(
+  table: Dict(String, Toml),
+  subject: String,
+) -> Result(option.Option(List(String)), List(String)) {
+  case dict.get(table, "select") {
+    Error(_) -> Ok(None)
+    Ok(tom.Array(items)) ->
+      list.try_map(items, fn(item) {
+        case item {
+          tom.String(value) -> Ok(value)
+          _ -> Error([subject <> ": select must be an array of strings"])
+        }
+      })
+      |> result.map(Some)
+    Ok(_) -> Error([subject <> ": select must be an array of strings"])
+  }
+}
+
+fn decode_transform_set(
+  table: Dict(String, Toml),
+  subject: String,
+) -> Result(List(#(String, EventValue)), List(String)) {
+  case dict.get(table, "set") {
+    Error(_) -> Ok([])
+    Ok(tom.Table(inner)) | Ok(tom.InlineTable(inner)) ->
+      inner
+      |> dict.to_list
+      |> list.sort(by: fn(a, b) { string.compare(a.0, b.0) })
+      |> list.try_map(fn(entry) {
+        let #(path, value) = entry
+        case transform_toml_value(value) {
+          Ok(converted) -> Ok(#(path, converted))
+          Error(_) ->
+            Error([
+              subject <> ": set." <> path <> " has an unsupported value type",
+            ])
+        }
+      })
+    Ok(_) -> Error([subject <> ": set must be a table"])
+  }
+}
+
+fn decode_transform_type(
+  table: Dict(String, Toml),
+  subject: String,
+) -> Result(option.Option(String), List(String)) {
+  case dict.get(table, "type") {
+    Error(_) -> Ok(None)
+    Ok(tom.String(value)) -> Ok(Some(value))
+    Ok(_) -> Error([subject <> ": type must be a string"])
+  }
+}
+
+/// `set` で書ける値。JSON 互換の TOML 値(string / int / float / bool /
+/// array / table)を再帰的に EventValue へ変換する。日時などは非対応。
+fn transform_toml_value(value: Toml) -> Result(EventValue, Nil) {
+  case value {
+    tom.String(text) -> Ok(event.String(text))
+    tom.Int(number) -> Ok(event.Int(number))
+    tom.Float(number) -> Ok(event.Float(number))
+    tom.Bool(flag) -> Ok(event.Bool(flag))
+    tom.Array(items) -> {
+      use converted <- result.try(list.try_map(items, transform_toml_value))
+      Ok(event.Array(converted))
+    }
+    tom.Table(inner) | tom.InlineTable(inner) -> {
+      use converted <- result.try(
+        inner
+        |> dict.to_list
+        |> list.sort(by: fn(a, b) { string.compare(a.0, b.0) })
+        |> list.try_map(fn(entry) {
+          use converted_value <- result.try(transform_toml_value(entry.1))
+          Ok(#(entry.0, converted_value))
+        }),
+      )
+      Ok(event.Object(dict.from_list(converted)))
+    }
+    _ -> Error(Nil)
+  }
 }
 
 fn decode_filters(
@@ -1431,7 +1619,10 @@ const route_keys = [
   "destinations",
   "filters",
   "condition",
+  "transform",
 ]
+
+const transform_keys = ["rename", "map", "select", "drop", "set", "type"]
 
 const filter_keys = ["path", "op", "value"]
 

@@ -2,7 +2,7 @@ import gleam/dict
 import gleam/dynamic/decode
 import gleam/erlang/process
 import gleam/list
-import gleam/option.{None}
+import gleam/option.{None, Some}
 import gleam/string
 import simplifile
 import sqlight
@@ -36,6 +36,7 @@ fn make_route(
     destinations:,
     filters:,
     condition: None,
+    transform: None,
   )
 }
 
@@ -96,7 +97,8 @@ pub fn prepare_clones_and_records_replayed_from_test() {
   assert event.equal(replayed.data, original.data)
   assert dict.get(replayed.metadata, "x-custom") == Ok("keep")
   assert dict.get(replayed.metadata, "replayed_from") == Ok("evt-orig")
-  assert destinations == ["ci", "audit"]
+  assert list.map(destinations, fn(item) { item.destination })
+    == ["ci", "audit"]
   // 元 Event は変更しない
   assert original.id == "evt-orig"
   assert original.timestamp == "2026-01-01T00:00:00.000Z"
@@ -121,7 +123,8 @@ pub fn prepare_re_evaluates_current_routes_and_filters_test() {
     ])
   let assert Ok(#(replayed, destinations)) =
     replay.prepare(cfg, original_event(), "evt-new", "t")
-  assert destinations == ["audit", "ci"]
+  assert list.map(destinations, fn(item) { item.destination })
+    == ["audit", "ci"]
   // metadata.replayed_from は clone 時に付与されるため、現行ルールの
   // metadata フィルタも再評価される
   assert dict.get(replayed.metadata, "replayed_from") == Ok("evt-orig")
@@ -494,6 +497,7 @@ fn sample_replayed() -> replay.Replayed {
       last_error: None,
       created_at: 1,
       updated_at: 1,
+      payload: None,
     )
   }
   replay.Replayed(original_id: "evt-orig", event: replay_event, deliveries: [
@@ -677,4 +681,115 @@ pub fn replayed_event_is_delivered_by_dispatcher_test() {
   assert new_delivery.status == storage.Succeeded
   let assert Ok(snapshot) = metrics.snapshot(metrics_actor)
   assert snapshot.deliveries_success == 1
+}
+
+// ---- #35: replay は現行 transform を適用して payload snapshot を作る ----
+
+fn replay_transform_toml(transform_block: String) -> String {
+  "
+[storage]
+path = \":memory:\"
+
+[[sources]]
+name = \"internal\"
+
+[[destinations]]
+name = \"ci\"
+url = \"http://127.0.0.1:9/ci\"
+
+[[routes]]
+name = \"mapped\"
+source = \"internal\"
+event = \"ping\"
+destinations = [\"ci\"]
+
+[routes.transform]
+" <> transform_block
+}
+
+pub fn replay_applies_current_transform_and_keeps_events_intact_test() {
+  let assert Ok(store) = storage.start(":memory:")
+  let original = original_event()
+  let assert Ok([orig_delivery]) =
+    storage.call_accept(store, original, ["ci"], 1000, ["d-orig"])
+  let assert Ok([claimed_orig]) = storage.call_claim_due(store, 1000, 10)
+  let assert Ok(1) =
+    storage.call_mark_success(
+      store,
+      orig_delivery.id,
+      1,
+      1500,
+      claimed_orig.updated_at,
+    )
+
+  let text =
+    replay_transform_toml(
+      "rename.\"n\" = \"n_mapped\"\nset.\"channel\" = \"replay\"\ntype = \"ping.replayed\"\n",
+    )
+  let assert Ok(replay_cfg) = config.parse_replay(text)
+  let assert Ok(replayed) =
+    replay.execute(
+      replay_cfg,
+      store,
+      "evt-orig",
+      5000,
+      "2026-02-02T00:00:00.000Z",
+      "evt-replay-transform",
+    )
+  assert list.map(replayed.deliveries, fn(d) { d.destination }) == ["ci"]
+  let assert [delivery] = replayed.deliveries
+  let assert Some(payload) = delivery.payload
+  let assert Ok(envelope) = event.parse_json(payload)
+  assert event.get_path(envelope, "type") == Ok(event.String("ping.replayed"))
+  assert event.get_path(envelope, "data.n_mapped") == Ok(event.Int(1))
+  assert event.get_path(envelope, "data.n") == Error(Nil)
+  assert event.get_path(envelope, "data.channel") == Ok(event.String("replay"))
+  assert event.get_path(envelope, "metadata.replayed_from")
+    == Ok(event.String("evt-orig"))
+
+  // 保存される replay Event 自体は変換前の data を保持する
+  let assert Ok(stored_new) =
+    storage.call_get_event(store, "evt-replay-transform")
+  assert event.get_path(stored_new.data, "n") == Ok(event.Int(1))
+  assert event.get_path(stored_new.data, "n_mapped") == Error(Nil)
+  assert stored_new.event_type == "ping"
+  // 元 Event は変更されない
+  let assert Ok(stored_orig) = storage.call_get_event(store, "evt-orig")
+  assert event.equal(stored_orig.data, original.data)
+
+  // 新 Delivery を claim すると transform 済み payload が付いている
+  let assert Ok([pending_new]) = storage.call_claim_due(store, 5000, 10)
+  assert pending_new.event_id == "evt-replay-transform"
+  assert pending_new.payload == Some(payload)
+}
+
+pub fn replay_transform_failure_leaves_no_writes_test() {
+  let assert Ok(store) = storage.start(":memory:")
+  let original = original_event()
+  let assert Ok([orig_delivery]) =
+    storage.call_accept(store, original, ["ci"], 1000, ["d-orig"])
+  let assert Ok([claimed_orig]) = storage.call_claim_due(store, 1000, 10)
+  let assert Ok(1) =
+    storage.call_mark_success(
+      store,
+      orig_delivery.id,
+      1,
+      1500,
+      claimed_orig.updated_at,
+    )
+
+  // nested は既に存在するため rename の target collision になる
+  let text = replay_transform_toml("rename.\"n\" = \"nested\"\n")
+  let assert Ok(replay_cfg) = config.parse_replay(text)
+  let assert Error(replay.TransformFailed("evt-orig", detail)) =
+    replay.execute(replay_cfg, store, "evt-orig", 5000, "t", "evt-replay-fail")
+  assert string.contains(detail, "transform target path already exists: nested")
+  assert string.contains(
+    replay.error_message(replay.TransformFailed("evt-orig", detail)),
+    "replay aborted without changes",
+  )
+
+  let assert Ok(events) = storage.call_list_events(store, None, None, 10)
+  assert list.length(events) == 1
+  let assert Ok(0) = storage.call_pending_count(store)
 }
