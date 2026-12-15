@@ -2,7 +2,7 @@
 -export([start/0, stop/1, request_count/1, control_get/1]).
 
 %% Local HTTPS test server presenting a self-signed certificate (generated
-%% with public_key:pkix_test_data/1), bound to 127.0.0.1:0. Used by the F2
+%% with public_key:pkix_test_data/1), bound to 127.0.0.1:0. Used by the F1
 %% TLS-verification regression tests in delivery_test.gleam:
 %%
 %%   - a vectum send_http POST must be rejected at the client (verify_peer

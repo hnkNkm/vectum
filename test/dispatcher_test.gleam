@@ -122,8 +122,8 @@ pub fn tick_claims_only_free_capacity_test() {
       "cap-4",
     ])
 
-  // 1 回目: 空き枠 2 だけ claim する。枠予約は spawn されたワーカー自身が
-  // 先頭で行う(F5)ため、予約の確定を待ってから続きを確認する
+  // 1 回目: 空き枠 2 だけ claim する。spawn 予約は pending_spawns を経て
+  // ワーカー先頭の worker_started に引き継がれる(F5)ため、確定を待つ
   let assert Ok(2) = dispatcher.tick(parsed, store, m, slow_send)
   wait_until(fn() { shutdown.active_workers() == baseline + 2 }, 2000)
   assert shutdown.active_workers() == baseline + 2
