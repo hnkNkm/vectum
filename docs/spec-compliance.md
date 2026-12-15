@@ -29,8 +29,10 @@
 | CLI Operations | 満たす | コマンド名は `vectum` |
 | NATS Source / Destination Adapter | 満たす | Core NATS(#34)。NATS → Vectum → HTTP / HTTP → Vectum → NATS、再接続・再購読、障害隔離 |
 | NATS JetStream | 対象外 | Core NATS のみ。永続化 / Ack / consumer group は未対応 |
+| MQTT Source / Destination Adapter | 満たす | MQTT 3.1.1 QoS 0/1 (#33)。MQTT → Vectum → HTTP / HTTP → Vectum → MQTT、再接続・再購読、障害隔離 |
+| MQTT 5 / QoS 2 | 対象外 | MQTT 3.1.1 の QoS 0/1 のみ実装。QoS 2 は設定エラー・受信時は切断 |
 | Web UI | 対象外 | 未実装で正しい |
-| MQTT / SQS / Kafka / WS | 将来 | 未実装で正しい |
+| SQS / Kafka / WS | 将来 | 未実装で正しい |
 | Distributed Cluster | 将来 | 未実装で正しい |
 
 ## 満たしている詳細
@@ -53,8 +55,9 @@
 - 宣言的 Event Transformation を実装: `[routes.transform]` で rename / map / select / drop / set(静的値)/ event type mapping を設定できる。任意コード実行はなし。変換は Routing Core の純関数で Event `data` と Envelope `type` にのみ適用し、元 Event は SQLite の `events` に保持、変換後 outbound Envelope JSON は Delivery ごとに `deliveries.payload` へ snapshot 保存する(既存 DB は migrate で nullable 列を追加)。フィルタは変換前 Event で評価。同一 destination に複数 route がマッチする場合は変換後 Envelope が同一なら重複排除、異なる場合は `422` で拒否。設定不正は起動時 / validate で失敗、実行時変換失敗・destination 衝突は永続化前に `422` で拒否して `event_rejected` / `events_rejected_total` で観測する。`events replay` も現行 transform を再評価し、失敗時は書き込み前にエラー終了する(#35)
 - Configuration Hot Reload を実装: サーバーへ SIGHUP を送ると起動時に解決した設定パスを読み直し、新しい TOML を完全に read / parse / validate してから live snapshot を atomic に差し替える。sources / destinations / routes / delivery / retention / `server.max_body_bytes` を再起動なしで反映し、invalid config・secret env 欠落・immutable 設定(`server.host` / `server.port` / `storage.path`)変更では旧設定を維持して `config_reload_failed` を出す。成功は `config_reloaded` で観測でき、secret 値はログに出さない。Ingress はリクエストごと、Dispatcher は tick ごとに 1 つの snapshot を読み、既存 Event / Delivery / payload snapshot は維持する。削除した Destination への既存 Delivery は `unknown destination` として retry ののち dead-letter になる(#40)
 - NATS Source / Destination Adapter を実装: `type = "nats"` で Core NATS に接続する。Source は subject 購読(wildcard `*` / 最終 `>`、任意の queue_group)、JSON payload と `type_from_json` / `type_fixed` から Event を正規化し、HTTP と同じ `route.plan_deliveries`(transform 含む)・SQLite transaction・metrics / ログを通す。metadata に `nats.subject` / `nats.reply` / `nats.queue_group` を小文字キーで記録し `metadata.nats.*` フィルタで使える。切断時は capped backoff (500ms〜5000ms) で再接続・再購読し、NatsManager が live config の追加・削除・変更を反映する。worker は unlinked で RootSupervisor の restart intensity から隔離され、kill されても HTTP Ingress / Dispatcher / Storage は継続し、manager が再起動する。Destination は 1 試行ごとに connect → INFO → CONNECT → PUB → PING/PONG 確認で配送し、成功は `Published`、timeout / 接続 / protocol error は既存 backoff・max_attempts で retry、認証・権限エラーは即 dead-letter。HTTP と NATS Destination は同一 Route で fan-out できる。認証は token / username+password の inline または `*_env` で、値はログ・エラーに出さない。Core NATS は永続化や Ack を持たないため配信保証は Vectum の受理・再試行による at-least-once で、重複は Consumer が Envelope ID で冪等処理する前提。JetStream は対象外(#34)
+- MQTT Source / Destination Adapter を実装: `type = "mqtt"` で MQTT 3.1.1 Broker に接続する。Source は topic filter (`+` / 最終 `#`) を QoS 0/1 で購読し、JSON payload と `type_from_json` / `type_fixed` から Event を正規化して HTTP / NATS と同じ `route.plan_deliveries`(transform 含む)・SQLite transaction・metrics / ログを通す。metadata に `mqtt.topic` / `mqtt.qos` / `mqtt.retain` を小文字キーで記録し `metadata.mqtt.*` フィルタで使える。QoS 1 の PUBACK は永続化成功または恒久的な拒否の確定後、shutdown / storage 障害 / panic 時は ack しない。切断時は capped backoff (500ms〜5000ms) で再接続・再購読し、keepalive PING/PONG と payload 上限超過フレームの破棄を実装。MqttManager が live config の追加・削除・変更を反映し、worker は unlinked で RootSupervisor の restart intensity から隔離される。Destination は 1 試行ごとに connect → CONNECT/CONNACK → PUBLISH → QoS 1 は PUBACK、QoS 0 は PING/PONG 確認で配送し、`retain` を反映、CONNACK の認証・権限エラーは即 dead-letter。`mqtt://` と `mqtts://`(システム CA 検証)に対応。HMAC / Bearer は付与せず設定エラー。QoS 2 は設定エラー、MQTT 5 / persistent session は対象外(#33)
 - オフライン起動（Destination が Internet 上ならその通信のみ必要）
-- HTTPS Destination は httpc TLS。Ingress TLS は reverse proxy 前提。NATS `tls://` はシステム CA でサーバ証明書を検証
+- HTTPS Destination は httpc TLS。Ingress TLS は reverse proxy 前提。NATS `tls://` と MQTT `mqtts://` はシステム CA でサーバ証明書を検証（MQTT の `mqtts://` は TLS ハンドシェイクの自動テストなし）
 
 ## 未達・部分実装
 
@@ -69,8 +72,8 @@
 
 ## 正しく対象外にしているもの
 
-Web UI、MQTT / SQS / Kafka / WebSocket、NATS JetStream、クラスタ、exactly-once、任意コード実行型の Transform Engine(宣言的な field mapping は #35 で実装済み、NATS Core Adapter は #34 で実装済み)。
+Web UI、SQS / Kafka / WebSocket、NATS JetStream、MQTT 5 / QoS 2 / persistent session、クラスタ、exactly-once、任意コード実行型の Transform Engine(宣言的な field mapping は #35 で実装済み、NATS Core Adapter は #34、MQTT Adapter は #33 で実装済み)。
 
 ## 次に埋めるなら
 
-現状なし。v0.1 での割り切りと NATS Adapter (#34) の設計判断は [decisions.md](./decisions.md)、将来候補(MQTT など)は [roadmap.md](./roadmap.md) を参照。
+現状なし。v0.1 での割り切りと NATS / MQTT Adapter の設計判断は [decisions.md](./decisions.md)、将来候補は [roadmap.md](./roadmap.md) を参照。

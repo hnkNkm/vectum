@@ -16,6 +16,7 @@
     with_accept_guard/1,
     install_signal_handlers/2,
     run_guarded/2,
+    run_guarded_value/2,
     config_put/1,
     config_get/0,
     config_clear/0,
@@ -187,6 +188,15 @@ config_clear() ->
 run_guarded(Fun, After) ->
     Result = try Fun(), true
     catch _:_ -> false
+    end,
+    After(),
+    Result.
+
+%% Fun() の戻り値を保持しつつ、panic でも After() を呼ぶ版。
+%% 完走時は {ok, Value}、panic 時は {error, nil}(Gleam Result(a, Nil))。
+run_guarded_value(Fun, After) ->
+    Result = try {ok, Fun()}
+    catch _:_ -> {error, nil}
     end,
     After(),
     Result.

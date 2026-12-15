@@ -213,13 +213,13 @@ pub fn unsupported_adapter_types_are_rejected_test() {
     "
 [[sources]]
 name = \"bus\"
-type = \"mqtt\"
-broker = \"mqtt://127.0.0.1:1883\"
+type = \"kafka\"
+broker = \"kafka://127.0.0.1:9092\"
 "
   let assert Error(config.ConfigError(source_messages)) =
     config.parse_with(source_toml, no_env)
   assert list.any(source_messages, fn(message) {
-    string.contains(message, "unsupported adapter type: mqtt")
+    string.contains(message, "unsupported adapter type: kafka")
   })
 
   let dest_toml =

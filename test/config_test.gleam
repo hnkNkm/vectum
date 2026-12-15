@@ -206,18 +206,18 @@ url = \"not-a-url\"
     config.parse_with(bad_url, getenv)
   assert list.any(messages, fn(m) { string.contains(m, "invalid URL") })
 
-  let mqtt =
+  let unsupported =
     "
 [[sources]]
 name = \"s\"
 type_fixed = \"ping\"
 [[destinations]]
 name = \"ok\"
-type = \"mqtt\"
+type = \"kafka\"
 url = \"http://127.0.0.1/x\"
 "
   let assert Error(config.ConfigError(mqtt_messages)) =
-    config.parse_with(mqtt, getenv)
+    config.parse_with(unsupported, getenv)
   assert list.any(mqtt_messages, fn(m) {
     string.contains(m, "unsupported adapter")
   })

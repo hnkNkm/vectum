@@ -4,7 +4,7 @@
 
 Gleam / BEAM で構築された、クラウド・オンプレミス・エッジ環境向けの軽量 self-hosted Event Router です。
 
-外部システムから HTTP または NATS (Core NATS) でイベントを受信し、共通 Envelope に正規化したうえで、TOML で宣言したルーティングルールに従って複数の HTTP / NATS Destination へ配送します。外部データベースは不要で、SQLite のみで At-least-once delivery、retry、dead-letter を提供します。
+外部システムから HTTP、NATS (Core NATS)、MQTT (3.1.1、QoS 0/1) でイベントを受信し、共通 Envelope に正規化したうえで、TOML で宣言したルーティングルールに従って複数の HTTP / NATS / MQTT Destination へ配送します。外部データベースは不要で、SQLite のみで At-least-once delivery、retry、dead-letter を提供します。
 
 Amazon EventBridge の完全互換実装ではありません。Kafka / RabbitMQ / Camel の代替でもありません。小さな Webhook 集約やオンプレ連携には過剰だが、大規模バスはまだ早い、という用途向けです。
 
@@ -15,6 +15,7 @@ Amazon EventBridge の完全互換実装ではありません。Kafka / RabbitMQ
 - HTTP Ingress (`POST /events/:source`)
 - HTTP Destination (POST)
 - NATS Source / Destination Adapter (Core NATS、subject 購読 / publish、再接続・再購読、#34)
+- MQTT Source / Destination Adapter (MQTT 3.1.1、QoS 0/1、topic 購読 / publish、retain、再接続・再購読、#33)
 - JSON Event と共通 Envelope
 - 宣言的ルーティング / フィールドフィルタ / fan-out（`[[routes.filters]]` の AND に加え、`[routes.condition]` で OR / ネスト条件を表現）
 - 宣言的 Event Transformation（`[routes.transform]` で rename / map / select / drop / set / event type mapping。元 Event は保持し、変換後 payload を Delivery ごとに保存）
@@ -51,10 +52,11 @@ gleam test
 gleam run -- validate --config examples/minimal.toml
 ```
 
-HMAC 付きの例は `examples/router.toml` です (`.env.example` を参照)。NATS Source / Destination の例は `examples/nats.toml` で、秘密情報なしで validate できます。
+HMAC 付きの例は `examples/router.toml` です (`.env.example` を参照)。NATS Source / Destination の例は `examples/nats.toml`、MQTT Source / Destination の例は `examples/mqtt.toml` で、どちらも秘密情報なしで validate できます。
 
 ```sh
 gleam run -- validate --config examples/nats.toml
+gleam run -- validate --config examples/mqtt.toml
 ```
 
 ```sh
@@ -169,6 +171,28 @@ subject = "out.events"
 
 NATS Adapter は Core NATS (JetStream なし) を対象とし、切断時は自動再接続・再購読します。NATS 接続や worker の障害は HTTP Ingress / Dispatcher / Storage を止めず、`NatsManager` が隔離して再起動します。詳細は [docs/configuration.md](./docs/configuration.md) / [docs/ingress.md](./docs/ingress.md) / [docs/delivery.md](./docs/delivery.md) を参照してください。
 
+MQTT Adapter は `type = "mqtt"` で外部 Broker (Mosquitto / EMQX 等) に接続します (MQTT 3.1.1、QoS 0/1 のみ。QoS 2 / MQTT 5 / persistent session は対象外)。Source の topic は wildcard (`+` / 最終 `#`)、destination の topic は concrete のみで、認証は `username` + `password_env` を推奨し、broker URL への credentials 埋め込みは拒否されます。
+
+```toml
+[[sources]]
+name = "mqtt-sensors"
+type = "mqtt"
+broker = "mqtt://127.0.0.1:1883"
+topic = "sensors/+/telemetry"
+qos = 1
+type_from_json = "type"
+
+[[destinations]]
+name = "mqtt-out"
+type = "mqtt"
+broker = "mqtt://127.0.0.1:1883"
+topic = "vectum/events"
+qos = 1
+retain = false
+```
+
+MQTT Source は切断時に自動再接続・再購読し、QoS 1 の PUBACK は永続化 (または恒久的な拒否の確定) 後に返します。Source metadata には `mqtt.topic` / `mqtt.qos` / `mqtt.retain` が入ります。MQTT Destination は QoS 1 で PUBACK、QoS 0 で PING/PONG 確認後に成功扱いとし、認証・権限エラーは即 dead-letter、それ以外の接続/timeout は retry ポリシーに従います。MQTT 接続や worker の障害は HTTP Ingress / Dispatcher / Storage / NATS Adapter を止めず、`MqttManager` が隔離して再起動します。詳細は [docs/configuration.md](./docs/configuration.md) / [docs/ingress.md](./docs/ingress.md) / [docs/delivery.md](./docs/delivery.md) を参照してください。
+
 ## HTTP API
 
 | Method | Path | 説明 |
@@ -196,7 +220,7 @@ Content-Type: application/json
 User-Agent: vectum/0.1.0
 ```
 
-配送保証は **at-least-once** です。HTTP Destination の Consumer は `X-Event-Id`、NATS Destination の Consumer は Envelope の `id` で重複排除できます。Core NATS 自体は永続化・Ack を持たないため、NATS Destination の配送は Vectum の受理・再試行(成功は PING/PONG 確認、接続失敗・timeout・protocol error は retry、認証・権限エラーは即 dead-letter)で保証し、retry や timeout により重複が起こり得ます。Basic Replay は新しい Event ID を作る非冪等な操作で、実行のたびに追加の Delivery を作るため、繰り返すと重複配送になり得ます(replay 元は metadata の `replayed_from` で追跡できます)。
+配送保証は **at-least-once** です。HTTP Destination の Consumer は `X-Event-Id`、NATS / MQTT Destination の Consumer は Envelope の `id` で重複排除できます。Core NATS 自体は永続化・Ack を持たないため、NATS Destination の配送は Vectum の受理・再試行(成功は PING/PONG 確認、接続失敗・timeout・protocol error は retry、認証・権限エラーは即 dead-letter)で保証し、retry や timeout により重複が起こり得ます。MQTT Destination は QoS 1 で PUBACK、QoS 0 で PING/PONG を確認して成功扱いにし、接続失敗・timeout・protocol error は retry、CONNACK の認証・権限エラーは即 dead-letter です。MQTT QoS 1 の retry も重複し得る at-least-once、QoS 0 は broker 層で at-most-once で、retained message の扱いは接続先 Broker に従います。Basic Replay は新しい Event ID を作る非冪等な操作で、実行のたびに追加の Delivery を作るため、繰り返すと重複配送になり得ます(replay 元は metadata の `replayed_from` で追跡できます)。
 
 ## 開発
 
@@ -207,7 +231,7 @@ gleam format --check src test
 gleam build
 ```
 
-コア (Event / Filter / Route / Config / HMAC / Retry / Storage) は HTTP や OTP に依存しない純関数・永続化層としてテストします。Ingress / Dispatcher はスタブ HTTP クライアントで検証し、NATS Adapter は `test/nats_ffi.erl` のローカル fake NATS server (ephemeral port) とローカル HTTP sink で reconnect / resubscribe / publish / 障害隔離までテストします(外部 broker 不要)。
+コア (Event / Filter / Route / Config / HMAC / Retry / Storage) は HTTP や OTP に依存しない純関数・永続化層としてテストします。Ingress / Dispatcher はスタブ HTTP クライアントで検証し、NATS Adapter は `test/nats_ffi.erl` のローカル fake NATS server (ephemeral port)、MQTT Adapter は `test/mqtt_ffi.erl` のローカル fake MQTT 3.1.1 broker (ephemeral port、auth/timeout/no-PUBACK/断片化フレーム制御つき) とローカル HTTP sink で reconnect / resubscribe / publish / QoS / retain / 障害隔離までテストします(外部 broker 不要)。
 
 ## コンテナ
 

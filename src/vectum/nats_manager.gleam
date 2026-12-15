@@ -13,7 +13,9 @@ import gleam/int
 import gleam/list
 import gleam/otp/actor
 import vectum/clock
-import vectum/config.{type Config, type Source, HttpSource, NatsSource}
+import vectum/config.{
+  type Config, type Source, HttpSource, MqttSource, NatsSource,
+}
 import vectum/config_store
 import vectum/log
 import vectum/nats_ffi
@@ -244,7 +246,7 @@ fn log_stopped(name: String, reason: String) -> Nil {
 fn broker_of(source: Source) -> String {
   case source.adapter {
     NatsSource(broker:, ..) -> broker
-    HttpSource -> ""
+    HttpSource | MqttSource(..) -> ""
   }
 }
 

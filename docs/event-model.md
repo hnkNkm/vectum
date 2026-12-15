@@ -22,7 +22,7 @@ Transport 非依存の共通 Event Envelope。HTTP Webhook も MQTT Message も�
 | `type` | はい | Event Type |
 | `time` | はい | 受信時刻（UTC）。内部 Record 名は `timestamp` |
 | `data` | はい | 正規化後の Payload |
-| `metadata` | いいえ | HTTP headers、NATS subject / reply / queue_group (`nats.subject` / `nats.reply` / `nats.queue_group`、小文字キー)など |
+| `metadata` | いいえ | HTTP headers、NATS subject / reply / queue_group (`nats.subject` / `nats.reply` / `nats.queue_group`)、MQTT topic / qos / retain (`mqtt.topic` / `mqtt.qos` / `mqtt.retain`)。いずれも小文字キー |
 
 `id` は UUID v7。仕様は ULID も候補としていたが、v0.1 では UUID v7 に固定した。
 

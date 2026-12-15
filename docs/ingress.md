@@ -1,8 +1,9 @@
 # Ingress と Source
 
-受信は HTTP Ingress と NATS Source Adapter (#34) に対応する。MQTT / SQS / Kafka /
-WebSocket は将来 Adapter。どちらの経路も受理後の Event 正規化、`route.plan_deliveries`
-(transform 含む)、SQLite 永続化、metrics / ログは共通の `accept` / `ingest` を使う。
+受信は HTTP Ingress、NATS Source Adapter (#34)、MQTT Source Adapter (#33) に対応する。
+SQS / Kafka / WebSocket は将来 Adapter。どの経路も受理後の Event 正規化、
+`route.plan_deliveries`(transform 含む)、SQLite 永続化、metrics / ログは共通の
+`accept` / `ingest` を使う。
 
 ## HTTP Ingress
 
@@ -46,7 +47,7 @@ hmac_header = "X-Hub-Signature-256"
 | フィールド | 説明 |
 | --- | --- |
 | `name` | Source 識別子。受信パスの既定値 `/events/<name>` を決める |
-| `type` | `"http"`(既定)または `"nats"` |
+| `type` | `"http"`(既定)。`"nats"` / `"mqtt"` は専用の Source 設定を参照 |
 | `path` | 受信パス。既定は `/events/<name>`。`/` で始まり `/` 単独でなく、`?` `#` 空白を含まないこと。HTTP Source 間で重複不可。`/health` `/ready` `/metrics` と衝突不可 |
 | `type_from_header` | HTTP ヘッダから Event Type を取る |
 | `type_from_json` | Payload の dotted path から Event Type を取る |
@@ -99,3 +100,56 @@ token_env = "NATS_TOKEN"
 NATS Source の worker は `NatsManager` 配下で source ごとに起動され、live config の
 変更(追加・削除・broker/subject 変更)に追従する。worker や接続が落ちても HTTP
 Ingress / Dispatcher / Storage には影響せず、manager が再起動する。
+
+## MQTT Source (#33)
+
+```toml
+[[sources]]
+name = "mqtt-sensors"
+type = "mqtt"
+broker = "mqtt://127.0.0.1:1883"
+topic = "sensors/+/telemetry"
+qos = 1
+keepalive = 60
+type_from_json = "type"
+username = "vectum"
+password_env = "MQTT_PASSWORD"
+```
+
+- MQTT 3.1.1 で `broker` へ接続し (clean session)、`topic` を設定 `qos` (0/1) で購読する。
+  切断時は capped backoff (500ms〜5000ms) で再接続し、自動で再購読する。keepalive
+  間隔で PINGREQ を送り、PINGRESP が返らなければ再接続する
+- `topic` は wildcard (`+` 単一 level、`#` 最終 level かつ level 全体)を許可する。
+  `qos = 2` / MQTT 5 はスコープ外で、`qos = 2` は設定エラー
+- 受信 payload は JSON 必須。Content-Type / HMAC / Bearer の HTTP 検証は行わない
+  (MQTT source ではこれらを設定すると設定エラー)。認証は MQTT `CONNECT` の
+  `username` + `password` / `password_env` で行う
+- Event Type は `type_from_json` → `type_fixed` の順で抽出する(`type_from_header` は不可)
+- Payload 上限は `[server].max_body_bytes`。上限超過フレームは payload をバッファせず
+  読み捨てて拒否し、接続は維持する(フレーム全体のメモリ使用量は上限 + topic ヘッダ長に有界)
+- 生成される Event の `source` は Source 名、`metadata` は小文字キーで
+  `mqtt.topic`、`mqtt.qos`(`"0"` / `"1"`)、`mqtt.retain`(`"true"` / `"false"`)を持つ。
+  `metadata.mqtt.topic` のようにフィルタできる
+- 受理時は HTTP / NATS と同じ `route.plan_deliveries`(transform 含む)と
+  `ingest.persist`(元 Event + 最大 1 Delivery/destination の同一 SQLite transaction)を通る
+- 拒否時は Event を永続化せず、`mqtt_message_rejected` と `event_rejected` をログし、
+  `events_rejected_total` を加算する。adapter は落ちず次のメッセージを処理し続ける
+- QoS 1 の PUBACK は永続化成功、または下記の恒久的な拒否が確定してから返す
+  (拒否メッセージの無限再配信を防ぐ)。shutdown 中の破棄、storage 障害、処理 panic 時は
+  ack しない。QoS 0 は ack しない
+- `client_id` 未指定時は接続ごとに一意な `vectum-src-*` を生成する。persistent session
+  は使わないため、切断中のメッセージを broker が保持することは前提にしない
+
+| 状況 | 扱い |
+| --- | --- |
+| JSON 不正 / UTF-8 不正 | 拒否 (`400`, `invalid json`) |
+| Event Type 不明 | 拒否 (`400`, `missing event type`) |
+| Payload 上限超過 | 拒否 (`413`, `payload size exceeded`) |
+| Transform 失敗 / destination 衝突 | 拒否 (`422`、HTTP と同じメッセージ) |
+| マッチする Route がない | 拒否 (`422`, `no matching routes`)。HTTP の「0 Delivery で受理」とは異なる |
+| 購読後に QoS 2 PUBLISH を受信 | プロトコルエラーとして切断・再接続(QoS 2 は対象外) |
+
+MQTT Source の worker は `MqttManager` 配下で source ごとに起動され、live config の
+変更(追加・削除・broker/topic/qos/credentials 変更)に追従する。worker や接続が
+落ちても HTTP Ingress / Dispatcher / Storage / NATS Adapter には影響せず、manager が
+capped backoff で再起動する。shutdown 時は新規メッセージを受理せず接続を閉じる。

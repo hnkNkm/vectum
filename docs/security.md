@@ -55,7 +55,8 @@ Ingress の TLS 終端は reverse proxy に委譲する。プロセス自体は 
 NATS `tls://` 接続は FFI (`vectum_nats_ffi`) で `ssl:connect` を使い、`verify_peer` +
 システム CA (`public_key:cacerts_get()`) + ホスト名検証 (HTTPS と同様の match_fun) を
 設定する(IP アドレス指定時は SNI/hostname check を省略)。自己署名 / 未知 CA は接続失敗
-になる。
+になる。MQTT `mqtts://` 接続も FFI (`vectum_mqtt_ffi`) で同じ `ssl:connect` の検証設定を
+使う(自動テストは平文 fake broker のみで、TLS ハンドシェイクは未テスト)。
 
 ## NATS 認証情報 (#34)
 
@@ -71,6 +72,20 @@ NATS Source の受信 payload 上限は `[server].max_body_bytes` と server の
 NATS 接続プロセスは server の `max_payload` と `max_body_bytes` を超える `MSG` を
 バッファせず破棄する。
 
+## MQTT 認証情報 (#33)
+
+MQTT Adapter の認証は `username` + `password` / `password_env` のみをサポートする。
+username と password は両方必須で、inline と env 参照の併設、空値・空白のみ、`*_env` が
+指す変数の欠落は設定エラー。broker URL に `user:pass@` を埋め込む設定は拒否する(エラー
+文言に値を含めない)。秘密値は構造化ログ・エラー・metrics・`last_error` に出力せず、
+MQTT `CONNECT` の username/password にのみ載せる。Source 側で HTTP の HMAC / Bearer は
+使えない(設定エラー)。MQTT Destination にも HMAC / Bearer は付与しない。
+
+MQTT Source の受信 payload 上限は `[server].max_body_bytes`。接続プロセスは上限を超える
+PUBLISH フレームの payload をバッファせず読み捨てて拒否し(`413`)、接続は維持する。
+QoS 1 の PUBACK は永続化成功または恒久的な拒否の確定後にのみ返し、shutdown / storage
+障害 / panic 時は返さない。受信した QoS 2 PUBLISH はプロトコルエラーとして切断する。
+
 ## Payload 上限
 
 既定は 1 MiB。`Content-Length` が `[server].max_body_bytes` を超えると `413`。
@@ -80,4 +95,4 @@ mist 6 の `read_body` は `Content-Length` 無しを 0 とみなし chunked を
 
 ## 認証モデル
 
-Source 認証は Source ごとの設定による。`hmac_secret` / `hmac_secret_env` が無ければ HMAC は検証せず、`auth_bearer` / `auth_bearer_env` が無ければ Bearer は検証しない。両方設定した場合は両方の合格が必要（AND）。NATS Source / Destination は NATS の `CONNECT` 認証(token / user+password)を使い、HTTP の HMAC / Bearer とは排他。mTLS、IP allowlist は将来候補。
+Source 認証は Source ごとの設定による。`hmac_secret` / `hmac_secret_env` が無ければ HMAC は検証せず、`auth_bearer` / `auth_bearer_env` が無ければ Bearer は検証しない。両方設定した場合は両方の合格が必要（AND）。NATS Source / Destination は NATS の `CONNECT` 認証(token / user+password)を、MQTT Source / Destination は MQTT の `CONNECT` 認証(username / password)を使い、HTTP の HMAC / Bearer とは排他。mTLS、IP allowlist は将来候補。
