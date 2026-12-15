@@ -16,7 +16,9 @@ import gleam/result
 import gleam/string
 import vectum/accept
 import vectum/clock
-import vectum/config.{type Config, type Source, HttpSource, NatsSource}
+import vectum/config.{
+  type Config, type Source, HttpSource, MqttSource, NatsSource,
+}
 import vectum/config_store
 import vectum/id
 import vectum/ingest
@@ -143,7 +145,7 @@ fn decode_event(data: Dynamic) -> Result(Event, Nil) {
 fn source_broker(source: Source) -> String {
   case source.adapter {
     NatsSource(broker:, ..) -> broker
-    HttpSource -> ""
+    HttpSource | MqttSource(..) -> ""
   }
 }
 
@@ -257,6 +259,8 @@ fn process_message_admitted(
     Ok(source) ->
       case source.adapter {
         HttpSource ->
+          reject_without_registry(state, subject, 404, "unknown source")
+        MqttSource(..) ->
           reject_without_registry(state, subject, 404, "unknown source")
         NatsSource(queue_group:, ..) ->
           case registry.get_store_alive(), registry.get_metrics_alive() {
@@ -461,6 +465,7 @@ fn start_socket(state: State) -> State {
       }
     }
     HttpSource -> state
+    MqttSource(..) -> state
   }
 }
 

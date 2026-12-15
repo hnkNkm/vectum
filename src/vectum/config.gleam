@@ -62,6 +62,14 @@ pub type SourceAdapter {
     queue_group: Option(String),
     auth: NatsAuth,
   )
+  MqttSource(
+    broker: String,
+    topic: String,
+    qos: Int,
+    client_id: Option(String),
+    keepalive: Int,
+    auth: MqttAuth,
+  )
 }
 
 /// NATS の認証方式。秘密値はログ・エラーメッセージへ出さない。
@@ -69,6 +77,12 @@ pub type NatsAuth {
   NatsNoAuth
   NatsTokenAuth(token: String)
   NatsUserPassAuth(username: String, password: String)
+}
+
+/// MQTT の認証方式。user/password のみ(秘密値はログ・エラーへ出さない)。
+pub type MqttAuth {
+  MqttNoAuth
+  MqttUserPassAuth(username: String, password: String)
 }
 
 pub type Destination {
@@ -86,6 +100,17 @@ pub type Destination {
     subject: String,
     timeout_ms: Option(Int),
     auth: NatsAuth,
+  )
+  MqttDestination(
+    name: String,
+    broker: String,
+    topic: String,
+    qos: Int,
+    retain: Bool,
+    client_id: Option(String),
+    keepalive: Int,
+    timeout_ms: Option(Int),
+    auth: MqttAuth,
   )
 }
 
@@ -188,6 +213,7 @@ pub fn destination_name(destination: Destination) -> String {
   case destination {
     HttpDestination(name:, ..) -> name
     NatsDestination(name:, ..) -> name
+    MqttDestination(name:, ..) -> name
   }
 }
 
@@ -196,19 +222,35 @@ pub fn destination_timeout_ms(destination: Destination, default: Int) -> Int {
   case destination {
     HttpDestination(timeout_ms:, ..) -> option.unwrap(timeout_ms, default)
     NatsDestination(timeout_ms:, ..) -> option.unwrap(timeout_ms, default)
+    MqttDestination(timeout_ms:, ..) -> option.unwrap(timeout_ms, default)
   }
 }
 
 pub fn source_is_http(source: Source) -> Bool {
   case source.adapter {
     HttpSource -> True
-    NatsSource(..) -> False
+    NatsSource(..) | MqttSource(..) -> False
   }
 }
 
-/// 設定済みの NATS Source 一覧。Source adapter manager が利用する。
+/// 設定済みの NATS Source 一覧。NatsManager が利用する。
 pub fn nats_sources(config: Config) -> List(Source) {
-  list.filter(config.sources, fn(source) { !source_is_http(source) })
+  list.filter(config.sources, fn(source) {
+    case source.adapter {
+      NatsSource(..) -> True
+      _ -> False
+    }
+  })
+}
+
+/// 設定済みの MQTT Source 一覧。MqttManager が利用する。
+pub fn mqtt_sources(config: Config) -> List(Source) {
+  list.filter(config.sources, fn(source) {
+    case source.adapter {
+      MqttSource(..) -> True
+      _ -> False
+    }
+  })
 }
 
 /// Hot reload で変更できない設定の差分を返す。空なら reload 可能。
@@ -525,6 +567,29 @@ const nats_source_only_keys = [
   "password_env",
 ]
 
+const nats_source_specific_keys = [
+  "subject",
+  "queue_group",
+  "token",
+  "token_env",
+]
+
+const mqtt_source_only_keys = [
+  "topic",
+  "qos",
+  "retain",
+  "client_id",
+  "keepalive",
+]
+
+const mqtt_destination_only_keys = [
+  "topic",
+  "qos",
+  "retain",
+  "client_id",
+  "keepalive",
+]
+
 const http_source_only_keys = [
   "path",
   "type_from_header",
@@ -544,6 +609,8 @@ const nats_destination_only_keys = [
   "password",
   "password_env",
 ]
+
+const nats_destination_specific_keys = ["subject", "token", "token_env"]
 
 const http_destination_only_keys = [
   "url",
@@ -581,6 +648,7 @@ fn decode_source(
   case source_type {
     "http" -> decode_http_source(table, name, getenv)
     "nats" -> decode_nats_source(table, name, getenv)
+    "mqtt" -> decode_mqtt_source(table, name, getenv)
     other ->
       Error([
         "source " <> name <> " has unsupported adapter type: " <> other,
@@ -598,6 +666,12 @@ fn decode_http_source(
     nats_source_only_keys,
     "source " <> name,
     "is only valid for type = \"nats\"",
+  ))
+  use _ <- result.try(reject_present_keys(
+    table,
+    mqtt_source_only_keys,
+    "source " <> name,
+    "is only valid for type = \"mqtt\"",
   ))
   use path <- result.try(opt_string(table, ["path"], "/events/" <> name))
   use type_from_header <- result.try(
@@ -646,6 +720,12 @@ fn decode_nats_source(
     "source " <> name,
     "is not valid for type = \"nats\"",
   ))
+  use _ <- result.try(reject_present_keys(
+    table,
+    mqtt_source_only_keys,
+    "source " <> name,
+    "is not valid for type = \"nats\"",
+  ))
   use broker <- result.try(req_string(table, ["broker"]))
   use subject <- result.try(req_string(table, ["subject"]))
   use queue_group <- result.try(opt_string_opt(table, ["queue_group"]))
@@ -664,6 +744,77 @@ fn decode_nats_source(
     hmac_header: default_hmac_source_header,
     bearer_token: None,
   ))
+}
+
+fn decode_mqtt_source(
+  table: Dict(String, Toml),
+  name: String,
+  getenv: fn(String) -> Result(String, Nil),
+) -> Result(Source, List(String)) {
+  use _ <- result.try(reject_present_keys(
+    table,
+    http_source_only_keys,
+    "source " <> name,
+    "is not valid for type = \"mqtt\"",
+  ))
+  use _ <- result.try(reject_present_keys(
+    table,
+    nats_source_specific_keys,
+    "source " <> name,
+    "is not valid for type = \"mqtt\"",
+  ))
+  use broker <- result.try(req_string(table, ["broker"]))
+  use topic <- result.try(req_string(table, ["topic"]))
+  use qos <- result.try(opt_int(table, ["qos"], 0))
+  use client_id <- result.try(opt_string_opt(table, ["client_id"]))
+  use keepalive <- result.try(opt_int(table, ["keepalive"], 60))
+  use type_from_json <- result.try(opt_string_opt(table, ["type_from_json"]))
+  use type_fixed <- result.try(opt_string_opt(table, ["type_fixed"]))
+  use auth <- result.try(decode_mqtt_auth(table, name, "source", getenv))
+  Ok(Source(
+    name:,
+    adapter: MqttSource(broker:, topic:, qos:, client_id:, keepalive:, auth:),
+    // HTTP の受信パスは MQTT Source では使わない。
+    path: "",
+    type_from_header: None,
+    type_from_json:,
+    type_fixed:,
+    hmac_secret: None,
+    hmac_header: default_hmac_source_header,
+    bearer_token: None,
+  ))
+}
+
+/// MQTT credentials の解決。username + password / password_env。
+/// inline と env の併設・空値・env 欠落はエラー。値はエラー文言・ログへ出さない。
+fn decode_mqtt_auth(
+  table: Dict(String, Toml),
+  name: String,
+  kind: String,
+  getenv: fn(String) -> Result(String, Nil),
+) -> Result(MqttAuth, List(String)) {
+  use username <- result.try(opt_string_opt(table, ["username"]))
+  use password <- result.try(resolve_secret_pair(
+    table,
+    name,
+    kind,
+    "password",
+    "password_env",
+    getenv,
+  ))
+  let subject = kind <> " " <> name
+  case username, password {
+    Some(user), Some(pass) ->
+      case string.trim(user) {
+        "" -> Error([subject <> " has empty username"])
+        _ -> Ok(MqttUserPassAuth(user, pass))
+      }
+    Some(_), None ->
+      Error([subject <> " sets username without password/password_env"])
+    None, Some(_) ->
+      Error([subject <> " sets password/password_env without username"])
+    None, None -> Ok(MqttNoAuth)
+  }
 }
 
 /// NATS credentials の解決。token / token_env、username + password / password_env。
@@ -728,6 +879,7 @@ fn decode_destination(
   case dest_type {
     "http" -> decode_http_destination(table, name, getenv)
     "nats" -> decode_nats_destination(table, name, getenv)
+    "mqtt" -> decode_mqtt_destination(table, name, getenv)
     other ->
       Error([
         "destination " <> name <> " has unsupported adapter type: " <> other,
@@ -745,6 +897,12 @@ fn decode_http_destination(
     nats_destination_only_keys,
     "destination " <> name,
     "is only valid for type = \"nats\"",
+  ))
+  use _ <- result.try(reject_present_keys(
+    table,
+    mqtt_destination_only_keys,
+    "destination " <> name,
+    "is only valid for type = \"mqtt\"",
   ))
   use url <- result.try(req_string(table, ["url"]))
   use timeout_ms <- result.try(opt_int_opt(table, ["timeout_ms"]))
@@ -786,11 +944,55 @@ fn decode_nats_destination(
     "destination " <> name,
     "is not valid for type = \"nats\"",
   ))
+  use _ <- result.try(reject_present_keys(
+    table,
+    mqtt_destination_only_keys,
+    "destination " <> name,
+    "is not valid for type = \"nats\"",
+  ))
   use broker <- result.try(req_string(table, ["broker"]))
   use subject <- result.try(req_string(table, ["subject"]))
   use timeout_ms <- result.try(opt_int_opt(table, ["timeout_ms"]))
   use auth <- result.try(decode_nats_auth(table, name, "destination", getenv))
   Ok(NatsDestination(name:, broker:, subject:, timeout_ms:, auth:))
+}
+
+fn decode_mqtt_destination(
+  table: Dict(String, Toml),
+  name: String,
+  getenv: fn(String) -> Result(String, Nil),
+) -> Result(Destination, List(String)) {
+  use _ <- result.try(reject_present_keys(
+    table,
+    http_destination_only_keys,
+    "destination " <> name,
+    "is not valid for type = \"mqtt\"",
+  ))
+  use _ <- result.try(reject_present_keys(
+    table,
+    nats_destination_specific_keys,
+    "destination " <> name,
+    "is not valid for type = \"mqtt\"",
+  ))
+  use broker <- result.try(req_string(table, ["broker"]))
+  use topic <- result.try(req_string(table, ["topic"]))
+  use qos <- result.try(opt_int(table, ["qos"], 0))
+  use retain <- result.try(opt_bool(table, ["retain"], False))
+  use client_id <- result.try(opt_string_opt(table, ["client_id"]))
+  use keepalive <- result.try(opt_int(table, ["keepalive"], 60))
+  use timeout_ms <- result.try(opt_int_opt(table, ["timeout_ms"]))
+  use auth <- result.try(decode_mqtt_auth(table, name, "destination", getenv))
+  Ok(MqttDestination(
+    name:,
+    broker:,
+    topic:,
+    qos:,
+    retain:,
+    client_id:,
+    keepalive:,
+    timeout_ms:,
+    auth:,
+  ))
 }
 
 fn decode_routes(doc: Dict(String, Toml)) -> Result(List(Route), List(String)) {
@@ -1551,6 +1753,30 @@ fn validate_source(source: Source) -> List(String) {
         queue_errors,
       ])
     }
+    MqttSource(broker:, topic:, qos:, client_id:, keepalive:, ..) -> {
+      let label = "source " <> source.name
+      let type_errors = case source.type_from_json, source.type_fixed {
+        None, None -> [
+          label <> " must set type_from_json or type_fixed for type = \"mqtt\"",
+        ]
+        _, _ -> []
+      }
+      let broker_errors = validate_mqtt_broker(broker, label)
+      let topic_errors =
+        validate_mqtt_topic(topic, label <> " topic filter", True)
+      let qos_errors = validate_mqtt_qos(qos, label)
+      let keepalive_errors = validate_mqtt_keepalive(keepalive, label)
+      let client_id_errors = validate_mqtt_client_id(client_id, label)
+      list.flatten([
+        name_errors,
+        type_errors,
+        broker_errors,
+        topic_errors,
+        qos_errors,
+        keepalive_errors,
+        client_id_errors,
+      ])
+    }
   }
 }
 
@@ -1661,6 +1887,171 @@ fn validate_nats_subject(
             token_errors,
           )
         }
+      }
+  }
+}
+
+fn validate_mqtt_broker(broker: String, subject: String) -> List(String) {
+  case has_control_or_whitespace(broker) {
+    True -> [subject <> " broker URL must not contain whitespace"]
+    False ->
+      case uri.parse(broker) {
+        Error(_) -> [subject <> " has invalid broker URL"]
+        Ok(parsed) -> {
+          let scheme_errors = case parsed.scheme {
+            Some("mqtt") | Some("mqtts") -> []
+            Some(scheme) -> [
+              subject
+              <> " broker URL scheme must be mqtt or mqtts, got "
+              <> scheme,
+            ]
+            None -> [subject <> " has invalid broker URL"]
+          }
+          let userinfo_errors = case parsed.userinfo {
+            None -> []
+            Some(_) -> [
+              subject
+              <> " broker URL must not embed credentials; use username and password_env",
+            ]
+          }
+          let host_errors = case parsed.host {
+            Some(host) if host != "" -> []
+            _ -> [subject <> " broker URL must include a host"]
+          }
+          let port_errors = case parsed.port {
+            None -> []
+            Some(port) if port >= 1 && port <= 65_535 -> []
+            Some(_) -> [
+              subject <> " broker URL port must be between 1 and 65535",
+            ]
+          }
+          let rest_errors = case
+            parsed.path == "" || parsed.path == "/",
+            parsed.query,
+            parsed.fragment
+          {
+            True, None, None -> []
+            _, _, _ -> [
+              subject <> " broker URL must not include path, query, or fragment",
+            ]
+          }
+          list.flatten([
+            scheme_errors,
+            userinfo_errors,
+            host_errors,
+            port_errors,
+            rest_errors,
+          ])
+        }
+      }
+  }
+}
+
+/// MQTT topic filter / topic name 検証。`allow_wildcards = True` は購読用
+/// (`+` 単一 level、`#` 最終 level かつ level 全体)、False は publish 用。
+fn validate_mqtt_topic(
+  value: String,
+  subject: String,
+  allow_wildcards: Bool,
+) -> List(String) {
+  case value {
+    "" -> [subject <> " must not be empty"]
+    _ ->
+      case has_control_or_whitespace(value) {
+        True -> [
+          subject <> " must not contain whitespace or control characters",
+        ]
+        False ->
+          case string.byte_size(value) > 65_535 {
+            True -> [subject <> " must be at most 65535 bytes"]
+            False ->
+              case allow_wildcards {
+                False ->
+                  case
+                    string.contains(value, "+") || string.contains(value, "#")
+                  {
+                    True -> [subject <> " must be concrete (no wildcards)"]
+                    False -> []
+                  }
+                True -> {
+                  let levels = string.split(value, "/")
+                  let last = list.length(levels) - 1
+                  validate_mqtt_topic_levels(levels, subject, 0, last)
+                }
+              }
+          }
+      }
+  }
+}
+
+fn validate_mqtt_topic_levels(
+  levels: List(String),
+  subject: String,
+  index: Int,
+  last: Int,
+) -> List(String) {
+  case levels {
+    [] -> []
+    [level, ..rest] -> {
+      let errors = case level {
+        "#" ->
+          case index == last {
+            True -> []
+            False -> [subject <> " wildcard '#' must be the final level"]
+          }
+        "+" -> []
+        _ ->
+          case string.contains(level, "+") || string.contains(level, "#") {
+            True -> [
+              subject <> " wildcards '+' and '#' must occupy an entire level",
+            ]
+            False -> []
+          }
+      }
+      list.append(
+        errors,
+        validate_mqtt_topic_levels(rest, subject, index + 1, last),
+      )
+    }
+  }
+}
+
+fn validate_mqtt_qos(qos: Int, label: String) -> List(String) {
+  case qos {
+    0 | 1 -> []
+    2 -> [label <> " qos 2 is not supported (only qos 0 or 1)"]
+    _ -> [label <> " qos must be 0 or 1"]
+  }
+}
+
+fn validate_mqtt_keepalive(keepalive: Int, label: String) -> List(String) {
+  case keepalive >= 1 && keepalive <= 65_535 {
+    True -> []
+    False -> [label <> " keepalive must be between 1 and 65535 seconds"]
+  }
+}
+
+fn validate_mqtt_client_id(
+  client_id: Option(String),
+  label: String,
+) -> List(String) {
+  case client_id {
+    None -> []
+    Some(id) ->
+      case string.trim(id) {
+        "" -> [label <> " client_id must not be empty"]
+        _ ->
+          case string.byte_size(id) > 65_535 {
+            True -> [label <> " client_id must be at most 65535 bytes"]
+            False ->
+              case has_control_or_whitespace(id) {
+                True -> [
+                  label
+                  <> " client_id must not contain whitespace or control characters",
+                ]
+                False -> []
+              }
+          }
       }
   }
 }
@@ -1831,6 +2222,32 @@ fn validate_destination(destination: Destination) -> List(String) {
         validate_nats_subject(subject, label <> " subject", False)
       let timeout_errors = validate_timeout_ms(timeout_ms, label)
       list.flatten([broker_errors, subject_errors, timeout_errors])
+    }
+    MqttDestination(
+      name:,
+      broker:,
+      topic:,
+      qos:,
+      client_id:,
+      keepalive:,
+      timeout_ms:,
+      ..,
+    ) -> {
+      let label = "destination " <> name
+      let broker_errors = validate_mqtt_broker(broker, label)
+      let topic_errors = validate_mqtt_topic(topic, label <> " topic", False)
+      let qos_errors = validate_mqtt_qos(qos, label)
+      let keepalive_errors = validate_mqtt_keepalive(keepalive, label)
+      let client_id_errors = validate_mqtt_client_id(client_id, label)
+      let timeout_errors = validate_timeout_ms(timeout_ms, label)
+      list.flatten([
+        broker_errors,
+        topic_errors,
+        qos_errors,
+        keepalive_errors,
+        client_id_errors,
+        timeout_errors,
+      ])
     }
   }
 }
@@ -2062,6 +2479,10 @@ const source_keys = [
   "username",
   "password",
   "password_env",
+  "topic",
+  "qos",
+  "client_id",
+  "keepalive",
   "path",
   "type_from_header",
   "type_from_json",
@@ -2084,6 +2505,11 @@ const destination_keys = [
   "username",
   "password",
   "password_env",
+  "topic",
+  "qos",
+  "retain",
+  "client_id",
+  "keepalive",
   "timeout_ms",
   "hmac_header",
   "hmac_secret",

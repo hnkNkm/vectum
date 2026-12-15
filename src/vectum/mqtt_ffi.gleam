@@ -1,0 +1,56 @@
+//// MQTT 3.1.1 client FFI (`src/vectum_mqtt_ffi.erl`) の薄いラッパー。
+//// source_start は再接続・再購読を内部で行う接続プロセスを起動する。
+//// publish は 1 回の publish 用に接続し、QoS 1 は PUBACK、QoS 0 は
+//// PING/PONG 確認で完了して切断する。
+
+import gleam/erlang/process.{type Pid}
+import vectum/config.{type MqttAuth, MqttNoAuth, MqttUserPassAuth}
+
+@external(erlang, "vectum_mqtt_ffi", "source_start")
+pub fn source_start(
+  broker: String,
+  username: String,
+  password: String,
+  client_id: String,
+  topic: String,
+  qos: Int,
+  keepalive: Int,
+  max_bytes: Int,
+  owner: Pid,
+) -> Result(Pid, String)
+
+@external(erlang, "vectum_mqtt_ffi", "source_close")
+pub fn source_close(pid: Pid) -> Nil
+
+@external(erlang, "vectum_mqtt_ffi", "source_set_max_bytes")
+pub fn source_set_max_bytes(pid: Pid, max_bytes: Int) -> Nil
+
+@external(erlang, "vectum_mqtt_ffi", "source_is_alive")
+pub fn source_is_alive(pid: Pid) -> Bool
+
+@external(erlang, "vectum_mqtt_ffi", "source_ack")
+pub fn source_ack(pid: Pid, generation: Int, packet_id: Int) -> Nil
+
+@external(erlang, "vectum_mqtt_ffi", "notify_worker")
+pub fn notify_worker(pid: Pid, command: String) -> Nil
+
+@external(erlang, "vectum_mqtt_ffi", "publish")
+pub fn publish(
+  broker: String,
+  username: String,
+  password: String,
+  client_id: String,
+  topic: String,
+  payload: String,
+  qos: Int,
+  retain: Bool,
+  keepalive: Int,
+  timeout_ms: Int,
+) -> Result(Nil, String)
+
+pub fn auth_parts(auth: MqttAuth) -> #(String, String) {
+  case auth {
+    MqttNoAuth -> #("", "")
+    MqttUserPassAuth(username, password) -> #(username, password)
+  }
+}

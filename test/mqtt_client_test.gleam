@@ -1,0 +1,639 @@
+import gleam/erlang/process
+import gleam/int
+import gleam/list
+import gleam/string
+import vectum/mqtt_ffi
+
+@external(erlang, "mqtt_ffi", "start")
+fn server_start() -> Int
+
+@external(erlang, "mqtt_ffi", "start_on")
+fn server_start_on(port: Int) -> Int
+
+@external(erlang, "mqtt_ffi", "start_auth_error")
+fn server_start_auth_error() -> Int
+
+@external(erlang, "mqtt_ffi", "start_silent")
+fn server_start_silent() -> Int
+
+@external(erlang, "mqtt_ffi", "start_no_puback")
+fn server_start_no_puback() -> Int
+
+@external(erlang, "mqtt_ffi", "stop")
+fn server_stop(port: Int) -> Nil
+
+@external(erlang, "mqtt_ffi", "publish_qos")
+fn server_publish_qos(
+  port: Int,
+  topic: String,
+  payload: String,
+  qos: Int,
+  retain: Bool,
+) -> Nil
+
+@external(erlang, "mqtt_ffi", "publish_fragmented")
+fn server_publish_fragmented(
+  port: Int,
+  topic: String,
+  payload: String,
+  qos: Int,
+  retain: Bool,
+  split_at: Int,
+) -> Nil
+
+@external(erlang, "mqtt_ffi", "publish_coalesced")
+fn server_publish_coalesced(
+  port: Int,
+  topic1: String,
+  payload1: String,
+  topic2: String,
+  payload2: String,
+  qos: Int,
+  retain: Bool,
+) -> Nil
+
+@external(erlang, "mqtt_ffi", "send_raw")
+fn server_send_raw(port: Int, bin: BitArray) -> Nil
+
+@external(erlang, "mqtt_ffi", "drop_connections")
+fn server_drop_connections(port: Int) -> Nil
+
+@external(erlang, "mqtt_ffi", "connections")
+fn server_connections(port: Int) -> Int
+
+@external(erlang, "mqtt_ffi", "active_connections")
+fn server_active_connections(port: Int) -> Int
+
+@external(erlang, "mqtt_ffi", "connects")
+fn server_connects(port: Int) -> List(#(String, String, String, Int, Bool))
+
+@external(erlang, "mqtt_ffi", "subscribes")
+fn server_subscribes(port: Int) -> List(#(Int, String, Int))
+
+@external(erlang, "mqtt_ffi", "published")
+fn server_published(port: Int) -> List(#(String, String, Int, Bool, Int))
+
+@external(erlang, "mqtt_ffi", "pubacks")
+fn server_pubacks(port: Int) -> List(Int)
+
+@external(erlang, "mqtt_ffi", "clear_pubacks")
+fn server_clear_pubacks(port: Int) -> Nil
+
+@external(erlang, "mqtt_ffi", "pingreqs")
+fn server_pingreqs(port: Int) -> Int
+
+@external(erlang, "mqtt_test_ffi", "encode_rl_hex")
+fn encode_rl_hex(n: Int) -> String
+
+@external(erlang, "mqtt_test_ffi", "decode_rl_hex")
+fn decode_rl_hex(hex: String) -> #(String, Int, String)
+
+@external(erlang, "mqtt_test_ffi", "encode_publish_hex")
+fn encode_publish_hex(
+  topic: String,
+  payload: String,
+  qos: Int,
+  retain: Bool,
+  packet_id: Int,
+  dup: Bool,
+) -> String
+
+@external(erlang, "mqtt_test_ffi", "decode_packet_hex")
+fn decode_packet_hex(hex: String) -> #(String, Int, Int, String, String)
+
+@external(erlang, "mqtt_test_ffi", "hex_to_bin")
+fn hex_to_bin(hex: String) -> BitArray
+
+@external(erlang, "mqtt_test_ffi", "receive_event")
+fn receive_event_erlang(
+  wanted: String,
+  timeout_ms: Int,
+) -> #(String, String, String, Int, Int, Int, Int, Int)
+
+@external(erlang, "mqtt_test_ffi", "flush_events")
+fn flush_events() -> Nil
+
+fn broker(port: Int) -> String {
+  "mqtt://127.0.0.1:" <> int.to_string(port)
+}
+
+fn wait_until(cond: fn() -> Bool, timeout_ms: Int) -> Bool {
+  case cond() {
+    True -> True
+    False ->
+      case timeout_ms <= 0 {
+        True -> False
+        False -> {
+          process.sleep(25)
+          wait_until(cond, timeout_ms - 25)
+        }
+      }
+  }
+}
+
+pub fn packet_encoding_decoding_test() {
+  assert encode_rl_hex(0) == "00"
+  assert encode_rl_hex(127) == "7f"
+  assert encode_rl_hex(128) == "8001"
+  assert encode_rl_hex(16_383) == "ff7f"
+  assert encode_rl_hex(16_384) == "808001"
+  assert encode_rl_hex(2_097_151) == "ffff7f"
+  assert encode_rl_hex(268_435_455) == "ffffff7f"
+
+  assert decode_rl_hex("00") == #("ok", 0, "")
+  assert decode_rl_hex("7f") == #("ok", 127, "")
+  assert decode_rl_hex("8001ff") == #("ok", 128, "ff")
+  assert decode_rl_hex("808001aa") == #("ok", 16_384, "aa")
+  assert decode_rl_hex("80") == #("incomplete", 0, "")
+  assert decode_rl_hex("ffffffff") == #("malformed", 0, "")
+
+  let qos1_retain = encode_publish_hex("out/events", "hi", 1, True, 7, False)
+  assert qos1_retain
+    == "3310" <> "000a" <> "6f75742f6576656e7473" <> "0007" <> "6869"
+  assert encode_publish_hex("a", "x", 0, False, 0, False) == "300400016178"
+
+  // decode_packet: full frame, partial frame, coalesced frames, malformed.
+  let qos0 = encode_publish_hex("a", "x", 0, False, 0, False)
+  assert decode_packet_hex(qos1_retain)
+    == #("ok", 3, 3, "000a6f75742f6576656e747300076869", "")
+  assert decode_packet_hex(qos1_retain <> qos0)
+    == #("ok", 3, 3, "000a6f75742f6576656e747300076869", qos0)
+  assert decode_packet_hex("33") == #("more", 0, 0, "", "")
+  assert decode_packet_hex("3310000a6f") == #("more", 0, 0, "", "")
+  assert decode_packet_hex("30ffffffff") == #("error", 0, 0, "", "")
+}
+
+pub fn publish_qos0_confirms_via_ping_and_captures_test() {
+  let port = server_start()
+  let assert Ok(Nil) =
+    mqtt_ffi.publish(
+      broker(port),
+      "alice",
+      "secret-pass",
+      "",
+      "out/events",
+      "{\"ok\":true}",
+      0,
+      False,
+      60,
+      3000,
+    )
+  assert server_published(port)
+    == [#("out/events", "{\"ok\":true}", 0, False, 0)]
+  let assert [connect] = server_connects(port)
+  let #(client_id, username, password, keepalive, clean) = connect
+  assert string.starts_with(client_id, "vectum-dst-")
+  assert username == "alice"
+  assert password == "secret-pass"
+  assert keepalive == 60
+  assert clean
+  server_stop(port)
+}
+
+pub fn publish_qos1_waits_for_puback_and_honors_retain_test() {
+  let port = server_start()
+  let assert Ok(Nil) =
+    mqtt_ffi.publish(
+      broker(port),
+      "",
+      "",
+      "my-client",
+      "out/events",
+      "hi",
+      1,
+      True,
+      30,
+      3000,
+    )
+  assert server_published(port) == [#("out/events", "hi", 1, True, 1)]
+  let assert [#(client_id, username, password, keepalive, clean)] =
+    server_connects(port)
+  assert client_id == "my-client"
+  assert username == ""
+  assert password == ""
+  assert keepalive == 30
+  assert clean
+  assert wait_until(fn() { server_active_connections(port) == 0 }, 2000)
+  server_stop(port)
+}
+
+pub fn publish_connect_failure_timeout_and_no_puback_test() {
+  let dead_port = server_start()
+  server_stop(dead_port)
+  case
+    mqtt_ffi.publish(
+      broker(dead_port),
+      "alice",
+      "connect-secret",
+      "",
+      "out/events",
+      "{}",
+      0,
+      False,
+      60,
+      1000,
+    )
+  {
+    Error(reason) -> {
+      assert string.starts_with(reason, "connect: ")
+      assert !string.contains(reason, "connect-secret")
+    }
+    Ok(_) -> panic as "expected connect failure"
+  }
+
+  let silent_port = server_start_silent()
+  assert mqtt_ffi.publish(
+      broker(silent_port),
+      "",
+      "",
+      "",
+      "out/events",
+      "{}",
+      0,
+      False,
+      60,
+      150,
+    )
+    == Error("timeout")
+  server_stop(silent_port)
+
+  let no_ack_port = server_start_no_puback()
+  assert mqtt_ffi.publish(
+      broker(no_ack_port),
+      "",
+      "",
+      "",
+      "out/events",
+      "{}",
+      1,
+      False,
+      60,
+      200,
+    )
+    == Error("timeout")
+  assert mqtt_ffi.publish(
+      broker(no_ack_port),
+      "",
+      "",
+      "",
+      "out/events",
+      "{}",
+      0,
+      False,
+      60,
+      200,
+    )
+    == Error("timeout")
+  // no_puback broker に PUBLISH 自体は届いている。
+  assert list.length(server_published(no_ack_port)) == 2
+  server_stop(no_ack_port)
+}
+
+pub fn publish_auth_error_is_permanent_without_secret_test() {
+  let port = server_start_auth_error()
+  let result =
+    mqtt_ffi.publish(
+      broker(port),
+      "alice",
+      "auth-secret-password",
+      "",
+      "out/events",
+      "{}",
+      1,
+      False,
+      60,
+      1000,
+    )
+  server_stop(port)
+  case result {
+    Error(reason) -> {
+      assert string.starts_with(reason, "permanent: ")
+      assert string.contains(reason, "not authorized")
+      assert !string.contains(reason, "auth-secret-password")
+    }
+    Ok(_) -> panic as "expected permanent auth error"
+  }
+}
+
+pub fn source_connects_subscribes_and_acks_qos1_after_source_ack_test() {
+  flush_events()
+  let port = server_start()
+  let assert Ok(pid) =
+    mqtt_ffi.source_start(
+      broker(port),
+      "user1",
+      "pass1",
+      "",
+      "sensors/+/temp",
+      1,
+      30,
+      1024,
+      process.self(),
+    )
+  assert wait_until(
+    fn() {
+      server_active_connections(port) == 1
+      && server_subscribes(port) == [#(1, "sensors/+/temp", 1)]
+    },
+    3000,
+  )
+  let assert [#(client_id, username, password, keepalive, clean)] =
+    server_connects(port)
+  assert string.starts_with(client_id, "vectum-src-")
+  assert username == "user1"
+  assert password == "pass1"
+  assert keepalive == 30
+  assert clean
+
+  server_publish_qos(port, "sensors/room1/temp", "{\"v\":1}", 1, True)
+  let assert #("message", topic, payload, qos, retain_int, packet_id, size, gen) =
+    receive_event_erlang("message", 3000)
+  assert topic == "sensors/room1/temp"
+  assert payload == "{\"v\":1}"
+  assert qos == 1
+  assert retain_int == 1
+  assert packet_id == 1
+  assert size == string.byte_size(payload)
+  assert gen > 0
+  assert server_pubacks(port) == []
+
+  mqtt_ffi.source_ack(pid, gen, packet_id)
+  assert wait_until(fn() { server_pubacks(port) == [1] }, 2000)
+
+  // QoS 0 は ack 不要。
+  server_publish_qos(port, "sensors/room1/temp", "{}", 0, False)
+  let assert #("message", _t2, _p2, qos2, retain2, packet_id2, _s2, _g2) =
+    receive_event_erlang("message", 3000)
+  assert qos2 == 0
+  assert retain2 == 0
+  assert packet_id2 == 0
+  process.sleep(100)
+  assert server_pubacks(port) == [1]
+
+  // 世代が異なる ack は無視される。
+  server_publish_qos(port, "sensors/room1/temp", "{\"v\":2}", 1, False)
+  let assert #("message", _t3, _p3, _q3, _r3, packet_id3, _s3, gen3) =
+    receive_event_erlang("message", 3000)
+  assert packet_id3 == 2
+  assert gen3 == gen
+  mqtt_ffi.source_ack(pid, gen3 + 1, packet_id3)
+  process.sleep(120)
+  assert server_pubacks(port) == [1]
+  mqtt_ffi.source_ack(pid, gen3, packet_id3)
+  assert wait_until(fn() { server_pubacks(port) == [1, 2] }, 2000)
+
+  mqtt_ffi.source_close(pid)
+  assert wait_until(fn() { server_active_connections(port) == 0 }, 2000)
+  server_stop(port)
+}
+
+pub fn source_auth_failure_reports_permanent_and_reconnects_test() {
+  flush_events()
+  let port = server_start_auth_error()
+  let assert Ok(pid) =
+    mqtt_ffi.source_start(
+      broker(port),
+      "alice",
+      "source-secret",
+      "",
+      "sensors/#",
+      0,
+      30,
+      1024,
+      process.self(),
+    )
+  let assert #("reconnecting", reason, _a, _b, _c, _d, _e, _f) =
+    receive_event_erlang("reconnecting", 3000)
+  assert string.contains(reason, "permanent: ")
+  assert string.contains(reason, "not authorized")
+  assert !string.contains(reason, "source-secret")
+  mqtt_ffi.source_close(pid)
+  server_stop(port)
+}
+
+pub fn source_waits_for_broker_starts_later_and_resubscribes_after_drop_test() {
+  flush_events()
+  let port = server_start()
+  server_stop(port)
+  let assert Ok(pid) =
+    mqtt_ffi.source_start(
+      broker(port),
+      "",
+      "",
+      "late-client",
+      "sensors/#",
+      0,
+      30,
+      1024,
+      process.self(),
+    )
+  let assert #("reconnecting", reason, _a, _b, _c, _d, _e, _f) =
+    receive_event_erlang("reconnecting", 3000)
+  assert string.contains(reason, "connect:")
+  assert server_start_on(port) == port
+  assert wait_until(
+    fn() {
+      server_active_connections(port) == 1
+      && server_subscribes(port) == [#(1, "sensors/#", 0)]
+    },
+    4000,
+  )
+
+  let _ = server_drop_connections(port)
+  assert wait_until(
+    fn() {
+      server_connections(port) >= 2
+      && server_active_connections(port) == 1
+      && list.length(server_subscribes(port)) >= 2
+    },
+    4000,
+  )
+  server_publish_qos(port, "sensors/after", "{\"ok\":true}", 0, False)
+  let assert #("message", topic, payload, _qos, _retain, _pid, _size, _gen) =
+    receive_event_erlang("message", 3000)
+  assert topic == "sensors/after"
+  assert payload == "{\"ok\":true}"
+  mqtt_ffi.source_close(pid)
+  assert wait_until(fn() { server_active_connections(port) == 0 }, 2000)
+  server_stop(port)
+}
+
+pub fn source_keepalive_ping_test() {
+  flush_events()
+  let port = server_start()
+  let assert Ok(pid) =
+    mqtt_ffi.source_start(
+      broker(port),
+      "",
+      "",
+      "",
+      "sensors/#",
+      0,
+      1,
+      1024,
+      process.self(),
+    )
+  assert wait_until(fn() { server_active_connections(port) == 1 }, 3000)
+  assert wait_until(fn() { server_pingreqs(port) >= 1 }, 3000)
+  process.sleep(150)
+  assert server_active_connections(port) == 1
+  mqtt_ffi.source_close(pid)
+  assert wait_until(fn() { server_active_connections(port) == 0 }, 2000)
+  server_stop(port)
+}
+
+pub fn source_size_limit_discards_oversize_without_ack_then_resumes_test() {
+  flush_events()
+  let port = server_start()
+  let max_bytes = 8
+  let assert Ok(pid) =
+    mqtt_ffi.source_start(
+      broker(port),
+      "",
+      "",
+      "",
+      "sensors/#",
+      1,
+      30,
+      max_bytes,
+      process.self(),
+    )
+  assert wait_until(
+    fn() {
+      server_active_connections(port) == 1
+      && list.length(server_subscribes(port)) == 1
+    },
+    3000,
+  )
+  server_clear_pubacks(port)
+  let big = string.join(list.repeat("0123456789", 7000), "")
+  assert string.byte_size(big) == 70_000
+  server_publish_qos(port, "sensors/big", big, 1, False)
+  let assert #(
+    "message_too_large",
+    topic,
+    _payload,
+    qos,
+    _retain,
+    packet_id,
+    size,
+    gen,
+  ) = receive_event_erlang("message_too_large", 4000)
+  assert topic == "sensors/big"
+  assert qos == 1
+  assert packet_id == 1
+  assert size == 70_000
+  assert gen > 0
+  assert server_pubacks(port) == []
+  mqtt_ffi.source_ack(pid, gen, packet_id)
+  assert wait_until(fn() { server_pubacks(port) == [1] }, 2000)
+
+  server_publish_qos(port, "sensors/small", "{}", 0, False)
+  let assert #("message", topic2, payload2, qos2, _ret, _pid2, _size2, _gen2) =
+    receive_event_erlang("message", 3000)
+  assert topic2 == "sensors/small"
+  assert payload2 == "{}"
+  assert qos2 == 0
+  mqtt_ffi.source_close(pid)
+  assert wait_until(fn() { server_active_connections(port) == 0 }, 2000)
+  server_stop(port)
+}
+
+pub fn source_closes_connection_when_owner_dies_test() {
+  let port = server_start()
+  let ready = process.new_subject()
+  let owner =
+    process.spawn_unlinked(fn() {
+      let assert Ok(pid) =
+        mqtt_ffi.source_start(
+          broker(port),
+          "",
+          "",
+          "",
+          "sensors/#",
+          0,
+          30,
+          1024,
+          process.self(),
+        )
+      process.send(ready, pid)
+      process.sleep(60_000)
+      Nil
+    })
+  let assert Ok(source_pid) = process.receive(ready, 3000)
+  assert wait_until(fn() { server_active_connections(port) == 1 }, 3000)
+  process.kill(owner)
+  assert wait_until(
+    fn() {
+      !mqtt_ffi.source_is_alive(source_pid)
+      && server_active_connections(port) == 0
+    },
+    3000,
+  )
+  server_stop(port)
+}
+
+pub fn source_handles_fragmented_coalesced_frames_and_qos2_disconnect_test() {
+  flush_events()
+  let port = server_start()
+  let assert Ok(pid) =
+    mqtt_ffi.source_start(
+      broker(port),
+      "",
+      "",
+      "",
+      "sensors/#",
+      1,
+      30,
+      1024,
+      process.self(),
+    )
+  assert wait_until(
+    fn() {
+      server_active_connections(port) == 1
+      && list.length(server_subscribes(port)) == 1
+    },
+    3000,
+  )
+  server_publish_fragmented(port, "sensors/frag", "{\"n\":1}", 0, False, 7)
+  let assert #("message", t1, p1, _q1, _r1, _id1, _s1, _g1) =
+    receive_event_erlang("message", 3000)
+  assert t1 == "sensors/frag"
+  assert p1 == "{\"n\":1}"
+
+  server_publish_coalesced(
+    port,
+    "sensors/one",
+    "{\"n\":2}",
+    "sensors/two",
+    "{\"n\":3}",
+    0,
+    False,
+  )
+  let assert #("message", t2, p2, _q2, _r2, _id2, _s2, _g2) =
+    receive_event_erlang("message", 3000)
+  let assert #("message", t3, p3, _q3, _r3, _id3, _s3, _g3) =
+    receive_event_erlang("message", 3000)
+  assert t2 == "sensors/one"
+  assert p2 == "{\"n\":2}"
+  assert t3 == "sensors/two"
+  assert p3 == "{\"n\":3}"
+
+  // QoS 2 の PUBLISH は out of scope。プロトコルエラーで切断・再接続する。
+  let qos2_frame = encode_publish_hex("sensors/qos2", "{}", 2, False, 99, False)
+  server_send_raw(port, hex_to_bin(qos2_frame))
+  let assert #("error", reason, _a, _b, _c, _d, _e, _f) =
+    receive_event_erlang("error", 3000)
+  assert string.contains(reason, "QoS 2 is not supported")
+  assert wait_until(
+    fn() {
+      server_connections(port) >= 2
+      && server_active_connections(port) == 1
+      && list.length(server_subscribes(port)) >= 2
+    },
+    4000,
+  )
+  mqtt_ffi.source_close(pid)
+  assert wait_until(fn() { server_active_connections(port) == 0 }, 2000)
+  server_stop(port)
+}

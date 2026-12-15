@@ -5,11 +5,13 @@ import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import vectum/config.{
-  type Destination, type NatsAuth, HttpDestination, NatsDestination,
+  type Destination, type MqttAuth, type NatsAuth, HttpDestination,
+  MqttDestination, NatsDestination,
 }
 import vectum/event.{type Event}
 import vectum/hmac
 import vectum/log
+import vectum/mqtt_ffi
 import vectum/nats_ffi
 import vectum/retry.{type Policy}
 
@@ -44,6 +46,17 @@ pub type Outgoing {
     body: String,
     timeout_ms: Int,
   )
+  MqttOutgoing(
+    broker: String,
+    topic: String,
+    qos: Int,
+    retain: Bool,
+    client_id: Option(String),
+    keepalive: Int,
+    auth: MqttAuth,
+    body: String,
+    timeout_ms: Int,
+  )
 }
 
 pub type SendResult {
@@ -53,7 +66,7 @@ pub type SendResult {
   Status(status: Int, retry_after_ms: Option(Int))
   TimedOut
   ConnectFailed(String)
-  /// NATS publish が PONG で確認された。
+  /// NATS publish は PONG、MQTT publish は QoS1 の PUBACK / QoS0 の PINGRESP で確認された。
   Published
   /// 認証・権限など再試行で回復しないエラー(即 dead-letter)。
   PermanentFailure(String)
@@ -135,6 +148,28 @@ pub fn build_outgoing_body(
         body:,
         timeout_ms: option.unwrap(timeout_ms, default_timeout_ms),
       )
+    MqttDestination(
+      broker:,
+      topic:,
+      qos:,
+      retain:,
+      client_id:,
+      keepalive:,
+      timeout_ms:,
+      auth:,
+      ..,
+    ) ->
+      MqttOutgoing(
+        broker:,
+        topic:,
+        qos:,
+        retain:,
+        client_id:,
+        keepalive:,
+        auth:,
+        body:,
+        timeout_ms: option.unwrap(timeout_ms, default_timeout_ms),
+      )
   }
 }
 
@@ -184,6 +219,7 @@ pub fn send(outgoing: Outgoing) -> SendResult {
   case outgoing {
     HttpOutgoing(..) -> send_http(outgoing)
     NatsOutgoing(..) -> send_nats(outgoing)
+    MqttOutgoing(..) -> send_mqtt(outgoing)
   }
 }
 
@@ -205,6 +241,7 @@ pub fn send_http(outgoing: Outgoing) -> SendResult {
         }
       }
     NatsOutgoing(..) -> ConnectFailed("not an http outgoing")
+    MqttOutgoing(..) -> ConnectFailed("not an http outgoing")
   }
 }
 
@@ -250,6 +287,71 @@ pub fn send_nats(outgoing: Outgoing) -> SendResult {
       }
     }
     HttpOutgoing(..) -> ConnectFailed("not a nats outgoing")
+    MqttOutgoing(..) -> ConnectFailed("not a nats outgoing")
+  }
+}
+
+/// 1 回の publish ごとに接続し、CONNECT → PUBLISH の後に QoS 1 は PUBACK、
+/// QoS 0 は PING/PONG 確認で閉じる。connect/timeout/protocol エラーは retry
+/// 対象、認証・権限エラーは permanent として即 dead-letter にする。
+pub fn send_mqtt(outgoing: Outgoing) -> SendResult {
+  case outgoing {
+    MqttOutgoing(
+      broker:,
+      topic:,
+      qos:,
+      retain:,
+      client_id:,
+      keepalive:,
+      auth:,
+      body:,
+      timeout_ms:,
+    ) -> {
+      let #(username, password) = mqtt_ffi.auth_parts(auth)
+      let client = case client_id {
+        None -> ""
+        Some(id) -> id
+      }
+      case
+        mqtt_ffi.publish(
+          broker,
+          username,
+          password,
+          client,
+          topic,
+          body,
+          qos,
+          retain,
+          keepalive,
+          timeout_ms,
+        )
+      {
+        Ok(_) -> Published
+        Error("timeout") -> {
+          log.error([
+            #("msg", "mqtt_publish_failed"),
+            #("broker", broker),
+            #("topic", topic),
+            #("error", "timeout"),
+          ])
+          TimedOut
+        }
+        Error(reason) -> {
+          log.error([
+            #("msg", "mqtt_publish_failed"),
+            #("broker", broker),
+            #("topic", topic),
+            #("error", reason),
+          ])
+          case string.starts_with(reason, "permanent: ") {
+            True -> PermanentFailure("mqtt publish failed: " <> reason)
+            False -> ConnectFailed("mqtt publish failed: " <> reason)
+          }
+        }
+      }
+    }
+    HttpOutgoing(..) -> ConnectFailed("not an mqtt outgoing")
+    NatsOutgoing(..) -> ConnectFailed("not an mqtt outgoing")
   }
 }
 

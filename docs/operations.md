@@ -2,7 +2,7 @@
 
 ## 必須外部サービスはない
 
-v0.1 は Redis、PostgreSQL、Kafka、Kubernetes、Cloud Account を要求しない。NATS Adapter (#34) を設定した場合のみ、接続先の Core NATS Server が必要になる(未設定なら NATS なしで動作する)。
+v0.1 は Redis、PostgreSQL、Kafka、Kubernetes、Cloud Account を要求しない。NATS Adapter (#34) を設定した場合のみ接続先の Core NATS Server が、MQTT Adapter (#33) を設定した場合のみ接続先の MQTT Broker (Mosquitto / EMQX 等) が必要になる(未設定ならどちらも不要)。
 
 ## オフライン運用
 
@@ -213,6 +213,51 @@ LB や orchestrator は `/ready` を drain・再起動判定に使い、`/health
   (重複は Consumer が Envelope ID で冪等処理する)。NATS 障害中に sub がいないメッセージは
   broker に保持されないため、必要な場合は NATS 側の JetStream や別 Broker を併用する
 
+## MQTT Adapter の運用 (#33)
+
+`type = "mqtt"` の Source / Destination を設定すると外部 MQTT Broker と接続する。設定例は
+`examples/mqtt.toml`、スキーマは [configuration.md](./configuration.md)、配送意味論は
+[delivery.md](./delivery.md) を参照。
+
+- 対象は MQTT 3.1.1 の QoS 0/1 と `mqtt://` / `mqtts://`。MQTT 5、QoS 2、persistent
+  session、Will は使わない。QoS 2 は設定エラー、購読後に QoS 2 PUBLISH を受けた場合は
+  プロトコルエラーとして切断・再接続する
+- 認証は `username` + `password` / `password_env` を環境変数から渡す。broker URL に
+  credentials を埋め込む設定は拒否される。秘密値はログ・エラー・`last_error` に出力されない
+- MQTT source は broker 障害・切断時に capped backoff (500ms〜5000ms) で自動再接続し、
+  同じ topic filter を再購読する。keepalive 間隔 (既定 60 秒) で PINGREQ を送り、
+  PINGRESP が返らなければ再接続する。broker が起動する前から vectum を起動しておいても、
+  broker 起動後に接続・処理を開始する
+- broker 障害や MQTT worker の kill は HTTP Ingress / Dispatcher / Storage / NATS Adapter を
+  止めない。MqttManager が worker を再起動し、`/health`・`/ready`・`/metrics` と HTTP POST は
+  通常どおり応答する。MQTT 接続状態は `/ready` には含めない(readiness は受付・DB のみ)
+- SIGHUP hot reload で MQTT source を追加・削除・broker/topic/qos/credentials 変更すると、
+  MqttManager が 200ms 間隔の照合で worker を停止/再起動する。MQTT destination の変更は
+  次の dispatch 試行から適用される。broker に到達できない状態でも reload は成功し、
+  再接続は worker が継続する
+- SIGTERM / SIGINT では shutdown フラグを立てて新規 MQTT メッセージを受理せず
+  (QoS 1 は ack しない)、manager が worker に停止を通知して接続を閉じる。猶予超過時は
+  プロセス終了とともに切断される
+- QoS 1 source メッセージの PUBACK は永続化成功、または invalid JSON / missing type /
+  no route / transform 失敗 / oversize の恒久的な拒否の確定後に返す。shutdown 破棄、
+  storage 障害、panic 時は ack しない。QoS 0 は ack しない
+- payload 上限は `[server].max_body_bytes`。超過メッセージは payload をバッファせず
+  読み捨てて拒否し、adapter は生き続ける
+- Destination は 1 試行ごとに接続し、QoS 1 は PUBACK、QoS 0 は PING/PINGRESP を確認して
+  切断する。connect / timeout / protocol error は retry、CONNACK の認証・権限エラー
+  (return code 4/5) は即 dead-letter。`retain` は PUBLISH フラグへ反映するが、retained
+  message の保存・配信・削除は broker の仕様に従う
+- MQTT 3.1.1 の clean session で接続するため、切断中のメッセージを broker が保持することは
+  前提にしない。Vectum の配信保証は SQLite 永続化 + 再試行による at-least-once で、
+  QoS 1 の timeout / retry による重複は Consumer が Envelope ID で冪等処理する。
+  QoS 0 destination は broker 層で at-most-once。broker 側の永続化は前提にしない
+- 観測: `mqtt_worker_*` / `mqtt_connected` / `mqtt_disconnected` / `mqtt_reconnecting` /
+  `mqtt_error` / `mqtt_message_rejected` / `mqtt_message_dropped` / `mqtt_publish_failed`
+  ログと、共通の `events_received_total` / `events_rejected_total` / Delivery メトリクスを
+  使う。再接続待ちは最大 5 秒の backoff のため、障害中もログは最大でも約 5 秒間隔に抑えられる
+- `mqtts://` はシステム CA での `verify_peer` + ホスト名検証を行う。TLS ハンドシェイクの
+  自動統合テストはない(CI は平文 fake broker を使用)
+
 ## スケール境界
 
 正式サポートは単一ノード。巨大 Streaming Platform は目的にしない。次が主要件なら Kafka 等を推奨する。
@@ -226,4 +271,6 @@ LB や orchestrator は `/ready` を drain・再起動判定に使い、`/health
 - Distributed Log
 
 NATS Adapter は Core NATS の pub/sub を接続するだけで、JetStream の永続化・Ack・
-consumer group・offset 管理・範囲 replay は提供しない。
+consumer group・offset 管理・範囲 replay は提供しない。MQTT Adapter も MQTT 3.1.1 の
+pub/sub を接続するだけで、Broker の代替や retained message 管理、persistent session、
+QoS 2 は提供しない。

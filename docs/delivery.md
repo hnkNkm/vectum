@@ -10,7 +10,7 @@ url = "https://ci.internal/events"
 timeout_ms = 5000
 ```
 
-`type` は `http`(既定)または `nats` (#34)。
+`type` は `http`(既定)、`nats` (#34)、`mqtt` (#33)。
 
 ### HTTP Destination
 
@@ -55,6 +55,45 @@ subject は設定された concrete subject。HMAC / Bearer / HTTP ヘッダは�
   重複が起こり得るため Consumer は Envelope の `id` で冪等処理することを推奨
 - JetStream (永続化 / Ack / consumer group) は対象外
 
+### MQTT Destination (#33)
+
+```toml
+[[destinations]]
+name = "mqtt-out"
+type = "mqtt"
+broker = "mqtt://127.0.0.1:1883"
+topic = "vectum/events"
+qos = 1
+retain = false
+timeout_ms = 5000
+username = "vectum"
+password_env = "MQTT_PASSWORD"
+```
+
+1 回の配送試行ごとに接続 → `CONNECT` → `CONNACK` → `PUBLISH` →
+(QoS 1 は `PUBACK`、QoS 0 は `PINGREQ`/`PINGRESP`) 確認 → `DISCONNECT` → 切断を行う。
+送信 body は HTTP / NATS Destination と同じく「transform 済み payload snapshot があれば
+それ、無ければ Event Envelope JSON」。topic は設定された concrete topic、`retain`
+設定は PUBLISH の retain フラグへ反映する。HMAC / Bearer / HTTP ヘッダは付与しない
+(MQTT 認証は `username` + `password` / `password_env` を CONNECT に載せる)。
+
+- QoS 1 は `PUBACK`(packet id 一致)確認まで成功扱いにしない。QoS 0 は `PINGRESP`
+  確認後に成功扱い(`Published`)。ただし QoS 0 は broker 層で at-most-once であり、
+  確認後の broker 内部処理や subscriber への到達を保証しない
+- 接続失敗・タイムアウト・プロトコルエラーは retry 対象(`[delivery]` の backoff /
+  `max_attempts` に従う)
+- `CONNACK` の認証・権限エラー(return code 4 / 5)は permanent error として即
+  dead-letter にする。return code 1〜3 や接続断は retry 対象
+- timeout は Destination の `timeout_ms`、省略時は `[delivery].timeout_ms`
+- retry / `dead retry` は保存済み payload snapshot をそのまま再 publish する。QoS 1 の
+  timeout・接続断・再送は重複を起こし得る(at-least-once)。Consumer は Envelope の
+  `id` で冪等処理することを推奨する
+- `retain = true` の場合、Broker が retained message を保存・新規 subscriber へ配信する
+  かは接続先 Broker の仕様に従う。Vectum は retain フラグを付けるだけで、retained
+  message の削除・TTL・保持期間は管理しない(必要なら空 payload を retain で publish する
+  等、Broker の規則に従う)
+- MQTT 5、QoS 2、persistent session は対象外
+
 `timeout_ms` を省略すると `[delivery].timeout_ms`（既定 10000）を使う。
 
 ## Event Transformation と配送 (#35)
@@ -71,7 +110,7 @@ subject は設定された concrete subject。HMAC / Bearer / HTTP ヘッダは�
 ## Delivery 意味論
 
 - 保証は **at-least-once**。exactly-once は提供しない
-- HTTP Destination は `X-Event-Id`、NATS Destination は Envelope の `id` で
+- HTTP Destination は `X-Event-Id`、NATS / MQTT Destination は Envelope の `id` で
   Consumer が冪等に処理することを推奨する
 - タイムアウトしたリクエスト / publish は成功扱いにしない
 - HTTP は 2xx のみ成功。3xx はリダイレクトせず失敗
@@ -95,12 +134,12 @@ concurrency = 8
 | 条件 | 扱い |
 | --- | --- |
 | HTTP 2xx | success |
-| NATS PONG 確認 (`Published`) | success |
+| NATS PONG 確認 / MQTT PUBACK・PINGRESP 確認 (`Published`) | success |
 | HTTP 408 / 429 / 5xx | retry |
 | timeout / connection error | retry |
-| NATS timeout / 接続失敗 / protocol error | retry |
+| NATS / MQTT timeout・接続失敗・protocol error | retry |
 | その他 HTTP 4xx / 3xx | fail（dead letter へ） |
-| NATS 認証・権限エラー (`-ERR` permanent) | fail（即 dead letter へ） |
+| NATS 認証・権限エラー (`-ERR` permanent) / MQTT CONNACK 4・5 | fail（即 dead letter へ） |
 
 Backoff は exponential + equal jitter。上限は `max_backoff_ms`(既定 60s)。
 
@@ -128,7 +167,7 @@ pending → delivering → success
                    └→ dead_letter
 ```
 
-起動時は `delivering` を `pending` に戻す。加えて実行中も dispatcher が定期的に滞留 `delivering` を掃す(reaper)。`updated_at` が「実効タイムアウトの最大値 ×2(最低 10 秒)」より古い delivering は `pending` に戻り、自動的に再配送される。実効タイムアウトは HTTP / NATS の全 Destination の `timeout_ms`(未指定は `[delivery].timeout_ms`)の最大値を使う。ワーカーのクラッシュ等で失われた配送の検出手段。再開された数は `deliveries_reaped_total` メトリクスと `delivery_reaped` ログで観測できる。
+起動時は `delivering` を `pending` に戻す。加えて実行中も dispatcher が定期的に滞留 `delivering` を掃す(reaper)。`updated_at` が「実効タイムアウトの最大値 ×2(最低 10 秒)」より古い delivering は `pending` に戻り、自動的に再配送される。実効タイムアウトは HTTP / NATS / MQTT の全 Destination の `timeout_ms`(未指定は `[delivery].timeout_ms`)の最大値を使う。ワーカーのクラッシュ等で失われた配送の検出手段。再開された数は `deliveries_reaped_total` メトリクスと `delivery_reaped` ログで観測できる。
 
-HTTP と NATS の Destination は同じ Route に混在させて fan-out できる。配送試行は
-Destination 種別に応じて `delivery.send` が HTTP POST / NATS PUB を選ぶ。
+HTTP と NATS と MQTT の Destination は同じ Route に混在させて fan-out できる。配送試行は
+Destination 種別に応じて `delivery.send` が HTTP POST / NATS PUB / MQTT PUBLISH を選ぶ。

@@ -1,10 +1,13 @@
 import gleam/dict
+import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import vectum/bearer
-import vectum/config.{type Config, type Source, HttpSource, NatsSource}
+import vectum/config.{
+  type Config, type Source, HttpSource, MqttSource, NatsSource,
+}
 import vectum/event.{type Event, Event}
 import vectum/hmac
 import vectum/id
@@ -60,7 +63,7 @@ pub fn normalize_nats(
 ) -> Result(Accepted, Reject) {
   use source <- result.try(require_nats_source(config, source_name))
   use data <- result.try(parse_body(body))
-  use event_type <- result.try(extract_nats_event_type(source, data))
+  use event_type <- result.try(extract_adapter_event_type(source, data))
   let event =
     Event(
       id: event_id,
@@ -69,6 +72,33 @@ pub fn normalize_nats(
       timestamp:,
       data:,
       metadata: collect_nats_metadata(subject, reply, queue_group),
+    )
+  finish(config, event, True)
+}
+
+/// MQTT Source の受信正規化。JSON payload と `type_from_json` / `type_fixed`
+/// から Event を作り、metadata に mqtt.topic / mqtt.qos / mqtt.retain を入れる。
+pub fn normalize_mqtt(
+  config: Config,
+  source_name: String,
+  topic: String,
+  qos: Int,
+  retain: Bool,
+  body: String,
+  timestamp: String,
+  event_id: String,
+) -> Result(Accepted, Reject) {
+  use source <- result.try(require_mqtt_source(config, source_name))
+  use data <- result.try(parse_body(body))
+  use event_type <- result.try(extract_adapter_event_type(source, data))
+  let event =
+    Event(
+      id: event_id,
+      source: source.name,
+      event_type:,
+      timestamp:,
+      data:,
+      metadata: collect_mqtt_metadata(topic, qos, retain),
     )
   finish(config, event, True)
 }
@@ -115,6 +145,7 @@ fn require_http_source(config: Config, name: String) -> Result(Source, Reject) {
   case source.adapter {
     HttpSource -> Ok(source)
     NatsSource(..) -> Error(Reject(404, "unknown source"))
+    MqttSource(..) -> Error(Reject(404, "unknown source"))
   }
 }
 
@@ -123,10 +154,20 @@ fn require_nats_source(config: Config, name: String) -> Result(Source, Reject) {
   case source.adapter {
     NatsSource(..) -> Ok(source)
     HttpSource -> Error(Reject(404, "unknown source"))
+    MqttSource(..) -> Error(Reject(404, "unknown source"))
   }
 }
 
-fn extract_nats_event_type(
+fn require_mqtt_source(config: Config, name: String) -> Result(Source, Reject) {
+  use source <- result.try(require_source(config, name))
+  case source.adapter {
+    MqttSource(..) -> Ok(source)
+    HttpSource -> Error(Reject(404, "unknown source"))
+    NatsSource(..) -> Error(Reject(404, "unknown source"))
+  }
+}
+
+fn extract_adapter_event_type(
   source: Source,
   data: event.EventValue,
 ) -> Result(String, Reject) {
@@ -145,6 +186,21 @@ fn extract_nats_event_type(
   from_json
   |> result.or(from_fixed)
   |> result.replace_error(Reject(400, "missing event type"))
+}
+
+fn collect_mqtt_metadata(
+  topic: String,
+  qos: Int,
+  retain: Bool,
+) -> dict.Dict(String, String) {
+  dict.from_list([
+    #("mqtt.topic", topic),
+    #("mqtt.qos", int.to_string(qos)),
+    #("mqtt.retain", case retain {
+      True -> "true"
+      False -> "false"
+    }),
+  ])
 }
 
 fn collect_nats_metadata(

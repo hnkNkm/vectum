@@ -43,8 +43,18 @@
 - `nats_message_rejected` — NATS 受信メッセージ拒否(`source`, `subject`, `status`, `reason`。oversize は `size` も)。同じ拒否で `event_rejected` も出る(`events_rejected_total` は 1 回だけ加算)
 - `nats_message_dropped` — shutdown 中などで NATS メッセージを受理せず破棄(`source`, `subject`, `reason`)
 - `nats_publish_failed` — NATS Destination の publish 失敗(`broker`, `subject`, `error`)。認証情報は含まない
+- `mqtt_worker_started` / `mqtt_worker_stopped` — MqttManager による source worker の起動・停止(`source`, `broker` / `reason`)
+- `mqtt_worker_exited` / `mqtt_worker_restarting` — source worker の異常終了検知と backoff 再起動(`source`, `failures`, `delay_ms`)
+- `mqtt_connecting` — source worker が FFI 接続プロセスを起動(`source`, `broker`, `topic`)
+- `mqtt_connected` — MQTT 接続 + SUBSCRIBE + SUBACK に成功(`source`, `broker`)
+- `mqtt_disconnected` — MQTT 接続断・接続失敗(`source`, `broker`, `reason`)
+- `mqtt_reconnecting` — capped backoff で再接続待ち(`source`, `broker`, `reason`, `backoff_ms`)。backoff は最大 5 秒のため障害中もログは約 5 秒間隔
+- `mqtt_error` — MQTT 接続プロセスのエラー・処理 panic 等(`source`, `broker`, `reason`)
+- `mqtt_message_rejected` — MQTT 受信メッセージ拒否(`source`, `topic`, `status`, `reason`。oversize は `size` も)。同じ拒否で `event_rejected` も出る(`events_rejected_total` は 1 回だけ加算)
+- `mqtt_message_dropped` — shutdown 中などで MQTT メッセージを受理せず破棄(`source`, `topic`, `reason`)
+- `mqtt_publish_failed` — MQTT Destination の publish 失敗(`broker`, `topic`, `error`)。認証情報は含まない
 
-設定 reload の成否は上記ログで観測する(専用メトリクスは追加していない)。NATS Adapter も専用メトリクスは追加せず、`events_received_total` / `events_rejected_total` / 配送系カウンタを HTTP と同様に更新する。NATS credentials の値はどのログにも出力しない。
+設定 reload の成否は上記ログで観測する(専用メトリクスは追加していない)。NATS / MQTT Adapter も専用メトリクスは追加せず、`events_received_total` / `events_rejected_total` / 配送系カウンタを HTTP と同様に更新する。NATS / MQTT の credentials の値はどのログにも出力しない。
 
 ## メトリクス
 

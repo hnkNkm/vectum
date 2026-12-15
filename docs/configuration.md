@@ -30,14 +30,16 @@
 ### reload 可能な設定
 
 - `[[sources]]` 全体(名前、`type`、`path`、event type 抽出、HMAC / Bearer 認証、
-  NATS の broker / subject / queue_group / credentials)。
+  NATS の broker / subject / queue_group / credentials、MQTT の broker / topic /
+  qos / client_id / keepalive / credentials)。
   HTTP source の `path` 変更は listener を張り直さず、次のリクエストから適用される。
-  NATS source の追加・削除・設定変更は NatsManager が live snapshot を定期照合
-  (200ms 間隔)して worker を停止/再起動する。変更後は新しい broker/subject で
-  接続・再購読する。broker に接続できなくても reload 自体は成功し、worker が
-  capped backoff で再接続を続ける。
-- `[[destinations]]` 全体(HTTP の URL、NATS の broker / subject、`timeout_ms`、
-  credentials、HMAC / Bearer)。
+  NATS / MQTT source の追加・削除・設定変更はそれぞれ NatsManager / MqttManager が
+  live snapshot を定期照合(200ms 間隔)して worker を停止/再起動する。変更後は新しい
+  broker / subject / topic で接続・再購読する。broker に接続できなくても reload 自体は
+  成功し、worker が capped backoff で再接続を続ける。
+- `[[destinations]]` 全体(HTTP の URL、NATS の broker / subject、MQTT の broker /
+  topic / qos / retain / client_id / keepalive、`timeout_ms`、credentials、
+  HMAC / Bearer)。
 - `[[routes]]` 全体(filters / condition / `[routes.transform]` を含む)。
 - `[delivery]` 全体(`max_attempts` / backoff / `timeout_ms` / `jitter` /
   `concurrency`)。
@@ -62,11 +64,11 @@
   route の transform を変更しても再送・`dead retry` は受理時の body を送る。
 - route / source の変更は新しく受理する Event に適用する。既存の pending Delivery は
   受理時の destination 名を保持し、reload で再ルーティングしない。
-- Destination 設定(HTTP の URL / NATS の broker・subject / `timeout_ms` /
-  credentials / HMAC / Bearer)は、reload 後の tick で新たに dispatch される
-  試行から適用する。reload 時点で実行中の worker はその試行では同じ snapshot の
-  まま完了する。NATS destination も既存の pending/retry Delivery の
-  payload snapshot は維持し、新しい接続先へ再送する。
+- Destination 設定(HTTP の URL / NATS の broker・subject / MQTT の broker・topic・
+  qos・retain / `timeout_ms` / credentials / HMAC / Bearer)は、reload 後の tick で
+  新たに dispatch される試行から適用する。reload 時点で実行中の worker はその試行では
+  同じ snapshot のまま完了する。NATS / MQTT destination も既存の pending/retry
+  Delivery の payload snapshot は維持し、新しい接続先へ再送する。
 - Destination を削除しても、それを参照する既存 Delivery は消えない。
   dispatcher は既存の内部エラーと同じく `unknown destination <name>` として
   retry ポリシー(`max_attempts` / backoff / jitter)を適用し、上限到達で
@@ -198,8 +200,9 @@ type = "order.synced"
 ## NATS Source / Destination Adapter (#34)
 
 `[[sources]]` と `[[destinations]]` の `type` で Adapter を選ぶ。未指定は従来どおり
-`"http"`。指定できるのは `"http"` と `"nats"` で、それ以外は unsupported adapter
-type として設定エラーになる。例は `examples/nats.toml`。
+`"http"`。指定できるのは `"http"`・`"nats"`・`"mqtt"` で、それ以外は unsupported
+adapter type として設定エラーになる。NATS の例は `examples/nats.toml`、MQTT の例は
+`examples/mqtt.toml`。
 
 ### NATS Source
 
@@ -255,6 +258,76 @@ NATS destination では HTTP 専用の `url` / `hmac_*` / `auth_bearer*` は設�
 (NATS へ HMAC / Bearer は付与しない。認証は NATS の CONNECT で行う)。TLS (`tls://`) は
 システム CA ストアに対してサーバ証明書とホスト名を検証する。
 
+## MQTT Source / Destination Adapter (#33)
+
+MQTT Adapter は **MQTT 3.1.1** の QoS 0/1 を対象とし、外部 Broker (Mosquitto / EMQX 等)
+へ接続する Adapter であり、Vectum 自体は Broker を実装しない。MQTT 5、QoS 2、
+persistent session、Will は対象外。例は `examples/mqtt.toml`。
+
+### MQTT Source
+
+```toml
+[[sources]]
+name = "mqtt-sensors"
+type = "mqtt"
+broker = "mqtt://127.0.0.1:1883"
+topic = "sensors/+/telemetry"
+qos = 1
+client_id = "vectum-sensors"
+keepalive = 60
+type_from_json = "type"
+# 認証は環境変数参照を推奨
+username = "vectum"
+password_env = "MQTT_PASSWORD"
+```
+
+| フィールド | 説明 |
+| --- | --- |
+| `type` | `"mqtt"` |
+| `broker` | `mqtt://host:port` または `mqtts://host:port`。port 省略時はそれぞれ 1883 / 8883。ホスト必須。path/query/fragment、URL 内の credentials (`user:pass@`) は不可 |
+| `topic` | 購読 topic filter。wildcard は `+`(1 level 全体)と `#`(最終 level かつ level 全体)を許可。空・control/whitespace・混在 wildcard (`foo+` / `foo#`)・最終以外の `#` は不可。最大 65535 bytes |
+| `qos` | 任意。`0`(既定)または `1`。`2` は明示的に設定エラー、その他も不可 |
+| `client_id` | 任意。空・空白/制御文字・65535 bytes 超は不可。未指定時は接続ごとに一意な `vectum-src-*` を生成する。clean session で接続する |
+| `keepalive` | 任意。秒 (1〜65535、既定 60)。待機時に PINGREQ を送り、PINGRESP が返らなければ再接続する |
+| `type_from_json` / `type_fixed` | どちらか必須。HTTP の `type_from_header` は MQTT source では不可 |
+| `username` + `password` / `password_env` | 任意の User/Password 認証。username と password は両方必須。inline と env は併設不可、空・空白のみ不可、`*_env` の変数欠落はエラー。値はログ・エラーに出さない |
+
+MQTT source では HTTP 専用の `path` / `type_from_header` / `hmac_*` / `auth_bearer*` と、
+NATS 専用の `subject` / `queue_group` / `token` / `token_env` を指定すると設定エラーになる。
+MQTT 専用フィールドを `type = "http"` や `type = "nats"` の adapter に指定した場合も
+設定エラーになる。
+
+### MQTT Destination
+
+```toml
+[[destinations]]
+name = "mqtt-out"
+type = "mqtt"
+broker = "mqtt://127.0.0.1:1883"
+topic = "vectum/events"
+qos = 1
+retain = false
+timeout_ms = 5000
+username = "vectum"
+password_env = "MQTT_PASSWORD"
+```
+
+| フィールド | 説明 |
+| --- | --- |
+| `type` | `"mqtt"` |
+| `broker` | Source と同じ URL 規則。`mqtts://` はシステム CA でサーバ証明書とホスト名を検証する |
+| `topic` | publish 先。**concrete topic のみ**(`+` / `#` 禁止)。空・control/whitespace・混在 wildcard は不可。最大 65535 bytes |
+| `qos` | 任意。`0`(既定)または `1`。`2` は設定エラー |
+| `retain` | 任意 bool(既定 `false`)。PUBLISH の retain フラグへ反映。retained message の保存・配信は Broker の挙動に従う |
+| `client_id` | 任意。未指定時は publish ごとに一意な `vectum-dst-*` を生成。clean session |
+| `keepalive` | 任意。秒 (1〜65535、既定 60)。CONNECT に設定する |
+| `timeout_ms` | 任意。接続〜PUBACK(QoS 1)/PINGRESP(QoS 0) 確認までのタイムアウト。未指定は `[delivery].timeout_ms` |
+| credentials | Source と同じ `username` + `password` / `password_env` 規則 |
+
+MQTT destination では HTTP 専用の `url` / `hmac_*` / `auth_bearer*` と、NATS 専用の
+`subject` / `token` / `token_env` は設定エラーになる(MQTT へ HMAC / Bearer は付与しない。
+認証は MQTT の CONNECT で行う)。
+
 ## 認証（HMAC / Bearer Token）
 
 Source / Destination には認証用の秘密を設定できる。検証規則はすべて同じ:
@@ -299,15 +372,19 @@ auth_bearer_env = "NOTIFY_API_TOKEN"
 - NATS `broker` が `nats://` / `tls://` で、ホスト・port が有効、URL 内に credentials や path/query/fragment がないこと
 - NATS source の `subject` が wildcard 規則(`*` token、最終 `>` token)を満たし、NATS destination の `subject` が concrete であること
 - NATS source の `type_from_json` / `type_fixed` のいずれかが設定され、`queue_group` が有効であること
-- Adapter とフィールドの組み合わせが正しいこと(HTTP 専用 / NATS 専用フィールドの混在禁止、`type` は `http` か `nats`)
-- NATS credentials の併設・欠落・空値がなく、`*_env` が指す環境変数が存在すること(値はエラー・ログに出さない)
+- MQTT `broker` が `mqtt://` / `mqtts://` で、ホスト・port が有効、URL 内に credentials や path/query/fragment がないこと
+- MQTT source の `topic` が wildcard 規則(`+` は level 全体、`#` は最終 level かつ level 全体)を満たし、MQTT destination の `topic` が concrete であること
+- MQTT `qos` が `0` または `1` であること(QoS 2 は明示的にエラー)、`keepalive` が 1〜65535、`client_id` が非空・空白/制御文字なし・65535 bytes 以下であること
+- MQTT source の `type_from_json` / `type_fixed` のいずれかが設定されていること
+- Adapter とフィールドの組み合わせが正しいこと(HTTP / NATS / MQTT 専用フィールドの混在禁止、`type` は `http` / `nats` / `mqtt`)
+- NATS / MQTT credentials の併設・欠落・空値がなく、`*_env` が指す環境変数が存在すること(値はエラー・ログに出さない)
 - timeout / retry が正の値であること
 - `[retention]` の値が 0 以上の整数であること(負数はエラー)
 - `hmac_secret_env` が指す環境変数が存在する（validate / run 時）
 - `hmac_header` が空・空白でないこと（Source / Destination とも）
 - `auth_bearer` / `auth_bearer_env` の併設、空・空白のみの値、`auth_bearer_env` が指す環境変数の欠落は設定エラー（`hmac_secret` と同じ規則）。値が RFC 6750 `b64token` に反する（空白・タブ・CR/LF・制御文字など）場合も設定エラー
 - Destination で `hmac_header = "Authorization"`（大小文字無視）と Bearer Token を併用すると設定エラー（Authorization 重複防止）
-- Destination / Source `type` が `http` または `nats` であること
+- Destination / Source `type` が `http`・`nats`・`mqtt` のいずれかであること
 
 `vectum events replay` はルーティング評価に必要な `[storage] path`・source / destination 名・`[[routes]]` だけを読み、HMAC / Bearer secret と env 参照は検証しない(prune / dead 系と同じ)。
 

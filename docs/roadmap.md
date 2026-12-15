@@ -22,14 +22,15 @@
 - 宣言的 Event Transformation(`[routes.transform]`: rename / map / select / drop / set / event type mapping、#35)
 - Configuration Hot Reload(SIGHUP、#40)
 - NATS Source / Destination Adapter(Core NATS、#34)
+- MQTT Source / Destination Adapter(MQTT 3.1.1 QoS 0/1、#33)
 - Metrics
 
 充足の細部は [spec-compliance.md](./spec-compliance.md)。
 
 ## v0.2 候補
 
-- MQTT Adapter(共通 transport 基盤は NATS Adapter で整備済み)
 - より詳しい CLI 参照
+- MQTT Adapter の拡張候補(MQTT 5 / QoS 2 / persistent session)は未実装
 
 ## v0.3 候補
 
@@ -65,10 +66,17 @@ Core NATS Source / Destination Adapter を #34 で実装済み。NATS Server の
 - 複数 event type の mapping table
 - Adapter Layer での外部 Event Format 正規化
 
+## MQTT Adapter (#33)
+
+MQTT 3.1.1 Source / Destination Adapter を #33 で実装済み。Vectum 自体は MQTT Broker を実装せず、Mosquitto / EMQX 等の外部 Broker へ接続する Adapter。Source は topic filter (`+` / 最終 `#`) を購読し、JSON payload を HTTP / NATS と同じ Event Core へ正規化する。metadata に `mqtt.topic` / `mqtt.qos` / `mqtt.retain` を記録し、QoS 0/1、再接続・再購読、keepalive、設定 hot reload による worker 再構成、RootSupervisor からの障害隔離に対応する。Destination は 1 試行ごとに connect → CONNECT/CONNACK → PUBLISH → QoS 1 は PUBACK、QoS 0 は PING/PONG 確認で配送し、`retain` を反映する。認証は `username` + `password` / `password_env`、`mqtt://` と `mqtts://`(システム CA 検証)に対応する。
+
+対象は MQTT 3.1.1 の QoS 0/1 のみで、MQTT 5、QoS 2、persistent session、Will、Broker 側の永続化・Ack 保証は対象外。`mqtts://` の TLS ハンドシェイクは実装済みだが自動テストは平文 fake broker のみで行っている(未テスト)。耐久性が必要な場合は外部 Broker の永続化機能等を併用する。詳細は [configuration.md](./configuration.md) / [delivery.md](./delivery.md) / [ingress.md](./ingress.md) / [decisions.md](./decisions.md)。
+
 ## v0.1 対象外
 
 - Web UI
-- MQTT / SQS / Kafka / WebSocket(NATS は #34 で Core NATS として実装済み)
+- SQS / Kafka / WebSocket
 - クラスタ
 - exactly-once
 - NATS JetStream
+- MQTT 5 / QoS 2 / persistent session
