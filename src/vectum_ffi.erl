@@ -14,8 +14,11 @@
     accept_finished/0,
     active_accept_count/0,
     with_accept_guard/1,
-    install_shutdown_handler/1,
+    install_signal_handlers/2,
     run_guarded/2,
+    config_put/1,
+    config_get/0,
+    config_clear/0,
     registry_put_store/1,
     registry_get_store/0,
     registry_put_metrics/1,
@@ -140,13 +143,42 @@ vectum_worker_counter() ->
     end.
 
 %% 既定の erl_signal_handler(init:stop するだけ)を外し、
-%% graceful shutdown シーケンスへ委譲するハンドラに差し替える。
+%% SIGTERM / SIGINT は graceful shutdown シーケンスへ、SIGHUP は設定 reload へ
+%% 委譲するハンドラに差し替える。
 %% sigint は handle にできない環境があるため失敗を無視する。
-install_shutdown_handler(Fun) ->
+install_signal_handlers(ShutdownFun, ReloadFun) ->
     _ = gen_event:delete_handler(erl_signal_server, erl_signal_handler, []),
-    ok = gen_event:add_handler(erl_signal_server, vectum_signal_handler, [Fun]),
+    _ = gen_event:delete_handler(
+        erl_signal_server,
+        vectum_signal_handler,
+        []
+    ),
+    ok = gen_event:add_handler(
+        erl_signal_server,
+        vectum_signal_handler,
+        [ShutdownFun, ReloadFun]
+    ),
     _ = os:set_signal(sigterm, handle),
     _ = catch os:set_signal(sigint, handle),
+    _ = os:set_signal(sighup, handle),
+    nil.
+
+%% ------------------------------------------------------------------
+%% Live config (vectum/config_store.gleam)
+%% ------------------------------------------------------------------
+
+config_put(Value) ->
+    _ = persistent_term:put(vectum_live_config, Value),
+    nil.
+
+config_get() ->
+    case persistent_term:get(vectum_live_config, undefined) of
+        undefined -> {error, nil};
+        Value -> {ok, Value}
+    end.
+
+config_clear() ->
+    _ = persistent_term:erase(vectum_live_config),
     nil.
 
 %% ワーカー枠の解放を panic でも保証するためのガード(vectum/dispatcher.gleam)。

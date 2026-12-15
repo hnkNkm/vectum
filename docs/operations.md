@@ -129,6 +129,36 @@ events_days = 30
 保持期間の意味論は [persistence.md](./persistence.md)、設定の詳細は
 [configuration.md](./configuration.md)。
 
+## 設定の Hot Reload (#40)
+
+サーバーを再起動せずに設定を反映するには、起動中の vectum プロセスへ
+SIGHUP を送る。reload 先は起動時に解決した設定ファイル
+(`--config` > `VECTUM_CONFIG` > `./router.toml`)。
+
+```bash
+# 起動中のプロセスへ
+kill -HUP <vectum の PID>
+
+# コンテナの場合 (PID 1 で起動している想定)
+docker kill --signal=HUP <container>
+```
+
+- 新設定は完全に read / parse / validate されてから atomic に切り替わる。
+  invalid config、secret 環境変数の欠落、immutable 設定(`server.host` /
+  `server.port` / `storage.path`)の変更では旧設定を維持して処理を継続し、
+  `config_reload_failed` ログを出す。
+- 成功時は `config_reloaded` ログが出る。どちらも構造化 JSON の stdout ログで
+  確認できる。secret の値はログに出ない。
+- 失敗してもプロセスは旧設定で動き続ける。設定ファイルを修正して再度 SIGHUP を
+  送る。immutable 設定を変更する場合だけプロセスを再起動する。
+- reload 中も既存 Event / Delivery は維持される。削除した Destination を参照する
+  pending Delivery は `unknown destination` として retry ののち dead-letter に
+  なる。destination を戻してから `vectum dead retry <delivery-id>` で再配送できる。
+- 変更可能な項目と既存 Delivery の意味論は
+  [configuration.md](./configuration.md#configuration-hot-reload-40) を参照。
+- shutdown 開始後の SIGHUP は無視される。SIGTERM / SIGINT の graceful shutdown は
+  従来どおり。
+
 ## Graceful Shutdown
 
 SIGTERM / SIGINT を受けると次の順で停止する。

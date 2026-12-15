@@ -13,6 +13,7 @@ import mist.{type Connection, type ResponseData}
 import vectum/accept
 import vectum/clock
 import vectum/config.{type Config}
+import vectum/config_store
 import vectum/id
 import vectum/log
 import vectum/metrics.{type Metrics}
@@ -28,20 +29,28 @@ pub fn service(
   fn(req) { handle_connection(config, store, metrics, req) }
 }
 
-/// Supervisor 配下で使うサービス。registry から都度参照を読むため、
-/// actor の再起動で Subject が変わっても追従する。
-pub fn service_from_registry(
-  config: Config,
-) -> fn(Request(Connection)) -> Response(ResponseData) {
+/// Supervisor 配下で使うサービス。config は live snapshot、store / metrics は
+/// registry から毎リクエスト冒頭で 1 回ずつ読み出す。actor の再起動や設定
+/// hot reload が起きても、1 リクエスト内では同じスナップショットを使う。
+pub fn service_from_registry() -> fn(Request(Connection)) ->
+  Response(ResponseData) {
   fn(req) {
-    case registry.get_store_alive(), registry.get_metrics_alive() {
-      Ok(store), Ok(metrics) -> handle_connection(config, store, metrics, req)
-      _, _ ->
-        response.new(503)
-        |> response.set_header("content-type", "text/plain")
-        |> response.set_body(mist.Bytes(bytes_tree.from_string("starting\n")))
+    case
+      config_store.current(),
+      registry.get_store_alive(),
+      registry.get_metrics_alive()
+    {
+      Ok(config), Ok(store), Ok(metrics) ->
+        handle_connection(config, store, metrics, req)
+      _, _, _ -> starting()
     }
   }
+}
+
+fn starting() -> Response(ResponseData) {
+  response.new(503)
+  |> response.set_header("content-type", "text/plain")
+  |> response.set_body(mist.Bytes(bytes_tree.from_string("starting\n")))
 }
 
 pub fn handle_connection(

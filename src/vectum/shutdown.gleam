@@ -2,7 +2,7 @@
 ////
 //// - 受付停止フラグ(persistent_term):Ingress と dispatcher が参照する
 //// - 実行中配送ワーカー / in-flight POST 受付のカウンタ:終了時に完了を待つために使う
-//// - SIGTERM / SIGINT ハンドラのインストール
+//// - SIGTERM / SIGINT の graceful shutdown と SIGHUP の設定 reload ハンドラのインストール
 ////
 //// ワーカーが panic してカウンタを減らし忘れた場合でも、猶予時間で打ち切り
 //// になるため終了は止まらない。
@@ -60,9 +60,10 @@ pub fn init() -> Nil {
   Nil
 }
 
-/// SIGTERM / SIGINT を捕捉して `on_shutdown` を呼ぶハンドラをインストールする。
-@external(erlang, "vectum_ffi", "install_shutdown_handler")
-pub fn install_handler(on_shutdown: fn() -> Nil) -> Nil
+/// SIGTERM / SIGINT を捕捉して `on_shutdown` を、SIGHUP を捕捉して
+/// `on_reload` を呼ぶハンドラをインストールする。
+@external(erlang, "vectum_ffi", "install_signal_handlers")
+pub fn install_handler(on_shutdown: fn() -> Nil, on_reload: fn() -> Nil) -> Nil
 
 const default_grace_ms = 10_000
 

@@ -31,6 +31,10 @@
 - `invalid_shutdown_grace` — `VECTUM_SHUTDOWN_GRACE_MS` が不正
 - `shutdown_started` — graceful shutdown 開始
 - `shutdown_complete` — graceful shutdown 完了
+- `config_reloaded` — 設定 hot reload 成功(`config`: 設定パス、`sources` / `destinations` / `routes` / `warnings` 件数)。secret 値は含まない(#40)
+- `config_reload_failed` — 設定 hot reload 失敗(`config`: 設定パス、`reason`: `invalid_config` / `immutable_change`、`error`)。旧設定を維持し、secret 値は含まない(#40)
+
+設定 reload の成否は上記ログで観測する(専用メトリクスは追加していない)。
 
 ## メトリクス
 

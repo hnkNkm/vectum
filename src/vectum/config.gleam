@@ -163,6 +163,44 @@ pub fn destination_name(destination: Destination) -> String {
   name
 }
 
+/// Hot reload で変更できない設定の差分を返す。空なら reload 可能。
+/// listener を張り直す必要がある `server.host` / `server.port` と、
+/// DB を開き直す必要がある `storage.path` は immutable。
+/// `server.max_body_bytes` はリクエスト単位で読むため reload 可能。
+pub fn immutable_changes(previous: Config, next: Config) -> List(String) {
+  let host_changes = case previous.server.host == next.server.host {
+    True -> []
+    False -> [
+      "server.host cannot be changed by hot reload (current: "
+      <> previous.server.host
+      <> ", new: "
+      <> next.server.host
+      <> ")",
+    ]
+  }
+  let port_changes = case previous.server.port == next.server.port {
+    True -> []
+    False -> [
+      "server.port cannot be changed by hot reload (current: "
+      <> int.to_string(previous.server.port)
+      <> ", new: "
+      <> int.to_string(next.server.port)
+      <> ")",
+    ]
+  }
+  let storage_changes = case previous.storage.path == next.storage.path {
+    True -> []
+    False -> [
+      "storage.path cannot be changed by hot reload (current: "
+      <> previous.storage.path
+      <> ", new: "
+      <> next.storage.path
+      <> ")",
+    ]
+  }
+  list.flatten([host_changes, port_changes, storage_changes])
+}
+
 fn decode_config(
   doc: Dict(String, Toml),
   getenv: fn(String) -> Result(String, Nil),

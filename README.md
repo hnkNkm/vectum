@@ -23,6 +23,7 @@ Amazon EventBridge の完全互換実装ではありません。Kafka / RabbitMQ
 - SQLite 永続化 (外部 DB 不要)
 - HMAC / Bearer Token 認証（Source の受信検証 / Destination への付与。併用時は AND）
 - 自動 retention / 手動 prune (`vectum prune`、#30)
+- SIGHUP による設定 Hot Reload(#40)
 - Prometheus 互換メトリクス
 - TOML 設定と CLI
 - オフライン / 閉域網で運用可能
@@ -139,6 +140,8 @@ events_days = 30
 ```
 
 起動時に設定全体を検証し、不正があればプロセスを終了します。
+
+サーバー稼働中は SIGHUP で起動時の設定ファイルを再読み込みできます(#40)。新しい設定を完全に検証してから atomic に切り替え、不正な設定や変更不可設定(`server.host` / `server.port` / `storage.path`)の変更では旧設定を維持します。詳細は [docs/configuration.md](./docs/configuration.md) / [docs/operations.md](./docs/operations.md) を参照してください。
 
 > Source の `path` で受信パスを指定できます(未指定時は `/events/<name>`)。
 
