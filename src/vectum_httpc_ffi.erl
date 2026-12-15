@@ -1,5 +1,5 @@
 -module(vectum_httpc_ffi).
--export([post/5]).
+-export([post/5, tls_options/1]).
 
 %% One-shot HTTP POST via inets httpc for vectum/delivery.gleam.
 %%
@@ -160,20 +160,28 @@ is_all_digits_loop(_) ->
 
 %% https のみ SSL アプリを起動し、検証オプションを明示する。http の場合は
 %% ssl オプションを渡さない(ssl アプリの起動も不要)。
+%% URI スキームは大小文字を区別しないため、HTTPS:// も lowercase して照合する。
+tls_options(Url) when is_binary(Url) ->
+    tls_options(unicode:characters_to_list(Url));
 tls_options(UrlList) ->
     case uri_string:parse(UrlList) of
-        #{scheme := "https"} ->
-            ok = ensure_started(ssl),
-            [
-                {ssl, [
-                    {verify, verify_peer},
-                    {cacerts, public_key:cacerts_get()},
-                    {depth, 3},
-                    {customize_hostname_check, [
-                        {match_fun, public_key:pkix_verify_hostname_match_fun(https)}
-                    ]}
-                ]}
-            ];
+        #{scheme := Scheme} ->
+            case string:lowercase(unicode:characters_to_list(Scheme)) of
+                "https" ->
+                    ok = ensure_started(ssl),
+                    [
+                        {ssl, [
+                            {verify, verify_peer},
+                            {cacerts, public_key:cacerts_get()},
+                            {depth, 3},
+                            {customize_hostname_check, [
+                                {match_fun, public_key:pkix_verify_hostname_match_fun(https)}
+                            ]}
+                        ]}
+                    ];
+                _ ->
+                    []
+            end;
         _ ->
             []
     end.

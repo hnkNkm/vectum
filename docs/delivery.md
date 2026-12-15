@@ -15,6 +15,7 @@ v0.1 の `type` は `http` のみ。配送は `POST`。
 付与するヘッダ:
 
 - `Content-Type: application/json`
+- `User-Agent: vectum/0.1.0`
 - `X-Event-Id`
 - `Idempotency-Key`（Event ID と同じ値）
 - Destination に HMAC がある場合は `hmac_header`（既定 `X-Vectum-Signature`）

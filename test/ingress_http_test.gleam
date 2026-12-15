@@ -22,7 +22,6 @@ fn send_raw(port: Int, packet: BitArray) -> BitArray
 const toml = "
 [server]
 host = \"127.0.0.1\"
-port = 18771
 max_body_bytes = 32
 
 [storage]
@@ -123,7 +122,6 @@ fn content_length_packet_to(path: String, body: String) -> BitArray {
 const custom_toml = "
 [server]
 host = \"127.0.0.1\"
-port = 18780
 max_body_bytes = 1024
 
 [storage]

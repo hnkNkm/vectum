@@ -1,4 +1,5 @@
 import gleam/dict
+import gleam/dynamic.{type Dynamic}
 import gleam/erlang/process
 import gleam/int
 import gleam/list
@@ -40,6 +41,7 @@ pub fn outgoing_includes_idempotency_headers_test() {
   assert list.key_find(outgoing.headers, "idempotency-key") == Ok("evt")
   assert list.key_find(outgoing.headers, "content-type")
     == Ok("application/json")
+  assert list.key_find(outgoing.headers, "user-agent") == Ok("vectum/0.1.0")
   let assert Ok(_) = list.key_find(outgoing.headers, "x-vectum-signature")
 }
 
@@ -346,7 +348,7 @@ fn tls_server_stop(port: Int) -> Nil
 @external(erlang, "tls_ffi", "control_get")
 fn tls_control_get(port: Int) -> Int
 
-/// F2: https 配送は自己署名証明書のサーバを拒否する (verify_peer +
+/// F1: https 配送は自己署名証明書のサーバを拒否する (verify_peer +
 /// システム CA ストア)。TLS ハンドシェイクが届かないためサーバ側の
 /// HTTP リクエスト数は 0 のまま。
 pub fn https_rejects_self_signed_cert_test() {
@@ -372,7 +374,7 @@ pub fn https_rejects_self_signed_cert_test() {
   let assert 0 = count
 }
 
-/// F2 control: 検証を無効化した (verify_none) リクエストは同じ自己署名
+/// F1 control: 検証を無効化した (verify_none) リクエストは同じ自己署名
 /// サーバに届く。テストサーバ自体は健全で、拒否が証明書検証によるもの
 /// だと確認する。
 pub fn https_self_signed_server_reachable_without_verification_test() {
@@ -380,4 +382,16 @@ pub fn https_self_signed_server_reachable_without_verification_test() {
   let assert 200 = tls_control_get(port)
   let assert 1 = tls_server_count(port)
   tls_server_stop(port)
+}
+
+@external(erlang, "vectum_httpc_ffi", "tls_options")
+fn httpc_tls_options(url: String) -> List(Dynamic)
+
+/// F1 follow-up: URL スキームの大小文字に関わらず https なら明示 TLS オプションを
+/// 適用する。スキームが小文字の "https" でないと http 扱いでオプションが
+/// 空になっていた回帰を検出する。
+pub fn tls_options_applied_for_uppercase_https_scheme_test() {
+  let assert [_] = httpc_tls_options("https://example.com/events")
+  let assert [_] = httpc_tls_options("HTTPS://example.com/events")
+  assert httpc_tls_options("http://example.com/events") == []
 }

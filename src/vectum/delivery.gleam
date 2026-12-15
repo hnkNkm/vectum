@@ -61,6 +61,7 @@ pub fn build_outgoing(
   let timeout = option.unwrap(timeout_ms, default_timeout_ms)
   let headers = [
     #("content-type", "application/json"),
+    #("user-agent", "vectum/0.1.0"),
     #("x-event-id", event.id),
     #("idempotency-key", event.id),
   ]

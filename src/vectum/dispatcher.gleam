@@ -144,13 +144,13 @@ pub fn tick(
           |> result.map(fn(due) {
             list.each(due, fn(item) {
               // spawn_unlinked: Dispatcher が死んでもワーカーは殺さない。
-              // 枠予約(worker_started)は spawn 後にワーカー自身の先頭で
-              // 行う。tick 内で予約してから spawn する方式だと、その間に
-              // Dispatcher が死んだ場合に予約が永久に漏れる(F5)。
-              // spawn 失敗時は予約自体が未発生なので漏れない。
-              // 次の tick は 200ms 後なので、予約は必ず先に確定している。
-              process.spawn_unlinked(fn() {
+              // spawn 前に pending 予約を立て、ワーカー先頭で worker_started()
+              // に引き継ぐ(F5)。この間は shutdown.wait_for_drain が
+              // pending_spawns を見て待つため、claim 済み Delivery を
+              // 取り残したまま halt しない。spawn 失敗時は FFI が予約を解放する。
+              shutdown.spawn_pending_worker(fn() {
                 shutdown.worker_started()
+                shutdown.spawn_pending_finished()
                 let completed =
                   run_guarded(
                     fn() {

@@ -284,6 +284,89 @@ pub fn file_db_uses_wal_mode_test() {
   remove_db(path)
 }
 
+/// F3: migrate は接続に synchronous = full (2) を設定する。
+pub fn sqlite_synchronous_full_is_set_test() {
+  use conn <- with_db
+  let assert Ok(rows) =
+    sqlight.query("pragma synchronous", on: conn, with: [], expecting: {
+      use mode <- decode.field(0, decode.int)
+      decode.success(mode)
+    })
+  assert rows == [2]
+}
+
+@external(erlang, "fs_ffi", "chmod")
+fn chmod(path: String, mode: Int) -> Result(Nil, String)
+
+/// #82: 読み取り専用接続は SELECT でき、書き込みは SQLite が拒否する。
+pub fn readonly_connection_rejects_writes_test() {
+  let path = "tmp/vectum-readonly-mode-test.db"
+  let _ = simplifile.create_directory("tmp")
+  remove_db(path)
+  let assert Ok(conn) = storage.connect(path)
+  let assert Ok(_) = storage.migrate(conn)
+  let ev = sample_event("evt-ro")
+  let assert Ok([_]) = storage.accept(conn, ev, ["ci"], 1000, ["ro-1"])
+  let assert Ok(_) = sqlight.close(conn)
+
+  let assert Ok(ro) = storage.connect_readonly(path)
+  let assert Ok(events) = storage.list_events(ro, None, None, 10)
+  assert list.map(events, fn(e) { e.id }) == ["evt-ro"]
+  let assert Error(_) =
+    storage.accept(ro, sample_event("evt-ro-write"), ["ci"], 2000, ["ro-2"])
+  let assert Ok(_) = sqlight.close(ro)
+  remove_db(path)
+}
+
+/// #82: DB (444) とディレクトリ (555) が読み取り専用でも ops クエリが動く。
+/// migrate を実行しない read-only store は書込み権限を要求しない。
+pub fn readonly_store_works_with_readonly_directory_test() {
+  let dir = "tmp/vectum-readonly-dir-test"
+  let path = dir <> "/router.db"
+  let _ = simplifile.create_directory("tmp")
+  let _ = chmod(dir, 493)
+  let _ =
+    simplifile.delete_all([
+      path,
+      path <> "-wal",
+      path <> "-shm",
+      path <> "-journal",
+    ])
+  let _ = simplifile.delete(dir)
+  let assert Ok(_) = simplifile.create_directory_all(dir)
+  remove_db(path)
+
+  let assert Ok(conn) = storage.connect(path)
+  let assert Ok(_) = storage.migrate(conn)
+  let ev = sample_event("evt-ro-dir")
+  let assert Ok([_]) = storage.accept(conn, ev, ["ci"], 1000, ["rod-1"])
+  let assert Ok(_) = sqlight.exec("pragma wal_checkpoint(truncate)", conn)
+  let assert Ok(_) = sqlight.close(conn)
+  // checkpoint 済みで sidecar 無しの WAL DB 本体だけでも immutable フォールバックで読めること。
+  let _ = simplifile.delete(path <> "-wal")
+  let _ = simplifile.delete(path <> "-shm")
+  let _ = simplifile.delete(path <> "-journal")
+
+  let assert Ok(_) = chmod(path, 292)
+  let assert Ok(_) = chmod(dir, 365)
+  let assert Ok(store) = storage.start_readonly(path)
+  let assert Ok(events) = storage.call_list_events(store, None, None, 10)
+  assert list.map(events, fn(e) { e.id }) == ["evt-ro-dir"]
+  let assert Ok(deliveries) =
+    storage.call_list_deliveries(store, None, None, 10)
+  assert list.length(deliveries) == 1
+  let assert Ok(_) = storage.call_status_snapshot(store)
+  let assert Error(_) =
+    storage.call_accept(store, sample_event("evt-ro-dir-write"), ["ci"], 2000, [
+      "rod-2",
+    ])
+
+  let assert Ok(_) = chmod(dir, 493)
+  let assert Ok(_) = chmod(path, 420)
+  remove_db(path)
+  let _ = simplifile.delete(dir)
+}
+
 /// #68a: crash-recovery の耐久性。close した tmp ファイルを
 /// open_and_recover で開き直し、get/claim が通ること。
 /// (既存 tmp test は開きっぱなしの接続の再利用のみで close→再 open しない)

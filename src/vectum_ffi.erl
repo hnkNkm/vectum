@@ -6,6 +6,10 @@
     worker_started/0,
     worker_finished/0,
     active_worker_count/0,
+    spawn_pending_worker/1,
+    spawn_pending_started/0,
+    spawn_pending_finished/0,
+    pending_spawn_count/0,
     accept_started/0,
     accept_finished/0,
     active_accept_count/0,
@@ -58,6 +62,41 @@ worker_finished() ->
 
 active_worker_count() ->
     atomics:get(vectum_worker_counter(), 1).
+
+%% F5: worker_started() までの間を shutdown が 0 worker と誤認しないための
+%% 予約カウンタ。spawn_pending_worker/1 が加算し、ワーカー自身が
+%% worker_started() 後に spawn_pending_finished() で減算する。
+spawn_pending_worker(Fun) when is_function(Fun, 0) ->
+    spawn_pending_started(),
+    try
+        _ = erlang:spawn(Fun),
+        nil
+    catch
+        Class:Reason:Stack ->
+            spawn_pending_finished(),
+            erlang:raise(Class, Reason, Stack)
+    end.
+
+spawn_pending_started() ->
+    atomics:add(vectum_pending_spawns_counter(), 1, 1),
+    nil.
+
+spawn_pending_finished() ->
+    atomics:add(vectum_pending_spawns_counter(), 1, -1),
+    nil.
+
+pending_spawn_count() ->
+    atomics:get(vectum_pending_spawns_counter(), 1).
+
+vectum_pending_spawns_counter() ->
+    case persistent_term:get(vectum_pending_spawns, undefined) of
+        undefined ->
+            Ref = atomics:new(1, [{signed, true}]),
+            _ = persistent_term:put(vectum_pending_spawns, Ref),
+            Ref;
+        Ref ->
+            Ref
+    end.
 
 active_accept_count() ->
     atomics:get(vectum_accept_counter(), 1).
