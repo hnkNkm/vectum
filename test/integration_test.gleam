@@ -286,16 +286,17 @@ pub fn bearer_token_does_not_leak_into_last_error_or_logs_test() {
         store,
         metrics,
         fn(outgoing) {
-          assert list.key_find(outgoing.headers, "authorization")
+          let assert delivery.HttpOutgoing(url:, headers:, body:, ..) = outgoing
+          assert list.key_find(headers, "authorization")
             == Ok("Bearer " <> bearer_dest_token)
           let leaked =
-            list.filter(outgoing.headers, fn(pair) {
+            list.filter(headers, fn(pair) {
               pair.0 != "authorization"
               && string.contains(pair.1, bearer_dest_token)
             })
           assert leaked == []
-          assert !string.contains(outgoing.body, bearer_dest_token)
-          assert !string.contains(outgoing.url, bearer_dest_token)
+          assert !string.contains(body, bearer_dest_token)
+          assert !string.contains(url, bearer_dest_token)
           delivery.Status(400, None)
         },
         claimed,

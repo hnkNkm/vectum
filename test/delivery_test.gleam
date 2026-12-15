@@ -36,14 +36,14 @@ pub fn outgoing_includes_idempotency_headers_test() {
       bearer_token: None,
     )
   let outgoing = delivery.build_outgoing(dest, ev(), 9999)
-  assert outgoing.url == "http://127.0.0.1:9/events"
-  assert outgoing.timeout_ms == 1234
-  assert list.key_find(outgoing.headers, "x-event-id") == Ok("evt")
-  assert list.key_find(outgoing.headers, "idempotency-key") == Ok("evt")
-  assert list.key_find(outgoing.headers, "content-type")
-    == Ok("application/json")
-  assert list.key_find(outgoing.headers, "user-agent") == Ok("vectum/0.1.0")
-  let assert Ok(_) = list.key_find(outgoing.headers, "x-vectum-signature")
+  let assert delivery.HttpOutgoing(url:, headers:, timeout_ms:, ..) = outgoing
+  assert url == "http://127.0.0.1:9/events"
+  assert timeout_ms == 1234
+  assert list.key_find(headers, "x-event-id") == Ok("evt")
+  assert list.key_find(headers, "idempotency-key") == Ok("evt")
+  assert list.key_find(headers, "content-type") == Ok("application/json")
+  assert list.key_find(headers, "user-agent") == Ok("vectum/0.1.0")
+  let assert Ok(_) = list.key_find(headers, "x-vectum-signature")
 }
 
 // ---- Bearer Token 認証 (#38) ----
@@ -60,12 +60,12 @@ pub fn outgoing_attaches_bearer_header_test() {
       bearer_token: Some("tok-out"),
     )
   let outgoing = delivery.build_outgoing(dest, ev(), 9999)
-  assert list.key_find(outgoing.headers, "authorization")
-    == Ok("Bearer tok-out")
-  assert list.key_find(outgoing.headers, "Authorization") == Error(Nil)
+  let assert delivery.HttpOutgoing(headers:, ..) = outgoing
+  assert list.key_find(headers, "authorization") == Ok("Bearer tok-out")
+  assert list.key_find(headers, "Authorization") == Error(Nil)
   // token は authorization の値以外のヘッダに漏れない
   let leaked =
-    outgoing.headers
+    headers
     |> list.filter(fn(pair) {
       pair.0 != "authorization" && string.contains(pair.1, "tok-out")
     })
@@ -84,10 +84,9 @@ pub fn outgoing_attaches_hmac_and_bearer_together_test() {
       bearer_token: Some("tok-out"),
     )
   let outgoing = delivery.build_outgoing(dest, ev(), 9999)
-  assert list.key_find(outgoing.headers, "authorization")
-    == Ok("Bearer tok-out")
-  let assert Ok(signature) =
-    list.key_find(outgoing.headers, "x-vectum-signature")
+  let assert delivery.HttpOutgoing(headers:, ..) = outgoing
+  assert list.key_find(headers, "authorization") == Ok("Bearer tok-out")
+  let assert Ok(signature) = list.key_find(headers, "x-vectum-signature")
   assert string.starts_with(signature, "sha256=")
 }
 
@@ -103,7 +102,8 @@ pub fn outgoing_header_names_are_lowercase_test() {
       bearer_token: Some("tok-out"),
     )
   let outgoing = delivery.build_outgoing(dest, ev(), 9999)
-  let names = list.map(outgoing.headers, fn(pair) { pair.0 })
+  let assert delivery.HttpOutgoing(headers:, ..) = outgoing
+  let names = list.map(headers, fn(pair) { pair.0 })
   assert list.all(names, fn(name) { name == string.lowercase(name) })
 }
 
@@ -206,13 +206,15 @@ pub fn default_timeout_used_when_destination_omits_it_test() {
       hmac_header: "X-Vectum-Signature",
       bearer_token: None,
     )
-  assert delivery.build_outgoing(dest, ev(), 4321).timeout_ms == 4321
+  let assert delivery.HttpOutgoing(timeout_ms:, ..) =
+    delivery.build_outgoing(dest, ev(), 4321)
+  assert timeout_ms == 4321
 }
 
 /// #54-2: 接続失敗の詳細(DNS/TLS/posix 原因)を捨てずに残す。
 pub fn connect_failed_preserves_detail_test() {
   let outgoing =
-    delivery.Outgoing(
+    delivery.HttpOutgoing(
       url: "http://127.0.0.1:9/events",
       headers: [],
       body: "{}",
@@ -251,7 +253,7 @@ fn retry_after_server_stop(port: Int) -> Nil
 pub fn no_hidden_autoretry_on_503_retry_after_test() {
   let port = retry_after_server_start()
   let outgoing =
-    delivery.Outgoing(
+    delivery.HttpOutgoing(
       url: "http://127.0.0.1:" <> int.to_string(port) <> "/events",
       headers: [#("content-type", "application/json")],
       body: "{}",
@@ -275,7 +277,7 @@ pub fn no_hidden_autoretry_on_503_retry_after_test() {
 fn scenario_result(scenario: String) -> delivery.SendResult {
   let port = retry_after_server_start_scenario(scenario)
   let outgoing =
-    delivery.Outgoing(
+    delivery.HttpOutgoing(
       url: "http://127.0.0.1:" <> int.to_string(port) <> "/events",
       headers: [#("content-type", "application/json")],
       body: "{}",
@@ -417,7 +419,7 @@ fn tls_control_get(port: Int) -> Int
 pub fn https_rejects_self_signed_cert_test() {
   let port = tls_server_start()
   let outgoing =
-    delivery.Outgoing(
+    delivery.HttpOutgoing(
       url: "https://127.0.0.1:" <> int.to_string(port) <> "/events",
       headers: [#("content-type", "application/json")],
       body: "{}",

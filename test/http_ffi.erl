@@ -1,5 +1,5 @@
 -module(http_ffi).
--export([send_raw/2]).
+-export([send_raw/2, send_raw_fast/2]).
 
 %% Connect to 127.0.0.1:Port, send the raw HTTP packet, and return the
 %% full response bytes. Unread request bodies are fine: the server answers
@@ -12,6 +12,63 @@ send_raw(Port, Packet) when is_integer(Port), is_binary(Packet) ->
     Resp = recv_all(Sock, <<>>),
     gen_tcp:close(Sock),
     Resp.
+
+%% Like send_raw/2 but returns as soon as headers + Content-Length body have
+%% arrived (mist may keep the connection open even with Connection: close).
+send_raw_fast(Port, Packet) when is_integer(Port), is_binary(Packet) ->
+    {ok, Sock} = gen_tcp:connect(
+        {127, 0, 0, 1}, Port, [binary, {active, false}, {packet, raw}], 5000
+    ),
+    ok = gen_tcp:send(Sock, Packet),
+    Resp = recv_http_response(Sock, <<>>),
+    gen_tcp:close(Sock),
+    Resp.
+
+recv_http_response(Sock, Acc) ->
+    case binary:match(Acc, <<"\r\n\r\n">>) of
+        nomatch ->
+            case gen_tcp:recv(Sock, 0, 5000) of
+                {ok, Data} -> recv_http_response(Sock, <<Acc/binary, Data/binary>>);
+                {error, _} -> Acc
+            end;
+        {HeadEnd, 4} ->
+            RestStart = HeadEnd + 4,
+            Rest = binary:part(Acc, RestStart, byte_size(Acc) - RestStart),
+            Head = binary:part(Acc, 0, HeadEnd),
+            case header_content_length(Head) of
+                {ok, Length} when byte_size(Rest) >= Length ->
+                    Acc;
+                _ ->
+                    case gen_tcp:recv(Sock, 0, 2000) of
+                        {ok, Data} ->
+                            recv_http_response(Sock, <<Acc/binary, Data/binary>>);
+                        {error, _} ->
+                            Acc
+                    end
+            end
+    end.
+
+header_content_length(Head) ->
+    Lines = binary:split(Head, <<"\r\n">>, [global]),
+    parse_content_length_lines(Lines).
+
+parse_content_length_lines([]) ->
+    error;
+parse_content_length_lines([Line | Rest]) ->
+    case binary:split(Line, <<":">>) of
+        [Name, Value] ->
+            case string:lowercase(Name) of
+                <<"content-length">> ->
+                    case catch binary_to_integer(string:trim(Value)) of
+                        Len when is_integer(Len), Len >= 0 -> {ok, Len};
+                        _ -> parse_content_length_lines(Rest)
+                    end;
+                _ ->
+                    parse_content_length_lines(Rest)
+            end;
+        _ ->
+            parse_content_length_lines(Rest)
+    end.
 
 recv_all(Sock, Acc) ->
     case gen_tcp:recv(Sock, 0, 5000) of

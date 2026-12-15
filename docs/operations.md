@@ -2,7 +2,7 @@
 
 ## 必須外部サービスはない
 
-v0.1 は Redis、PostgreSQL、Kafka、NATS、Kubernetes、Cloud Account を要求しない。
+v0.1 は Redis、PostgreSQL、Kafka、Kubernetes、Cloud Account を要求しない。NATS Adapter (#34) を設定した場合のみ、接続先の Core NATS Server が必要になる(未設定なら NATS なしで動作する)。
 
 ## オフライン運用
 
@@ -185,6 +185,34 @@ LB や orchestrator は `/ready` を drain・再起動判定に使い、`/health
 
 既定の 10 秒は `docker stop` や Kubernetes の一般的な猶予(`terminationGracePeriodSeconds`)と同程度。ワーカー完了を確実に待つには `VECTUM_SHUTDOWN_GRACE_MS` を stop timeout より短く設定するか、逆に stop timeout を延長する。猶予内に終わらない配送は強制切断され、起動時復旧で再配送される(at-least-once のため重複は増える)。
 
+## NATS Adapter の運用 (#34)
+
+`type = "nats"` の Source / Destination を設定すると Core NATS と接続する。設定例は
+`examples/nats.toml`、スキーマは [configuration.md](./configuration.md)、配送意味論は
+[delivery.md](./delivery.md) を参照。
+
+- 認証は `token_env` / `password_env` で環境変数から渡す。broker URL に credentials を
+  埋め込む設定は拒否される。秘密値はログ・エラーに出力されない
+- NATS source は broker 障害・切断時に capped backoff (500ms〜5000ms) で自動再接続し、
+  同じ subject を再購読する。broker が起動する前から vectum を起動しておいても、
+  broker 起動後に接続・処理を開始する
+- broker 障害や NATS worker の kill は HTTP Ingress / Dispatcher / Storage を止めない。
+  NatsManager が worker を再起動し、`/health`・`/ready`・`/metrics` と HTTP POST は
+  通常どおり応答する。NATS 接続状態は `/ready` には含めない(readiness は受付・DB のみ)
+- SIGHUP hot reload で NATS source を追加・削除・broker/subject/credentials 変更すると、
+  NatsManager が 200ms 間隔の照合で worker を停止/再起動する。NATS destination の変更は
+  次の dispatch 試行から適用される。broker に到達できない状態でも reload は成功し、
+  再接続は worker が継続する
+- SIGTERM / SIGINT では shutdown フラグを立てて新規 NATS メッセージを受理せず、manager
+  が worker に停止を通知して接続を閉じる。猶予超過時はプロセス終了とともに切断される
+- 観測: `nats_worker_*` / `nats_connected` / `nats_disconnected` / `nats_reconnecting` /
+  `nats_error` / `nats_message_rejected` / `nats_publish_failed` ログと、共通の
+  `events_received_total` / `events_rejected_total` / Delivery メトリクスを使う
+- Core NATS に対応し、JetStream は使用しない。broker 側の永続化・Ack・consumer group・
+  offset 管理はなく、配送保証は Vectum の SQLite 永続化 + 再試行による at-least-once
+  (重複は Consumer が Envelope ID で冪等処理する)。NATS 障害中に sub がいないメッセージは
+  broker に保持されないため、必要な場合は NATS 側の JetStream や別 Broker を併用する
+
 ## スケール境界
 
 正式サポートは単一ノード。巨大 Streaming Platform は目的にしない。次が主要件なら Kafka 等を推奨する。
@@ -196,3 +224,6 @@ LB や orchestrator は `/ready` を drain・再起動判定に使い、`/health
 - Offset Management
 - Stream Processing
 - Distributed Log
+
+NATS Adapter は Core NATS の pub/sub を接続するだけで、JetStream の永続化・Ack・
+consumer group・offset 管理・範囲 replay は提供しない。

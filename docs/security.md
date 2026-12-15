@@ -52,6 +52,25 @@ vectum のポリシー層が決める: 有効な `Retry-After` があればそ�
 
 Ingress の TLS 終端は reverse proxy に委譲する。プロセス自体は HTTP で待つ。
 
+NATS `tls://` 接続は FFI (`vectum_nats_ffi`) で `ssl:connect` を使い、`verify_peer` +
+システム CA (`public_key:cacerts_get()`) + ホスト名検証 (HTTPS と同様の match_fun) を
+設定する(IP アドレス指定時は SNI/hostname check を省略)。自己署名 / 未知 CA は接続失敗
+になる。
+
+## NATS 認証情報 (#34)
+
+NATS Adapter の認証は `token` / `token_env`、または `username` + `password` /
+`password_env` で設定する。inline と env 参照の併設、空値、`*_env` が指す変数欠落、
+token と user/password の併設は設定エラー。broker URL に `user:pass@` を埋め込む設定は
+拒否する(エラー文言に値を含めない)。秘密値は構造化ログ・エラー・metrics に出力せず、
+`CONNECT` の `auth_token` / `user` / `pass` にのみ載せる。Source 側で HTTP の HMAC /
+Bearer は使えない(設定エラー)。NATS Destination にも HMAC / Bearer は付与しない。
+
+NATS Source の受信 payload 上限は `[server].max_body_bytes` と server の `max_payload`
+の小さい方。超過メッセージは payload を読み捨てて拒否し(`413`)、接続は維持する。
+NATS 接続プロセスは server の `max_payload` と `max_body_bytes` を超える `MSG` を
+バッファせず破棄する。
+
 ## Payload 上限
 
 既定は 1 MiB。`Content-Length` が `[server].max_body_bytes` を超えると `413`。
@@ -61,4 +80,4 @@ mist 6 の `read_body` は `Content-Length` 無しを 0 とみなし chunked を
 
 ## 認証モデル
 
-Source 認証は Source ごとの設定による。`hmac_secret` / `hmac_secret_env` が無ければ HMAC は検証せず、`auth_bearer` / `auth_bearer_env` が無ければ Bearer は検証しない。両方設定した場合は両方の合格が必要（AND）。mTLS、IP allowlist は将来候補。
+Source 認証は Source ごとの設定による。`hmac_secret` / `hmac_secret_env` が無ければ HMAC は検証せず、`auth_bearer` / `auth_bearer_env` が無ければ Bearer は検証しない。両方設定した場合は両方の合格が必要（AND）。NATS Source / Destination は NATS の `CONNECT` 認証(token / user+password)を使い、HTTP の HMAC / Bearer とは排他。mTLS、IP allowlist は将来候補。

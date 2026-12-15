@@ -663,12 +663,13 @@ pub fn replayed_event_is_delivered_by_dispatcher_test() {
     store,
     metrics_actor,
     fn(outgoing) {
-      let assert Ok(event_id) = list.key_find(outgoing.headers, "x-event-id")
+      let assert delivery.HttpOutgoing(headers:, body:, ..) = outgoing
+      let assert Ok(event_id) = list.key_find(headers, "x-event-id")
       assert event_id == "evt-replayed"
-      let assert Ok(idem) = list.key_find(outgoing.headers, "idempotency-key")
+      let assert Ok(idem) = list.key_find(headers, "idempotency-key")
       assert idem == "evt-replayed"
-      assert string.contains(outgoing.body, "\"id\":\"evt-replayed\"")
-      assert string.contains(outgoing.body, "\"replayed_from\":\"evt-orig\"")
+      assert string.contains(body, "\"id\":\"evt-replayed\"")
+      assert string.contains(body, "\"replayed_from\":\"evt-orig\"")
       delivery.Status(200, None)
     },
     claimed,

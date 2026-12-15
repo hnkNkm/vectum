@@ -29,9 +29,15 @@
 
 ### reload 可能な設定
 
-- `[[sources]]` 全体(名前、`path`、event type 抽出、HMAC / Bearer 認証)。
-  `path` の変更は listener を張り直さず、次のリクエストから適用される。
-- `[[destinations]]` 全体(URL、`timeout_ms`、HMAC / Bearer)。
+- `[[sources]]` 全体(名前、`type`、`path`、event type 抽出、HMAC / Bearer 認証、
+  NATS の broker / subject / queue_group / credentials)。
+  HTTP source の `path` 変更は listener を張り直さず、次のリクエストから適用される。
+  NATS source の追加・削除・設定変更は NatsManager が live snapshot を定期照合
+  (200ms 間隔)して worker を停止/再起動する。変更後は新しい broker/subject で
+  接続・再購読する。broker に接続できなくても reload 自体は成功し、worker が
+  capped backoff で再接続を続ける。
+- `[[destinations]]` 全体(HTTP の URL、NATS の broker / subject、`timeout_ms`、
+  credentials、HMAC / Bearer)。
 - `[[routes]]` 全体(filters / condition / `[routes.transform]` を含む)。
 - `[delivery]` 全体(`max_attempts` / backoff / `timeout_ms` / `jitter` /
   `concurrency`)。
@@ -56,9 +62,11 @@
   route の transform を変更しても再送・`dead retry` は受理時の body を送る。
 - route / source の変更は新しく受理する Event に適用する。既存の pending Delivery は
   受理時の destination 名を保持し、reload で再ルーティングしない。
-- Destination 設定(URL / `timeout_ms` / HMAC / Bearer)は、reload 後の tick で
-  新たに dispatch される試行から適用する。reload 時点で実行中の worker は
-  その試行では同じ snapshot のまま完了する。
+- Destination 設定(HTTP の URL / NATS の broker・subject / `timeout_ms` /
+  credentials / HMAC / Bearer)は、reload 後の tick で新たに dispatch される
+  試行から適用する。reload 時点で実行中の worker はその試行では同じ snapshot の
+  まま完了する。NATS destination も既存の pending/retry Delivery の
+  payload snapshot は維持し、新しい接続先へ再送する。
 - Destination を削除しても、それを参照する既存 Delivery は消えない。
   dispatcher は既存の内部エラーと同じく `unknown destination <name>` として
   retry ポリシー(`max_attempts` / backoff / jitter)を適用し、上限到達で
@@ -187,6 +195,66 @@ type = "order.synced"
 - 操作順、欠損/null/衝突/非 object の挙動、destination 衝突の扱いは [routing.md](./routing.md#event-transformation-35) と [event-model.md](./event-model.md) を参照
 - 変換は Event `data` と Envelope `type` のみ対象。`metadata` や Envelope の `id` / `source` / `time` は変更しない
 
+## NATS Source / Destination Adapter (#34)
+
+`[[sources]]` と `[[destinations]]` の `type` で Adapter を選ぶ。未指定は従来どおり
+`"http"`。指定できるのは `"http"` と `"nats"` で、それ以外は unsupported adapter
+type として設定エラーになる。例は `examples/nats.toml`。
+
+### NATS Source
+
+```toml
+[[sources]]
+name = "nats-events"
+type = "nats"
+broker = "nats://127.0.0.1:4222"
+subject = "events.>"
+queue_group = "vectum-workers"
+type_from_json = "type"
+# 認証は環境変数参照を推奨
+token_env = "NATS_TOKEN"
+```
+
+| フィールド | 説明 |
+| --- | --- |
+| `type` | `"nats"` |
+| `broker` | `nats://host:port` または `tls://host:port`。port 省略時は 4222。ホスト必須。path/query/fragment、URL 内の credentials (`user:pass@`) は不可 |
+| `subject` | 購読 subject。`.` 区切り。wildcard は `*`(単一 token、全体が `*` の token)と `>`(最終 token)を許可。空 token・空白/制御文字・混在 wildcard (`foo*`) は不可 |
+| `queue_group` | 任意。空・空白/制御文字・wildcard を含む値は不可 |
+| `type_from_json` / `type_fixed` | どちらか必須。HTTP の `type_from_header` は NATS source では不可 |
+| `token` / `token_env` | NATS token 認証。inline と env 参照は併設不可、空・空白のみ不可、`*_env` の変数欠落はエラー。値はログ・エラーに出さない |
+| `username` + `password` / `password_env` | User/Password 認証。username と password は両方必須。inline と env は併設不可、空・空白のみ不可。token とは併設不可 |
+
+NATS source では HTTP 専用の `path` / `type_from_header` / `hmac_*` / `auth_bearer*` を
+指定すると設定エラーになる(HMAC / Bearer は NATS source では使わない)。NATS 専用の
+フィールドを `type = "http"` の source / destination に指定した場合もエラーになる。
+未知キー warning の対象キーには NATS フィールドも含まれる。
+
+### NATS Destination
+
+```toml
+[[destinations]]
+name = "nats-out"
+type = "nats"
+broker = "nats://127.0.0.1:4222"
+subject = "out.events"
+timeout_ms = 5000
+username = "vectum"
+password_env = "NATS_PASSWORD"
+```
+
+| フィールド | 説明 |
+| --- | --- |
+| `type` | `"nats"` |
+| `broker` | Source と同じ URL 規則 |
+| `subject` | publish 先。**concrete subject のみ**(`*` / `>` 禁止)。空 token・空白/制御文字も不可 |
+| `timeout_ms` | 任意。publish の接続〜PING/PONG 確認までのタイムアウト。未指定は `[delivery].timeout_ms` |
+| credentials | Source と同じ `token` / `token_env` / `username` + `password` / `password_env` 規則 |
+
+NATS destination では HTTP 専用の `url` / `hmac_*` / `auth_bearer*` は設定エラーになる
+(NATS へ HMAC / Bearer は付与しない。認証は NATS の CONNECT で行う)。TLS (`tls://`) は
+システム CA ストアに対してサーバ証明書とホスト名を検証する。
+
 ## 認証（HMAC / Bearer Token）
 
 Source / Destination には認証用の秘密を設定できる。検証規則はすべて同じ:
@@ -227,14 +295,19 @@ auth_bearer_env = "NOTIFY_API_TOKEN"
 - transform の dotted path が空 segment を含まないこと、`select` / `drop` に重複がないこと、
   source/target の prefix 衝突や書き込み target 同士の重複・prefix 衝突がないこと、
   `type` が空・空白のみ・`*` でないこと、`set` の値が JSON 互換の TOML 値であること
-- Destination URL が http(s) であること
+- HTTP Destination URL が http(s) であること
+- NATS `broker` が `nats://` / `tls://` で、ホスト・port が有効、URL 内に credentials や path/query/fragment がないこと
+- NATS source の `subject` が wildcard 規則(`*` token、最終 `>` token)を満たし、NATS destination の `subject` が concrete であること
+- NATS source の `type_from_json` / `type_fixed` のいずれかが設定され、`queue_group` が有効であること
+- Adapter とフィールドの組み合わせが正しいこと(HTTP 専用 / NATS 専用フィールドの混在禁止、`type` は `http` か `nats`)
+- NATS credentials の併設・欠落・空値がなく、`*_env` が指す環境変数が存在すること(値はエラー・ログに出さない)
 - timeout / retry が正の値であること
 - `[retention]` の値が 0 以上の整数であること(負数はエラー)
 - `hmac_secret_env` が指す環境変数が存在する（validate / run 時）
 - `hmac_header` が空・空白でないこと（Source / Destination とも）
 - `auth_bearer` / `auth_bearer_env` の併設、空・空白のみの値、`auth_bearer_env` が指す環境変数の欠落は設定エラー（`hmac_secret` と同じ規則）。値が RFC 6750 `b64token` に反する（空白・タブ・CR/LF・制御文字など）場合も設定エラー
 - Destination で `hmac_header = "Authorization"`（大小文字無視）と Bearer Token を併用すると設定エラー（Authorization 重複防止）
-- Destination `type` が `http` であること
+- Destination / Source `type` が `http` または `nats` であること
 
 `vectum events replay` はルーティング評価に必要な `[storage] path`・source / destination 名・`[[routes]]` だけを読み、HMAC / Bearer secret と env 参照は検証しない(prune / dead 系と同じ)。
 

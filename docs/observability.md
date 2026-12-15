@@ -33,8 +33,18 @@
 - `shutdown_complete` — graceful shutdown 完了
 - `config_reloaded` — 設定 hot reload 成功(`config`: 設定パス、`sources` / `destinations` / `routes` / `warnings` 件数)。secret 値は含まない(#40)
 - `config_reload_failed` — 設定 hot reload 失敗(`config`: 設定パス、`reason`: `invalid_config` / `immutable_change`、`error`)。旧設定を維持し、secret 値は含まない(#40)
+- `nats_worker_started` / `nats_worker_stopped` — NatsManager による source worker の起動・停止(`source`, `broker` / `reason`)
+- `nats_worker_exited` / `nats_worker_restarting` — source worker の異常終了検知と backoff 再起動(`source`, `failures`, `delay_ms`)
+- `nats_connecting` — source worker が FFI 接続プロセスを起動(`source`, `broker`)
+- `nats_connected` — NATS 接続 + SUB + PONG に成功(`source`, `broker`)
+- `nats_disconnected` — NATS 接続断・接続失敗(`source`, `broker`, `reason`)
+- `nats_reconnecting` — capped backoff で再接続待ち(`source`, `broker`, `reason`, `backoff_ms`)
+- `nats_error` — NATS 接続プロセスのエラー・処理 panic 等(`source`, `broker`, `reason`)
+- `nats_message_rejected` — NATS 受信メッセージ拒否(`source`, `subject`, `status`, `reason`。oversize は `size` も)。同じ拒否で `event_rejected` も出る(`events_rejected_total` は 1 回だけ加算)
+- `nats_message_dropped` — shutdown 中などで NATS メッセージを受理せず破棄(`source`, `subject`, `reason`)
+- `nats_publish_failed` — NATS Destination の publish 失敗(`broker`, `subject`, `error`)。認証情報は含まない
 
-設定 reload の成否は上記ログで観測する(専用メトリクスは追加していない)。
+設定 reload の成否は上記ログで観測する(専用メトリクスは追加していない)。NATS Adapter も専用メトリクスは追加せず、`events_received_total` / `events_rejected_total` / 配送系カウンタを HTTP と同様に更新する。NATS credentials の値はどのログにも出力しない。
 
 ## メトリクス
 

@@ -4,7 +4,6 @@ import gleam/dict
 import gleam/http
 import gleam/http/request.{type Request}
 import gleam/http/response.{type Response}
-import gleam/int
 import gleam/json
 import gleam/list
 import gleam/result
@@ -15,7 +14,7 @@ import vectum/clock
 import vectum/config.{type Config}
 import vectum/config_store
 import vectum/id
-import vectum/log
+import vectum/ingest
 import vectum/metrics.{type Metrics}
 import vectum/registry
 import vectum/shutdown
@@ -85,9 +84,11 @@ fn post_to_path(
 /// `sources.path` → source 名。config 検証で重複・予約衝突は排除済みなので、
 /// 最初の登録を優先する必要はなく、末尾上書きで十分。
 fn source_paths(config: Config) -> dict.Dict(String, String) {
-  list.fold(config.sources, dict.new(), fn(acc, source) {
-    dict.insert(acc, source.path, source.name)
-  })
+  list.fold(
+    list.filter(config.sources, config.source_is_http),
+    dict.new(),
+    fn(acc, source) { dict.insert(acc, source.path, source.name) },
+  )
 }
 
 fn post_event(
@@ -222,57 +223,15 @@ pub fn persist_admitted(
     )
   {
     Error(accept.Reject(status, reason)) -> {
-      metrics.record_rejected(metrics)
-      log.error([
-        #("msg", "event_rejected"),
-        #("source", source),
-        #("reason", reason),
-        #("status", int.to_string(status)),
-      ])
-      json_error(status, reason)
+      let rejection = ingest.reject(metrics, source, status, reason)
+      json_error(rejection.status, rejection.reason)
     }
-    Ok(accept.Accepted(event:, deliveries:)) -> {
-      let destinations =
-        list.map(deliveries, fn(planned) { planned.destination })
-      let payloads = list.map(deliveries, fn(planned) { planned.payload })
-      let ids = list_ids(destinations)
-      case
-        storage.call_accept_with_payloads(
-          store,
-          event,
-          destinations,
-          payloads,
-          clock.now_ms(),
-          ids,
-        )
-      {
-        Error(error) -> {
-          metrics.record_rejected(metrics)
-          log.error([
-            #("msg", "persist_failed"),
-            #("source", source),
-            #("error", string.inspect(error)),
-          ])
-          json_error(500, "persist failed")
-        }
-        Ok(deliveries) -> {
-          metrics.record_received(metrics)
-          log.info([
-            #("msg", "event_accepted"),
-            #("event_id", event.id),
-            #("source", event.source),
-            #("event_type", event.event_type),
-            #("deliveries", int.to_string(list.length(deliveries))),
-          ])
-          accepted(event.id, list.length(deliveries))
-        }
+    Ok(accepted_event) ->
+      case ingest.persist(store, metrics, accepted_event) {
+        Error(rejection) -> json_error(rejection.status, rejection.reason)
+        Ok(outcome) -> accepted(outcome.event_id, outcome.deliveries)
       }
-    }
   }
-}
-
-fn list_ids(destinations: List(String)) -> List(String) {
-  list.map(destinations, fn(_) { id.delivery_id() })
 }
 
 fn ready(store: Store) -> Response(ResponseData) {

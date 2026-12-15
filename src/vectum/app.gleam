@@ -86,7 +86,7 @@ pub fn run_server(path: String) -> Nil {
     Error(error) ->
       fail("failed to open storage " <> parsed.storage.path <> ": " <> error)
   }
-  case supervisor.start_tree(parsed, delivery.send_http) {
+  case supervisor.start_tree(parsed, delivery.send) {
     Ok(_) -> Nil
     Error(error) -> fail("failed to start services: " <> error)
   }
