@@ -17,6 +17,7 @@
 - Bearer Token 認証（Source / Destination、#38）
 - CLI
 - Read-only 運用 CLI(`status` / `events list|show` / `deliveries list|show`、#31)
+- Basic Replay(保存済み Event 1 件の clone / 現行ルート再評価、`vectum events replay`、#32)
 - 自動 retention と `vectum prune`(`[retention]`、#30)
 - Metrics
 
@@ -36,7 +37,7 @@
 - Kafka Adapter
 - WebSocket / SSE Adapter
 - PostgreSQL Optional Backend
-- Basic Replay
+- 範囲指定 Replay(`--source` / `--since` / `--until` 等、Basic Replay の拡張)
 - HA Design Exploration
 
 ## Event Transformation

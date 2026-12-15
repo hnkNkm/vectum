@@ -138,6 +138,8 @@ auth_bearer_env = "NOTIFY_API_TOKEN"
 - Destination で `hmac_header = "Authorization"`（大小文字無視）と Bearer Token を併用すると設定エラー（Authorization 重複防止）
 - Destination `type` が `http` であること
 
+`vectum events replay` はルーティング評価に必要な `[storage] path`・source / destination 名・`[[routes]]` だけを読み、HMAC / Bearer secret と env 参照は検証しない(prune / dead 系と同じ)。
+
 検証に失敗すると起動しない。一方、未知のトップレベルセクション/キー
 (例: `[log]`, `[servr]`) や既知セクション内の未知キーは、`warning:` として
 stderr へ出力するだけで失敗させない (validate / run の続行)。

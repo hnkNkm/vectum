@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- 保存済み Event の Basic Replay を追加。`vectum events replay <event-id>` は対象 Event を新しい UUID v7 Event ID と実行時刻で clone し、metadata.replayed_from に元 Event ID を記録して、現在の routes を再評価した pending Delivery を元 Event / Delivery を変更せず 1 トランザクションで追加する。元 source が設定に無い・一致 destination が無い・保存 Event が decode 不能なら書き込み前にエラー終了する。secret は不要(storage path / source・destination 名 / routes のみ読む)。replay は非冪等で各実行が新 Event ID を作るため at-least-once の重複が起こり得る。dead retry との違いを docs に記載(#32)
 - Source / Destination に Bearer Token 認証を追加（`auth_bearer` / `auth_bearer_env`）。Source は受信時に `Authorization: Bearer <token>` を定数時間比較で検証し、欠落・不一致は `401`。Destination は配送時に同ヘッダを付与する。HMAC と併用時は Source が AND（両方合格が必要）、Destination は両ヘッダ送信。token はログ・Metadata・エラーに載せない(#38)
 - `auth_bearer` / `auth_bearer_env` の値を RFC 6750 `b64token` として検証し、空白・タブ・CR/LF・制御文字を含む設定をエラーにする(エラー文言に値は含めない)。Source は RFC 7235 の `1*SP` を許容し、SHA-256 ダイジェスト同士の定数時間比較で長さの漏洩も避ける。Destination で `hmac_header = "Authorization"` と Bearer の併用は設定エラーにする(#79)
 - 自動 retention と手動 prune を追加。`[retention]` の `succeeded_days` / `dead_letter_days` / `events_days`(整数・日、0 は無期限保持)を過ぎた terminal な Delivery と孤児 Event を削除する。dispatcher が起動後最初の tick で 1 回・以降 1 時間に最大 1 回、有界バッチで自動実行し(ログ `retention_pruned` / `retention_prune_failed`、メトリクス `retention_deleted_deliveries_total` / `retention_deleted_events_total`)、`vectum prune [--dry-run]` で手動実行できる。`pending` / `delivering` / `retry_scheduled` は削除しない(#30)

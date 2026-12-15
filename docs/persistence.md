@@ -47,6 +47,8 @@ SQLite は WAL モードかつ `synchronous = full` で運用する。各コミ�
 
 Read-only 運用 CLI (`status` / `events show|list` / `deliveries show|list`) は SQLite を URI の `mode=ro` で開き、migrate せず SELECT のみ行う。
 
+Basic Replay(#32) も Event 受理と同じトランザクション境界を使う。`vectum events replay` は新しい Event と現行ルートで選択された pending Delivery を 1 トランザクションで挿入し、元 Event / Delivery には触れない。Event metadata は `replayed_from` を含む JSON として保存される。スキーマ変更はない。write コマンドなので migrate 済みの書き込み可能な接続を使う(`mode=ro` 接続では実行できない)。
+
 起動時は `delivering` を `pending` に戻し、クラッシュ直後の未完了配送を再開する。この全件復旧はプロセス起動時に一度だけ行う。actor 再起動時には復旧せず、実行中の滞留は reaper が拾う(即時二重送信を避けるため)。
 
 ## 保持期間

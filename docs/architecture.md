@@ -72,9 +72,12 @@ Destination 単位の Supervisor ではなく、共有 worker pool + SQLite clai
 | `config` | TOML パースと検証 |
 | `hmac` / `retry` | 署名と backoff |
 | `storage` | SQLite と Delivery 状態 |
+| `replay` | 保存済み Event の clone と現行ルート再評価(#32) |
 | `accept` | 正規化と受理判定 |
 | `delivery` / `dispatcher` | HTTP 配送と claim loop |
 | `ingress` | HTTP API |
 | `metrics` / `log` | 観測 |
 | `registry` / `supervisor` | actor 参照の共有と監視木 |
 | `cli` / `app` | CLI と起動 |
+
+Basic Replay は HTTP Ingress を経由せず、`storage` から保存済み Event を読み出して `route.select_destinations` で現行ルールを再評価し、`storage.accept` と同じトランザクションで新しい Event と pending Delivery を書き込む。元の Event / Delivery は変更しない。
