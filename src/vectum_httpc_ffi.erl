@@ -12,7 +12,13 @@
 %%
 %% https はサーバ証明書をシステム CA ストアに対して検証する
 %% (verify_peer + cacerts + ホスト名チェック) ことを明示する。
-%% 戻り値: {ok, Status} | {error, Reason} (Reason は詳細文字列バイナリ)。
+%%
+%% 戻り値: {ok, {Status, RetryAfterHint}} | {error, Reason}
+%% (Reason は詳細文字列バイナリ)。RetryAfterHint は gleam 側の
+%% Option(Int) 表現で、408 / 429 / 5xx の応答に有効な Retry-After が
+%% あった場合 {some, DelayMs}、それ以外は none を返す (#37)。
+%% DelayMs は「今から待つべきミリ秒」(クランプ前・jitter なし)。
+%% クランプと backoff との優先順位は gleam 側 (retry.gleam) が決める。
 
 post(Url, Headers, ContentType, Body, TimeoutMs)
 when is_binary(Url), is_list(Headers), is_binary(ContentType),
@@ -37,8 +43,8 @@ when is_binary(Url), is_list(Headers), is_binary(ContentType),
     },
     Options = [{body_format, binary}, {socket_opts, [{ipfamily, inet6fb4}]}],
     case httpc:request(post, Request, HttpOptions, Options) of
-        {ok, {{_, Status, _}, _, _}} when is_integer(Status) ->
-            {ok, Status};
+        {ok, {{_, Status, _}, RespHeaders, _}} when is_integer(Status) ->
+            {ok, {Status, retry_after_hint(Status, RespHeaders)}};
         {error, timeout} ->
             {error, <<"timeout">>};
         {error, {failed_connect, FailedOpts}} ->
@@ -46,6 +52,111 @@ when is_binary(Url), is_list(Headers), is_binary(ContentType),
         {error, Other} ->
             {error, iolist_to_binary(gleam_stdlib:inspect({httpc_error, Other}))}
     end.
+
+%% vectum の retry 対象 (408 / 429 / 5xx) の応答でのみ Retry-After ヘッダを
+%% 読む。それ以外のステータスは常に none。ヘッダ名の照合は
+%% 大文字小文字を区別しない (RFC 9110 のフィールド名)。
+retry_after_hint(Status, RespHeaders)
+when Status =:= 408; Status =:= 429; Status >= 500, Status =< 599 ->
+    case header_value(<<"retry-after">>, RespHeaders) of
+        false ->
+            none;
+        Value ->
+            parse_retry_after(string:trim(Value))
+    end;
+retry_after_hint(_, _) ->
+    none.
+
+header_value(Name, Headers) ->
+    header_value(Name, Headers, false).
+
+header_value(_Name, [], Acc) ->
+    Acc;
+header_value(Name, [{Field, Value} | Rest], _Acc) ->
+    case string:lowercase(iolist_to_binary(Field)) of
+        Name -> iolist_to_binary(Value);
+        _ -> header_value(Name, Rest, false)
+    end.
+
+%% Retry-After (RFC 9110) は delta-seconds または HTTP-date。
+%% - delta-seconds: 数字のみ (前後空白は許容)。そのまま 1000 倍して ms にする。
+%% - HTTP-date: inets の httpd_util:convert_request_date/1 でパースし、
+%%   現在時刻からの経過 ms に換算する。過去日時は 0 ms (即時) にする。
+%%   obsolete な RFC 850 形式の 2 桁年は RFC 9110 5.6.7 に従い、現在より
+%%   50 年を超えて未来に見える場合は同じ下 2 桁の直近過去年として解釈する。
+%% どちらでも無い値 (空・空白のみ・malformed) は none を返し、vectum の
+%% exponential backoff にフォールバックさせる。parse 全体を try/catch で
+%% 包み、binary_to_integer を含むどんな不正入力でもクラッシュさせない。
+parse_retry_after(Value) ->
+    try
+        Trimmed = string:trim(Value),
+        case Trimmed of
+            <<>> ->
+                none;
+            _ ->
+                case is_all_digits(Trimmed) of
+                    true ->
+                        {some, binary_to_integer(Trimmed) * 1000};
+                    false ->
+                        parse_http_date(Trimmed)
+                end
+        end
+    catch
+        _:_ -> none
+    end.
+
+parse_http_date(Value) ->
+    Parsed = httpd_util:convert_request_date(
+        unicode:characters_to_list(Value)
+    ),
+    DateTime = normalize_rfc850_year(Value, Parsed),
+    EpochMs = calendar:datetime_to_gregorian_seconds(DateTime)
+        * 1000 - 62167219200000,
+    case EpochMs - erlang:system_time(millisecond) of
+        DelayMs when DelayMs > 0 -> {some, DelayMs};
+        _ -> {some, 0}
+    end.
+
+%% RFC 850 の rfc850-date は 2 桁年を使う。httpd_util は 2 桁年を現在の
+%% 世紀 (2000 年代) として解釈するため、RFC 9110 5.6.7 の「50 年を超えて
+%% 未来なら直近の過去年」に合わせて 100 年引く。IMF-fixdate / asctime は
+%% 4 桁年なので対象外。
+normalize_rfc850_year(Value, {{Year, Month, Day}, Time}) ->
+    case is_rfc850_date(Value) andalso Year > current_utc_year() + 50 of
+        true -> {{Year - 100, Month, Day}, Time};
+        false -> {{Year, Month, Day}, Time}
+    end;
+normalize_rfc850_year(_Value, Parsed) ->
+    Parsed.
+
+is_rfc850_date(Value) ->
+    case re:run(
+        Value,
+        <<"^[A-Za-z]+,[ ]*[0-9]{1,2}-[A-Za-z]{3}-[0-9]{2}[ ]">>,
+        [{capture, none}]
+    ) of
+        match -> true;
+        nomatch -> false
+    end.
+
+current_utc_year() ->
+    {{Year, _, _}, _} = calendar:system_time_to_universal_time(
+        erlang:system_time(second),
+        second
+    ),
+    Year.
+
+is_all_digits(<<>>) ->
+    false;
+is_all_digits(Bin) ->
+    is_all_digits_loop(Bin).
+
+is_all_digits_loop(<<>>) ->
+    true;
+is_all_digits_loop(<<C, Rest/binary>>) when C >= $0, C =< $9 ->
+    is_all_digits_loop(Rest);
+is_all_digits_loop(_) ->
+    false.
 
 %% https のみ SSL アプリを起動し、検証オプションを明示する。http の場合は
 %% ssl オプションを渡さない(ssl アプリの起動も不要)。

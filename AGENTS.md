@@ -12,7 +12,7 @@ The supported deployment is single-node and offline-capable except for destinati
 - Ingress: `src/vectum/ingress.gleam` serves `GET /health`, `/ready`, `/metrics`, and `POST` at each source's configured `path` (default `/events/:source`). It resolves live actor references through `registry`, enforces shutdown admission and body limits, and maps typed rejection errors to HTTP status codes.
 - Admission: `src/vectum/accept.gleam` validates source/content type/HMAC/JSON/event type, normalizes metadata, and calls `route.select_destinations`. `storage.call_accept` atomically persists the event and one pending delivery per unique destination before returning `202`.
 - Core: `event`, `filter`, `route`, `config`, `hmac`, and `retry` are transport-independent value/validation modules. Keep HTTP, OTP, and FFI concerns at the edges.
-- Egress: `src/vectum/dispatcher.gleam` ticks every 200 ms, computes available concurrency, claims due rows, and runs guarded workers. `delivery.build_outgoing` creates the envelope and outbound headers (including `User-Agent`, `X-Event-Id`, and `Idempotency-Key`); results become success, retry with capped exponential backoff/jitter, or dead letter.
+- Egress: `src/vectum/dispatcher.gleam` ticks every 200 ms, computes available concurrency, claims due rows, and runs guarded workers. `delivery.build_outgoing` creates the envelope and outbound headers (including `User-Agent`, `X-Event-Id`, and `Idempotency-Key`); results become success, retry with capped exponential backoff/jitter (or the server-specified time when a valid `Retry-After` is present), or dead letter.
 - Runtime: `supervisor.gleam` owns Metrics, Storage, and Dispatcher under a `OneForOne` tree. `storage.gleam` serializes SQLite access. `registry.gleam` stores live actor subjects and must be consulted after restarts; do not cache subjects across actor death.
 - Shutdown: `shutdown.gleam` plus the Erlang signal handler stop new intake/claims, drain accepted requests and workers (including spawn reservations tracked by `pending_spawns`) until `VECTUM_SHUTDOWN_GRACE_MS` (default 10 seconds), then halt.
 
@@ -57,7 +57,7 @@ docker run --rm -p 8080:8080 -v ./data:/data vectum:0.1.0
 - Prefer pure functions over actor coupling. Return `Result` with typed errors; ingress translates errors to HTTP responses instead of raising.
 - Inject boundaries used by tests, such as environment lookup and outbound send functions. Stateful tests use real SQLite actors with `:memory:` databases and local stub closures.
 - Treat the Storage actor as the SQLite serialization boundary. Preserve transaction atomicity, the unique `(event_id, destination)` invariant, and `status = 'delivering'` guards on mark operations.
-- Routing uses exact or `*` event types, dotted paths, stable destination deduplication, and AND semantics for filters on one route. Metadata keys are normalized case-insensitively.
+- Routing uses exact or `*` event types, dotted paths, and stable destination deduplication. `[[routes.filters]]` combine with AND; `[routes.condition]` groups (`op` = `all` / `any`) express OR / nested conditions (max 4 levels) and cannot coexist with `filters` on the same route. Metadata keys are normalized case-insensitively.
 - Outbound requests always include `Content-Type: application/json`, `User-Agent: vectum/0.1.0`, `X-Event-Id`, and `Idempotency-Key` (both IDs match); destination HMAC is optional.
 - Use `registry` lookups for actor references on every request/tick. FFI belongs in the Erlang `*_ffi.erl` files with a thin Gleam wrapper.
 - Read-only ops commands (`status` / `events` / `deliveries`) open SQLite via URI `mode=ro` without running migrate; write commands use the normal migrating store.
@@ -84,7 +84,7 @@ docker run --rm -p 8080:8080 -v ./data:/data vectum:0.1.0
 
 ## Testing & QA
 
-- Framework: gleeunit, entered through `test/vectum_test.gleam` calling `gleeunit.main()`. There are 18 `*_test.gleam` files (17 test modules plus the runner) with 156 exported `pub fn *_test` tests.
+- Framework: gleeunit, entered through `test/vectum_test.gleam` calling `gleeunit.main()`. There are 18 `*_test.gleam` files (17 test modules plus the runner) with 193 exported `pub fn *_test` tests.
 - Run `gleam test` for the full suite; no per-file command, coverage configuration, upload, or minimum coverage gate is documented.
 - Pure tests construct `Event`, filters, routes, retry policies, config TOML, HMAC inputs, and CLI values inline. Stateful tests use real `sqlight` `:memory:` connections/actors, injected send closures, process kills, panic closures, and bounded polling helpers.
 - Test isolation is explicit because gleeunit has no shared setup/teardown. File-backed cases clean their `tmp/vectum-*` fixtures and SQLite sidecars; read-only tests temporarily chmod a `tmp/vectum-readonly-dir-test` directory/DB to 555/444 and restore permissions.

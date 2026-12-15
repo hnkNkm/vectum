@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- ルーティングフィルタに OR / grouped condition(`[routes.condition]`)を追加。group ノード(`op` = `all` / `any`)と leaf(従来の filter 形)をネストして `A OR B` や `(A AND B) OR C` を表現できる。`[[routes.filters]]` との併設はエラー、group のネストは最大 4 段、評価は設定順で短絡する(#36)
 - CI に build・example 設定の `validate`・E2E smoke(`scripts/e2e_smoke.sh`)ジョブを追加。Ingress の HTTP テストは固定ポートではなく OS 割り当ての一時ポートで実行するようにした
 - E2E smoke を修正: destination が実 PID をファイルに書いて終了し macOS の python ラッパー経由でもプロセスを残さない。`captured.json` を atomic に書き込み、SQLite の `succeeded` と `/metrics` をポーリングする。curl 依存を廃止し python3 のみで実行(#81)
 - Read-only 運用 CLI(`status` / `events list|show` / `deliveries list|show`)を追加。SQLite を URI `mode=ro` で開き migrate をスキップするため、停止後の DB は書き込み権限なしでも参照できる。SELECT のみで状態を変えず、`--limit` 既定 50・上限 1000。存在しない ID は非 0 終了(#31,#82)
@@ -9,6 +10,7 @@
 - 空の `hmac_header` を設定検証でエラーにした(F4)
 - SQLite を `synchronous = full` で運用し、各コミットを fsync する完全永続化にした(F3)
 - httpc の自動リトライを無効化し、`Retry-After` による暗黙リトライを止めた。配送のリトライは vectum の backoff に一元化。Destination への TLS 接続は証明書検証を明示的に有効化し、URL スキームの大小文字を正規化して `HTTPS://` でも同じ検証を適用(F1)
+- retry 対象の応答 (408/429/5xx) で `Retry-After` を尊重するようにした。delta-seconds / HTTP-date に対応し、有効なら backoff・jitter の代わりにサーバ指定時刻 (`now + delay`、jitter なし) へ次回試行を予約する。上限は 24h (`retry_after_max_ms`) で、超過はクランプして last_error に記録。空・空白のみ・不正は従来の exponential backoff へ、過去の HTTP-date は 0ms (即時) として扱う(#37,#78)
 - 配送リクエストに `User-Agent: vectum/0.1.0` を付与。CLI のフラグ値欠落を Usage エラー(exit 2)にし、未知のトップレベル設定セクション/キーも warning にした。graceful shutdown の drain に spawn 予約を含めて claim 済み Delivery の取り残しを防いだ(#84)
 - claim 世代トークンによる fencing を導入。`claim_due` は `updated_at` を必ず直前の値より進め(`max(?, updated_at + 1)`)、`mark_success` / `mark_retry` / `mark_dead` は claim 時の token が現在値と一致する行にだけ効く。reaper で奪取された旧ワーカーの遅延完了は 0 件になり、新しい claim の結果を上書きしない(F2)
 - 開発者向けガイド AGENTS.md を追加し、現行実装(障害時再起動・recover・reaper 等)に追従させた(#74)
