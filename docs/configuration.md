@@ -49,7 +49,7 @@ jitter = true
 concurrency = 8
 ```
 
-ログは常に構造化 JSON を標準出力へ出す。`[log]` セクションは未実装。
+ログは常に構造化 JSON を標準出力へ出す。`[log]` セクションは未実装(指定すると未知キー warning になる)。
 
 ## 起動時検証
 
@@ -63,5 +63,6 @@ concurrency = 8
 - `hmac_header` が空・空白でないこと（Source / Destination とも）
 - Destination `type` が `http` であること
 
-検証に失敗すると起動しない。一方、既知セクション内の未知キーは
-`warning:` として stderr へ出力するだけで失敗させない (validate / run の続行)。
+検証に失敗すると起動しない。一方、未知のトップレベルセクション/キー
+(例: `[log]`, `[servr]`) や既知セクション内の未知キーは、`warning:` として
+stderr へ出力するだけで失敗させない (validate / run の続行)。

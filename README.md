@@ -130,7 +130,7 @@ jitter = true
 
 | Method | Path | 説明 |
 | --- | --- | --- |
-| `POST` | `/events/:source` | イベント受信。永続化後に `202` |
+| `POST` | `/events/:source` (既定) / Source の `path` | イベント受信。永続化後に `202` |
 | `GET` | `/health` | プロセス生存 |
 | `GET` | `/ready` | SQLite に到達できること |
 | `GET` | `/metrics` | Prometheus テキスト |
@@ -149,6 +149,7 @@ Destination へは共通 Envelope を POST し、次のヘッダを付与しま�
 X-Event-Id: <event-id>
 Idempotency-Key: <event-id>
 Content-Type: application/json
+User-Agent: vectum/0.1.0
 ```
 
 配送保証は **at-least-once** です。Consumer は `X-Event-Id` で重複排除できます。

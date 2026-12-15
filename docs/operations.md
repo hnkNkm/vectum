@@ -38,8 +38,10 @@ Ingress の TLS は reverse proxy に委譲する。
 
 起動中の状態を変えずに SQLite の状態を確認できる CLI が `vectum status` /
 `events list|show` / `deliveries list|show`(いずれも読み取り専用、#31)。
-HMAC secret は不要で、`[storage] path` さえ読めれば動く。詳細は
-[docs/cli.md](./cli.md)。
+SQLite を `mode=ro` で開き migrate を実行しないため、停止後の DB では
+DB/ディレクトリに書き込み権限がなくても参照できる (#82)。
+HMAC secret は不要で、`[storage] path` さえ読めれば動く。詳細と WAL の
+注意点は [docs/cli.md](./cli.md)。
 
 ```bash
 # 滞留の有無と status 別件数
@@ -56,7 +58,8 @@ vectum deliveries show <delivery-id> --config router.toml
 ```
 
 サーバー稼働中でも WAL モードのため読み取りは可能。参照コマンドは
-SELECT のみで、retry や削除などの操作は `dead retry` / `dead delete` を使う。
+読み取り専用接続で SELECT のみを行い、retry や削除などの操作は
+`dead retry` / `dead delete` を使う。
 
 ## Graceful Shutdown
 
@@ -64,7 +67,7 @@ SIGTERM / SIGINT を受けると次の順で停止する。
 
 1. 受付停止フラグを立てる。`POST /events` と `GET /ready` は `503` を返し、LB による drain が可能
 2. dispatcher は新しい Delivery の claim を止める
-3. 実行中の配送ワーカーと in-flight POST 受付の完了を待つ。猶予は既定 10 秒(`VECTUM_SHUTDOWN_GRACE_MS` で変更可)
+3. 実行中の配送ワーカーと spawn 予約 (`pending_spawns`)、in-flight POST 受付の完了を待つ。猶予は既定 10 秒(`VECTUM_SHUTDOWN_GRACE_MS` で変更可)
 4. 猶予を過ぎたら強制終了する。未完了 Delivery は次回起動時の復旧で再開される
 
 in-flight の `POST /events` は受付時に数えられ、猶予内なら `call_accept` の commit まで待つ。猶予を過ぎた受付は中断され、書きかけの更新はジャーナルによりロールバックされ、次回起動時の復旧で再開される。
