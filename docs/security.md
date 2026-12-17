@@ -56,8 +56,16 @@ NATS `tls://` 接続は FFI (`vectum_nats_ffi`) で `ssl:connect` を使い、`v
 システム CA (`public_key:cacerts_get()`) + ホスト名検証 (HTTPS と同様の match_fun) を
 設定する(IP アドレス指定時は SNI/hostname check を省略)。自己署名 / 未知 CA は接続失敗
 になる。MQTT `mqtts://` 接続も FFI (`vectum_mqtt_ffi`) で同じ `ssl:connect` の検証設定を
-使う(IP アドレス指定時は SNI/hostname check を省略。自動テストは平文 fake broker のみで、
-TLS ハンドシェイクは未テスト)。
+使う(IP アドレス指定時は SNI/hostname check を省略)。
+
+NATS `tls://` / MQTT `mqtts://` の TLS 検証は自動テストでカバーしている。テストは
+TLS 終端プロキシ (`test/tls_proxy_ffi.erl`) 経由で既存の fake NATS / MQTT broker を再利用し、
+信頼できない自己署名証明書の拒否(source / destination 双方、対象 broker へ平文が届かないこと、
+destination では retry 可能な `ConnectFailed`、source では `disconnected` / `reconnecting` ログ、
+secret がログ・エラーに漏れないこと)、テスト用 CA を `public_key:cacerts_load/1` で一時注入した
+信頼済み CA の正常系、trusted CA でもホスト名不一致を拒否することを検証する
+(テスト CA はテスト専用で、注入後は元の CA ストアへ復元する。本番の検証設定は
+`verify_peer` + `public_key:cacerts_get()` のままで、自己署名証明書は信頼しない)。
 
 ## NATS 認証情報 (#34)
 
@@ -85,7 +93,9 @@ MQTT `CONNECT` の username/password にのみ載せる。Source 側で HTTP の
 MQTT Source の受信 payload 上限は `[server].max_body_bytes`。接続プロセスは上限を超える
 PUBLISH フレームの payload をバッファせず読み捨てて拒否し(`413`)、接続は維持する。
 QoS 1 の PUBACK は永続化成功または恒久的な拒否の確定後にのみ返し、shutdown / storage
-障害 / panic 時は返さない。受信した QoS 2 PUBLISH はプロトコルエラーとして切断する。
+障害 / panic 時は返さない。受信した QoS 2 / 予約 QoS 3 の PUBLISH はプロトコルエラーとして
+切断する。上限を超える remaining length の非 PUBLISH フレームも `protocol: frame too large`
+として拒否・再接続する。
 
 ## Payload 上限
 

@@ -131,8 +131,9 @@ password_env = "MQTT_PASSWORD"
   (MQTT source ではこれらを設定すると設定エラー)。認証は MQTT `CONNECT` の
   `username` + `password` / `password_env` で行う
 - Event Type は `type_from_json` → `type_fixed` の順で抽出する(`type_from_header` は不可)
-- Payload 上限は `[server].max_body_bytes`。上限超過フレームは payload をバッファせず
-  読み捨てて拒否し、接続は維持する(フレーム全体のメモリ使用量は上限 + topic ヘッダ長に有界)
+- Payload 上限は `[server].max_body_bytes`。上限超過の PUBLISH は payload をバッファせず
+  読み捨てて拒否し、接続は維持する(フレーム全体のメモリ使用量は上限 + topic ヘッダ長に有界)。
+  上限を超える remaining length の非 PUBLISH フレームはプロトコルエラーとして切断・再接続する
 - 生成される Event の `source` は Source 名、`metadata` は小文字キーで
   `mqtt.topic`、`mqtt.qos`(`"0"` / `"1"`)、`mqtt.retain`(`"true"` / `"false"`)を持つ。
   `metadata.mqtt.topic` のようにフィルタできる
@@ -156,7 +157,8 @@ password_env = "MQTT_PASSWORD"
 | Payload 上限超過 | 拒否 (`413`, `payload size exceeded`) |
 | Transform 失敗 / destination 衝突 | 拒否 (`422`、HTTP と同じメッセージ) |
 | マッチする Route がない | 拒否 (`422`, `no matching routes`)。HTTP の「0 Delivery で受理」とは異なる |
-| 購読後に QoS 2 PUBLISH を受信 | プロトコルエラーとして切断・再接続(QoS 2 は対象外) |
+| 購読後に QoS 2 / 予約 QoS 3 PUBLISH を受信 | プロトコルエラーとして切断・再接続(QoS 2 は対象外、QoS 3 は予約値) |
+| 上限超過の非 PUBLISH フレームを受信 | プロトコルエラー(`protocol: frame too large`)として切断・再接続 |
 
 MQTT Source の worker は `MqttManager` 配下で source ごとに起動され、live config の
 変更(追加・削除・broker/topic/qos/credentials 変更)に追従する。worker や接続が

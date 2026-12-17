@@ -195,7 +195,7 @@ qos = 1
 retain = false
 ```
 
-MQTT Source は切断時に自動再接続・再購読し、QoS 1 の PUBACK は永続化 (または恒久的な拒否の確定) 後に返します。Source metadata には `mqtt.topic` / `mqtt.qos` / `mqtt.retain` が入ります。MQTT Destination は QoS 1 で PUBACK、QoS 0 で PINGREQ/PINGRESP 確認後に成功扱いとし、認証・権限エラーは即 dead-letter、それ以外の接続/timeout は retry ポリシーに従います。MQTT 接続や worker の障害は HTTP Ingress / Dispatcher / Storage / NATS Adapter を止めず、`MqttManager` が隔離して再起動します。詳細は [docs/configuration.md](./docs/configuration.md) / [docs/ingress.md](./docs/ingress.md) / [docs/delivery.md](./docs/delivery.md) を参照してください。
+MQTT Source は切断時に自動再接続・再購読し、QoS 1 の PUBACK は永続化 (または恒久的な拒否の確定) 後に返します。受信した QoS 2 / 予約 QoS 3 の PUBLISH や、上限を超える非 PUBLISH フレームはプロトコルエラーとして切断・再接続します。Source metadata には `mqtt.topic` / `mqtt.qos` / `mqtt.retain` が入ります。MQTT Destination は QoS 1 で PUBACK、QoS 0 で PINGREQ/PINGRESP 確認後に成功扱いとし、認証・権限エラーは即 dead-letter、それ以外の接続/timeout は retry ポリシーに従います。MQTT 接続や worker の障害は HTTP Ingress / Dispatcher / Storage / NATS Adapter を止めず、`MqttManager` が隔離して再起動します。詳細は [docs/configuration.md](./docs/configuration.md) / [docs/ingress.md](./docs/ingress.md) / [docs/delivery.md](./docs/delivery.md) を参照してください。
 
 ## HTTP API
 
@@ -237,7 +237,7 @@ gleam format --check src test
 gleam build
 ```
 
-コア (Event / Filter / Route / Config / HMAC / Retry / Storage) は HTTP や OTP に依存しない純関数・永続化層としてテストします。Ingress / Dispatcher はスタブ HTTP クライアントで検証し、NATS Adapter は `test/nats_ffi.erl` のローカル fake NATS server (ephemeral port)、MQTT Adapter は `test/mqtt_ffi.erl` のローカル fake MQTT 3.1.1 broker (ephemeral port、auth/timeout/no-PUBACK/断片化フレーム制御つき) とローカル HTTP sink で reconnect / resubscribe / publish / QoS / retain / 障害隔離までテストします(外部 broker 不要)。
+コア (Event / Filter / Route / Config / HMAC / Retry / Storage) は HTTP や OTP に依存しない純関数・永続化層としてテストします。Ingress / Dispatcher はスタブ HTTP クライアントで検証し、NATS Adapter は `test/nats_ffi.erl` のローカル fake NATS server (ephemeral port)、MQTT Adapter は `test/mqtt_ffi.erl` のローカル fake MQTT 3.1.1 broker (ephemeral port、auth/timeout/no-PUBACK/断片化フレーム制御つき) とローカル HTTP sink で reconnect / resubscribe / publish / QoS / retain / 障害隔離までテストします(外部 broker 不要)。NATS `tls://` / MQTT `mqtts://` は `test/tls_proxy_ffi.erl` のテスト用 TLS 終端プロキシとテスト CA の一時注入により、信頼できない証明書の拒否・trusted CA の正常系・ホスト名不一致の拒否までテストします(本番の CA 検証設定は変更しません)。
 
 ## コンテナ
 

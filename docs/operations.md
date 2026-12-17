@@ -216,6 +216,9 @@ LB や orchestrator は `/ready` を drain・再起動判定に使い、`/health
   offset 管理はなく、配送保証は Vectum の SQLite 永続化 + 再試行による at-least-once
   (重複は Consumer が Envelope ID で冪等処理する)。NATS 障害中に sub がいないメッセージは
   broker に保持されないため、必要な場合は NATS 側の JetStream や別 Broker を併用する
+- `tls://` はシステム CA での `verify_peer` + ホスト名検証を行い、テスト用 TLS 終端
+  プロキシとテスト CA の一時注入で信頼できない証明書拒否・trusted CA 正常系・
+  ホスト名不一致拒否を検証している(外部 broker 不要、本番検証設定は変更なし)
 
 ## MQTT Adapter の運用 (#33)
 
@@ -224,8 +227,8 @@ LB や orchestrator は `/ready` を drain・再起動判定に使い、`/health
 [delivery.md](./delivery.md) を参照。
 
 - 対象は MQTT 3.1.1 の QoS 0/1 と `mqtt://` / `mqtts://`。MQTT 5、QoS 2、persistent
-  session、Will は使わない。QoS 2 は設定エラー、購読後に QoS 2 PUBLISH を受けた場合は
-  プロトコルエラーとして切断・再接続する
+  session、Will は使わない。QoS 2 は設定エラー、購読後に QoS 2 / 予約 QoS 3 PUBLISH を
+  受けた場合はプロトコルエラーとして切断・再接続する
 - 認証は `username` + `password` / `password_env` を環境変数から渡す。broker URL に
   credentials を埋め込む設定は拒否される。秘密値はログ・エラー・`last_error` に出力されない
 - MQTT source は broker 障害・切断時に capped backoff (500ms〜5000ms) で自動再接続し、
@@ -245,8 +248,9 @@ LB や orchestrator は `/ready` を drain・再起動判定に使い、`/health
 - QoS 1 source メッセージの PUBACK は永続化成功、または invalid JSON / missing type /
   no route / transform 失敗 / oversize の恒久的な拒否の確定後に返す。shutdown 破棄、
   storage 障害、panic 時は ack しない。QoS 0 は ack しない
-- payload 上限は `[server].max_body_bytes`。超過メッセージは payload をバッファせず
-  読み捨てて拒否し、adapter は生き続ける
+- payload 上限は `[server].max_body_bytes`。上限超過の PUBLISH は payload をバッファせず
+  読み捨てて拒否し、adapter は生き続ける。上限を超える remaining length の非 PUBLISH
+  フレームはプロトコルエラーとして切断・再接続する
 - Destination は 1 試行ごとに接続し、QoS 1 は PUBACK、QoS 0 は PINGREQ/PINGRESP を確認して
   切断する。connect / timeout / protocol error は retry、CONNACK の認証・権限エラー
   (return code 4/5) は即 dead-letter。`retain` は PUBLISH フラグへ反映するが、retained
@@ -259,8 +263,9 @@ LB や orchestrator は `/ready` を drain・再起動判定に使い、`/health
   `mqtt_error` / `mqtt_message_rejected` / `mqtt_message_dropped` / `mqtt_publish_failed`
   ログと、共通の `events_received_total` / `events_rejected_total` / Delivery メトリクスを
   使う。再接続待ちは最大 5 秒の backoff のため、障害中もログは最大でも約 5 秒間隔に抑えられる
-- `mqtts://` はシステム CA での `verify_peer` + ホスト名検証を行う。TLS ハンドシェイクの
-  自動統合テストはない(CI は平文 fake broker を使用)
+- `mqtts://` はシステム CA での `verify_peer` + ホスト名検証を行う。テスト用 TLS 終端
+  プロキシとテスト CA の一時注入により、信頼できない証明書拒否・trusted CA 正常系・
+  ホスト名不一致拒否を自動テストで検証している(外部 broker 不要、本番検証設定は変更なし)
 
 ## スケール境界
 

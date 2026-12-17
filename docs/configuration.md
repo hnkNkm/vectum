@@ -318,7 +318,8 @@ password_env = "MQTT_PASSWORD"
 MQTT source では HTTP 専用の `path` / `type_from_header` / `hmac_*` / `auth_bearer*` と、
 NATS 専用の `subject` / `queue_group` / `token` / `token_env` を指定すると設定エラーになる。
 MQTT 専用フィールドを `type = "http"` や `type = "nats"` の adapter に指定した場合も
-設定エラーになる。
+設定エラーになる。購読後に QoS 2 / 予約 QoS 3 の PUBLISH を受信した場合や、上限を超える
+remaining length の非 PUBLISH フレームを受信した場合はプロトコルエラーとして切断・再接続する。
 
 ### MQTT Destination
 
