@@ -38,7 +38,7 @@ Sales System
 
 ## Factory / Edge Integration
 
-工場、店舗、支店、エッジ拠点などで Event Gateway として利用する。MQTT Adapter は将来拡張。
+工場、店舗、支店、エッジ拠点などで Event Gateway として利用する。MQTT 機器は MQTT Adapter (#33) で直接受信でき、HTTP / NATS / MQTT Destination へ配送できる。
 
 ```text
 PLC / IoT Gateway

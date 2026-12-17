@@ -7,9 +7,9 @@ SQS / Kafka / WebSocket は将来 Adapter。どの経路も受理後の Event �
 
 ## HTTP Ingress
 
-## エンドポイント
+### エンドポイント
 
-Source は設定の `path` (既定 `POST /events/:source`) で HTTP POST を受ける。
+Source は `path`(未指定時は `/events/<name>`)で HTTP POST を受ける。
 
 ```http
 POST /events/:source
@@ -17,7 +17,9 @@ POST /events/:source
 
 `:source` は設定上の Event Source 名。Source に `path` を明示すると、そのパス
 (例 `POST /hooks/github`) が受信パスになる。照合はパス文字列の完全一致
-(大文字小文字区別あり)。受理した場合は `202 Accepted`。永続化完了前に 202 を返してはならない。
+(大文字小文字区別あり)。`Content-Type` はパラメータを除いたメディア型が
+`application/json` と完全一致する必要がある(`+json` サフィックスは不可)。
+受理した場合は `202 Accepted`。永続化完了前に 202 を返してはならない。
 
 | 状況 | 応答 |
 | --- | --- |
@@ -25,12 +27,14 @@ POST /events/:source
 | Event Type 不明、JSON 不正 | `400` |
 | HMAC / Bearer 検証失敗 | `401` |
 | Payload 上限超過 | `413` |
-| `Content-Type` が JSON でない | `415` |
+| `Content-Type` が `application/json` でない | `415` |
 | Event Transformation 失敗 / 異なる変換結果の destination 衝突(#35) | `422` |
 
-永続化失敗時は `500`。マッチする Route がなくても Source と Event Type が取れれば `202` を返し、Delivery 件数は 0 になる。
+永続化失敗時は `500`。`POST` は起動準備中(actor 未登録)や shutdown 中に `503` を返し、
+`GET /ready` も shutdown 中は `503` になる。マッチする Route がなくても Source と
+Event Type が取れれば `202` を返し、Delivery 件数は 0 になる。
 
-## HTTP Source 設定
+### HTTP Source 設定
 
 `type` は省略可で既定 `"http"`。
 
@@ -56,7 +60,7 @@ hmac_header = "X-Hub-Signature-256"
 | `hmac_header` | 既定 `X-Hub-Signature-256`。空・空白は設定不可 |
 | `auth_bearer` / `auth_bearer_env` | 設定されていれば受信時に `Authorization: Bearer <token>` を検証する(欠落・不一致は `401`)。HMAC と併用時は両方の合格が必要(#38) |
 
-Event Type の決定順は header → JSON フィールド → 固定値。いずれも取れない場合は受理しない。
+Event Type の決定順は header → JSON フィールド → 固定値。`type_from_header` / `type_from_json` / `type_fixed` のいずれかが設定されていないと設定エラーになる。header / JSON の値が空・空白のみの場合は未取得扱いで次の設定へフォールバックし、いずれも取れない場合は受理しない。
 
 未知 Source / 受信パスは受理しない。未知 Event Type でも、Type 自体が抽出できれば受理する。Route にマッチしなければ Delivery は作らない。
 
@@ -86,8 +90,10 @@ token_env = "NATS_TOKEN"
   `nats.queue_group`(設定時)を持つ。`metadata.nats.subject` のようにフィルタできる
 - 受理時は HTTP と同じ `route.plan_deliveries`(transform 含む)と
   `ingest.persist`(元 Event + 最大 1 Delivery/destination の同一 SQLite transaction)を通る
-- 拒否時は Event を永続化せず、`nats_message_rejected` と `event_rejected` をログし、
-  `events_rejected_total` を加算する。adapter は落ちず次のメッセージを処理し続ける
+- 受理前の拒否時は Event を永続化せず、`nats_message_rejected` と `event_rejected` をログし、
+  `events_rejected_total` を加算する。adapter は落ちず次のメッセージを処理し続ける。
+  永続化失敗時は `persist_failed` と `nats_message_rejected` をログして
+  `events_rejected_total` を加算する。storage 利用不可時は `nats_message_rejected` のみログする
 
 | 状況 | 扱い |
 | --- | --- |
@@ -125,15 +131,19 @@ password_env = "MQTT_PASSWORD"
   (MQTT source ではこれらを設定すると設定エラー)。認証は MQTT `CONNECT` の
   `username` + `password` / `password_env` で行う
 - Event Type は `type_from_json` → `type_fixed` の順で抽出する(`type_from_header` は不可)
-- Payload 上限は `[server].max_body_bytes`。上限超過フレームは payload をバッファせず
-  読み捨てて拒否し、接続は維持する(フレーム全体のメモリ使用量は上限 + topic ヘッダ長に有界)
+- Payload 上限は `[server].max_body_bytes`。上限超過の PUBLISH は payload をバッファせず
+  読み捨てて拒否し、接続は維持する(フレーム全体のメモリ使用量は上限 + topic ヘッダ長に有界)。
+  上限を超える remaining length の非 PUBLISH フレームはプロトコルエラーとして切断・再接続する
 - 生成される Event の `source` は Source 名、`metadata` は小文字キーで
   `mqtt.topic`、`mqtt.qos`(`"0"` / `"1"`)、`mqtt.retain`(`"true"` / `"false"`)を持つ。
   `metadata.mqtt.topic` のようにフィルタできる
 - 受理時は HTTP / NATS と同じ `route.plan_deliveries`(transform 含む)と
   `ingest.persist`(元 Event + 最大 1 Delivery/destination の同一 SQLite transaction)を通る
-- 拒否時は Event を永続化せず、`mqtt_message_rejected` と `event_rejected` をログし、
-  `events_rejected_total` を加算する。adapter は落ちず次のメッセージを処理し続ける
+- 受理前の拒否時は Event を永続化せず、`mqtt_message_rejected` と `event_rejected` をログし、
+  `events_rejected_total` を加算する。adapter は落ちず次のメッセージを処理し続ける。
+  永続化失敗時は `persist_failed` と `mqtt_message_rejected` をログして
+  `events_rejected_total` を加算し、ack しない。storage 利用不可時は
+  `mqtt_message_rejected` のみログして ack しない
 - QoS 1 の PUBACK は永続化成功、または下記の恒久的な拒否が確定してから返す
   (拒否メッセージの無限再配信を防ぐ)。shutdown 中の破棄、storage 障害、処理 panic 時は
   ack しない。QoS 0 は ack しない
@@ -147,7 +157,8 @@ password_env = "MQTT_PASSWORD"
 | Payload 上限超過 | 拒否 (`413`, `payload size exceeded`) |
 | Transform 失敗 / destination 衝突 | 拒否 (`422`、HTTP と同じメッセージ) |
 | マッチする Route がない | 拒否 (`422`, `no matching routes`)。HTTP の「0 Delivery で受理」とは異なる |
-| 購読後に QoS 2 PUBLISH を受信 | プロトコルエラーとして切断・再接続(QoS 2 は対象外) |
+| 購読後に QoS 2 / 予約 QoS 3 PUBLISH を受信 | プロトコルエラーとして切断・再接続(QoS 2 は対象外、QoS 3 は予約値) |
+| 上限超過の非 PUBLISH フレームを受信 | プロトコルエラー(`protocol: frame too large`)として切断・再接続 |
 
 MQTT Source の worker は `MqttManager` 配下で source ごとに起動され、live config の
 変更(追加・削除・broker/topic/qos/credentials 変更)に追従する。worker や接続が

@@ -1,5 +1,6 @@
 # コンテナ既定設定。storage は書き込み可能な /data を使う。
 # host はコンテナ外から届くよう 0.0.0.0。
+# echo は動作確認用のプレースホルダ。公開環境では実 Destination と Source 認証を設定する。
 
 [server]
 host = "0.0.0.0"

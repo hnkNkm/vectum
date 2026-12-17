@@ -24,7 +24,7 @@ Amazon EventBridge のコア概念に着想を得つつ、クラウド依存を�
 - Gleam / BEAM / OTP の Supervisor と軽量 Process を活用する
 - Transport に依存しない Core Architecture を構築する
 - 単一ノードから簡単に導入できる
-- 将来的に MQTT、NATS、SQS、Kafka 等の Adapter を追加可能にする
+- HTTP / NATS / MQTT の Source / Destination Adapter を提供し、SQS、Kafka 等の Adapter を追加可能にする
 
 ## Non-Goals (v0.1)
 
@@ -39,7 +39,7 @@ Amazon EventBridge のコア概念に着想を得つつ、クラウド依存を�
 - AWS EventBridge 完全互換
 - IAM 相当の大規模権限管理
 - Schema Registry
-- Event Archive / Replay の高度な管理
+- Event Archive / Replay の高度な管理(Basic Replay は実装済み、範囲指定 replay 等は対象外)
 - AWS Service Integration の再実装
 
 ## 設計原則

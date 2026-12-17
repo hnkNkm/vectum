@@ -83,6 +83,29 @@
   route / transform を使う(サーバーの live snapshot とは独立)。
 - SIGHUP は reloader で直列化される。shutdown 開始後の SIGHUP は無視される。
 
+## 基本設定と既定値
+
+| セクション | キー | 既定値 | 説明 |
+| --- | --- | --- | --- |
+| `[server]` | `host` | `"0.0.0.0"` | HTTP listen ホスト |
+| `[server]` | `port` | `8080` | HTTP listen ポート(1〜65535) |
+| `[server]` | `max_body_bytes` | `1048576` (1 MiB) | 受信 payload 上限(1 以上) |
+| `[storage]` | `path` | `"./router.db"` | SQLite ファイルのパス |
+| `[delivery]` | `max_attempts` | `8` | 最大試行回数 |
+| `[delivery]` | `initial_backoff_ms` | `1000` | 初回 backoff |
+| `[delivery]` | `max_backoff_ms` | `60000` | backoff 上限 |
+| `[delivery]` | `timeout_ms` | `10000` | Destination の既定タイムアウト |
+| `[delivery]` | `jitter` | `true` | equal jitter の有効化 |
+| `[delivery]` | `concurrency` | `8` | 同時実行する配送ワーカー数の上限 |
+| `[retention]` | `succeeded_days` / `dead_letter_days` / `events_days` | `0` | 保持日数(0 は無期限保持) |
+
+`delivery` の timeout / retry / concurrency は正の整数、`jitter` は bool で、
+`initial_backoff_ms <= max_backoff_ms` を満たす必要がある。
+`[[sources]]` / `[[destinations]]` の `type` は省略時 `"http"`。HTTP Source の `path` は省略時
+`/events/<name>`、`hmac_header` は Source が `X-Hub-Signature-256`、HTTP Destination が
+`X-Vectum-Signature`。Destination の `timeout_ms` は省略時 `[delivery].timeout_ms`。
+NATS / MQTT の既定値は各 Adapter の節を参照。
+
 ## 全体例
 
 秘密を含まない最小例は `examples/minimal.toml`。HMAC 付きの例は `examples/router.toml`。
@@ -221,7 +244,7 @@ token_env = "NATS_TOKEN"
 | フィールド | 説明 |
 | --- | --- |
 | `type` | `"nats"` |
-| `broker` | `nats://host:port` または `tls://host:port`。port 省略時は 4222。ホスト必須。path/query/fragment、URL 内の credentials (`user:pass@`) は不可 |
+| `broker` | `nats://host:port` または `tls://host:port`。port 省略時は 4222。ホスト必須。path(`/` のみは許容)・query・fragment、URL 内の credentials (`user:pass@`) は不可 |
 | `subject` | 購読 subject。`.` 区切り。wildcard は `*`(単一 token、全体が `*` の token)と `>`(最終 token)を許可。空 token・空白/制御文字・混在 wildcard (`foo*`) は不可 |
 | `queue_group` | 任意。空・空白/制御文字・wildcard を含む値は不可 |
 | `type_from_json` / `type_fixed` | どちらか必須。HTTP の `type_from_header` は NATS source では不可 |
@@ -284,7 +307,7 @@ password_env = "MQTT_PASSWORD"
 | フィールド | 説明 |
 | --- | --- |
 | `type` | `"mqtt"` |
-| `broker` | `mqtt://host:port` または `mqtts://host:port`。port 省略時はそれぞれ 1883 / 8883。ホスト必須。path/query/fragment、URL 内の credentials (`user:pass@`) は不可 |
+| `broker` | `mqtt://host:port` または `mqtts://host:port`。port 省略時はそれぞれ 1883 / 8883。ホスト必須。path(`/` のみは許容)・query・fragment、URL 内の credentials (`user:pass@`) は不可 |
 | `topic` | 購読 topic filter。wildcard は `+`(1 level 全体)と `#`(最終 level かつ level 全体)を許可。空・control/whitespace・混在 wildcard (`foo+` / `foo#`)・最終以外の `#` は不可。最大 65535 bytes |
 | `qos` | 任意。`0`(既定)または `1`。`2` は明示的に設定エラー、その他も不可 |
 | `client_id` | 任意。空・空白/制御文字・65535 bytes 超は不可。未指定時は接続ごとに一意な `vectum-src-*` を生成する。clean session で接続する |
@@ -295,7 +318,8 @@ password_env = "MQTT_PASSWORD"
 MQTT source では HTTP 専用の `path` / `type_from_header` / `hmac_*` / `auth_bearer*` と、
 NATS 専用の `subject` / `queue_group` / `token` / `token_env` を指定すると設定エラーになる。
 MQTT 専用フィールドを `type = "http"` や `type = "nats"` の adapter に指定した場合も
-設定エラーになる。
+設定エラーになる。購読後に QoS 2 / 予約 QoS 3 の PUBLISH を受信した場合や、上限を超える
+remaining length の非 PUBLISH フレームを受信した場合はプロトコルエラーとして切断・再接続する。
 
 ### MQTT Destination
 
@@ -356,7 +380,8 @@ auth_bearer_env = "NOTIFY_API_TOKEN"
 
 ## 起動時検証
 
-- Source / Destination / Route 名の重複、Source の受信パス重複・予約パス衝突
+- Source / Destination / Route 名の重複・空名、Source 名の `/` 禁止、Source の受信パス重複・予約パス衝突
+- HTTP Source に `type_from_header` / `type_from_json` / `type_fixed` のいずれかが設定されていること
 - `sources.path` が `/` で始まり `/` 単独でなく、`?` `#` 空白を含まないこと
 - Route が未知の Source または Destination を参照していないこと
 - 未知のフィルタ演算子がないこと
@@ -378,9 +403,9 @@ auth_bearer_env = "NOTIFY_API_TOKEN"
 - MQTT source の `type_from_json` / `type_fixed` のいずれかが設定されていること
 - Adapter とフィールドの組み合わせが正しいこと(HTTP / NATS / MQTT 専用フィールドの混在禁止、`type` は `http` / `nats` / `mqtt`)
 - NATS / MQTT credentials の併設・欠落・空値がなく、`*_env` が指す環境変数が存在すること(値はエラー・ログに出さない)
-- timeout / retry が正の値であること
+- `server.port` が 1〜65535、`server.max_body_bytes` が 1 以上、delivery の timeout / retry / concurrency が正の値で、`initial_backoff_ms <= max_backoff_ms` であること
 - `[retention]` の値が 0 以上の整数であること(負数はエラー)
-- `hmac_secret_env` が指す環境変数が存在する（validate / run 時）
+- `hmac_secret` / `hmac_secret_env` の併設、空・空白のみの値、`hmac_secret_env` が指す環境変数の欠落は設定エラー（validate / run 時）
 - `hmac_header` が空・空白でないこと（Source / Destination とも）
 - `auth_bearer` / `auth_bearer_env` の併設、空・空白のみの値、`auth_bearer_env` が指す環境変数の欠落は設定エラー（`hmac_secret` と同じ規則）。値が RFC 6750 `b64token` に反する（空白・タブ・CR/LF・制御文字など）場合も設定エラー
 - Destination で `hmac_header = "Authorization"`（大小文字無視）と Bearer Token を併用すると設定エラー（Authorization 重複防止）

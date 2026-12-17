@@ -37,7 +37,7 @@ WebSocket ─┘                  ├▶ NATS
                               └▶ SQS
 ```
 
-実装済みの Transport は HTTP Ingress / HTTP Destination、NATS Source / Destination Adapter (#34)、MQTT Source / Destination Adapter (#33)。NATS Adapter は **Core NATS** を対象とし、JetStream (永続化 / Ack / consumer group) は対象外。MQTT Adapter は **MQTT 3.1.1** の QoS 0/1 を対象とし、MQTT 5 / QoS 2 / persistent session は対象外。
+実装済みの Transport は HTTP Ingress / HTTP Destination、NATS Source / Destination Adapter (#34)、MQTT Source / Destination Adapter (#33)。NATS Adapter は **Core NATS** を対象とし、JetStream (永続化 / Ack / consumer group) は対象外。MQTT Adapter は **MQTT 3.1.1** の QoS 0/1 を対象とし、MQTT 5 / QoS 2 / persistent session / Will は対象外。
 
 ## v0.1 のプロセス構成
 
@@ -82,7 +82,7 @@ Destination 単位の Supervisor ではなく、共有 worker pool + SQLite clai
 | `transform` | 宣言的な Event Transformation の検証・適用(純関数、#35) |
 | `config` | TOML パースと検証 |
 | `config_store` | live Config snapshot と SIGHUP hot reload の直列化(#40) |
-| `hmac` / `retry` | 署名と backoff |
+| `hmac` / `bearer` / `retry` | 署名、Bearer 検証、backoff |
 | `storage` | SQLite と Delivery 状態 |
 | `replay` | 保存済み Event の clone と現行ルート再評価(#32) |
 | `accept` | 正規化と受理判定 (HTTP / NATS / MQTT 共通) |
@@ -95,7 +95,7 @@ Destination 単位の Supervisor ではなく、共有 worker pool + SQLite clai
 | `registry` / `supervisor` | actor 参照の共有と監視木 |
 | `cli` / `app` | CLI と起動 |
 
-Basic Replay は HTTP Ingress を経由せず、`storage` から保存済み Event を読み出して `route.plan_deliveries` で現行ルール(フィルタ・condition・transform)を再評価し、`storage.accept` と同じトランザクションで新しい Event と pending Delivery を書き込む。元の Event / Delivery は変更しない。
+Basic Replay は HTTP Ingress を経由せず、`storage` から保存済み Event を読み出して `route.plan_deliveries` で現行ルール(フィルタ・condition・transform)を再評価し、`storage.accept_with_payloads` と同じトランザクションで新しい Event と pending Delivery を書き込む。元の Event / Delivery は変更しない。
 
 Event Transformation(#35) は `transform` の純関数と `route.plan_deliveries` で構成し、Transport Adapter に依存させない。受理時(HTTP Ingress なら `accept.normalize`、NATS Source なら `accept.normalize_nats`、MQTT Source なら `accept.normalize_mqtt`)に route ごとの変換を適用して destination ごとの outbound Envelope JSON を作り、`storage.accept_with_payloads` が元 Event と一緒に `deliveries.payload` へ保存する。Dispatcher は保存済み payload(無ければ元 Event から構築)を HTTP POST、NATS publish、または MQTT publish するだけで、変換ロジックを Transport 側に持たない。変換失敗や destination 衝突は受理前に `422` で拒否される。
 
@@ -103,14 +103,14 @@ Event Transformation(#35) は `transform` の純関数と `route.plan_deliveries
 
 `src/vectum_nats_ffi.erl` は外部依存なしの最小 Core NATS クライアント(Erlang `gen_tcp`/`ssl` + OTP `json`)。NATS Source の接続プロセスは INFO → CONNECT → SUB → PING/PONG を処理し、部分/連結 TCP フレームをストリーム解析する。切断時は capped exponential backoff (500ms〜5000ms) で再接続して再 SUB する。受信 MSG は owner の Gleam worker へ渡され、`accept.normalize_nats` → `route.plan_deliveries` → `ingest.persist` を経て HTTP と同じ SQLite transaction・metrics・ログで永続化される。metadata には `nats.subject` / 任意で `nats.reply` / `nats.queue_group` が小文字キーで入る。
 
-NATS Destination は `delivery.NatsOutgoing` として配送され、Dispatcher worker が 1 回の試行ごとに接続 → INFO → CONNECT → PUB → PING/PONG 確認 → 切断を行う。成功は `Published`、timeout は `TimedOut`、接続/プロトコルエラーは retry 対象、認証・権限エラーは即 dead-letter になる。Core NATS 自体は永続化も Ack も持たないため、Vectum の at-least-once 保証は「受理済み Event を dead-letter になるまで再試行する」ことで実現し、再送時の重複は Consumer が Envelope の `id` で冪等処理する前提。
+NATS Destination は `delivery.NatsOutgoing` として配送され、Dispatcher worker が 1 回の試行ごとに接続 → INFO → CONNECT → PUB → PING/PONG 確認 → 切断を行う。成功は `Published`、timeout は `TimedOut`、接続/プロトコルエラーは retry 対象、認証・権限エラーや server の `max_payload` 超過は permanent failure として即 dead-letter になる。Core NATS 自体は永続化も Ack も持たないため、Vectum の at-least-once 保証は「受理済み Event を dead-letter になるまで再試行する」ことで実現し、再送時の重複は Consumer が Envelope の `id` で冪等処理する前提。
 
 ## MQTT Adapter (#33)
 
-`src/vectum_mqtt_ffi.erl` は外部依存なしの最小 MQTT 3.1.1 クライアント(Erlang `gen_tcp`/`ssl`)。CONNECT / CONNACK / SUBSCRIBE / SUBACK / PUBLISH / PUBACK / PINGREQ / PINGRESP / DISCONNECT を扱い、部分・連結 TCP フレームをストリーム解析する。QoS 0/1 のみ対応し、QoS 2 は設定エラーかつ受信時はプロトコルエラーとして切断する。Source の接続プロセスは clean session で接続し、設定 QoS で購読して、切断時は capped backoff (500ms〜5000ms) で再接続・再購読する。keepalive 間隔で PINGREQ を送り、PINGRESP が返らなければ再接続する。接続プロセスの owner が死んだ場合はソケットを閉じて終了する。
+`src/vectum_mqtt_ffi.erl` は外部依存なしの最小 MQTT 3.1.1 クライアント(Erlang `gen_tcp`/`ssl`)。CONNECT / CONNACK / SUBSCRIBE / SUBACK / PUBLISH / PUBACK / PINGREQ / PINGRESP / DISCONNECT を扱い、部分・連結 TCP フレームをストリーム解析する。QoS 0/1 のみ対応し、QoS 2 は設定エラーかつ受信時はプロトコルエラーとして切断する。予約 QoS 3 の PUBLISH と上限超過の非 PUBLISH フレームもプロトコルエラーとして切断・再接続する。Source の接続プロセスは clean session で接続し、設定 QoS で購読して、切断時は capped backoff (500ms〜5000ms) で再接続・再購読する。keepalive 間隔で PINGREQ を送り、PINGRESP が返らなければ再接続する。接続プロセスの owner が死んだ場合はソケットを閉じて終了する。
 
-受信 PUBLISH は owner の Gleam worker (`mqtt_source.gleam`) へ渡され、`accept.normalize_mqtt` → `route.plan_deliveries` → `ingest.persist` を経て HTTP / NATS と同じ SQLite transaction・metrics・ログで永続化される。metadata には `mqtt.topic` / `mqtt.qos` / `mqtt.retain` が小文字キーで入る。QoS 1 の PUBACK は永続化成功、または invalid JSON / missing type / no route / transform 失敗 / oversize などの恒久的な拒否が確定してから返す(拒否メッセージの無限再配信を防ぐ)。shutdown 中の破棄、storage 障害、panic 時は ack しない。payload 上限は `[server].max_body_bytes` で、超過フレームはペイロードをバッファせず読み捨てて拒否する。
+受信 PUBLISH は owner の Gleam worker (`mqtt_source.gleam`) へ渡され、`accept.normalize_mqtt` → `route.plan_deliveries` → `ingest.persist` を経て HTTP / NATS と同じ SQLite transaction・metrics・ログで永続化される。metadata には `mqtt.topic` / `mqtt.qos` / `mqtt.retain` が小文字キーで入る。QoS 1 の PUBACK は永続化成功、または invalid JSON / missing type / no route / transform 失敗 / oversize などの恒久的な拒否が確定してから返す(拒否メッセージの無限再配信を防ぐ)。shutdown 中の破棄、storage 障害、panic 時は ack しない。payload 上限は `[server].max_body_bytes` で、上限超過の PUBLISH はペイロードをバッファせず読み捨てて拒否する(非 PUBLISH フレームの過大 remaining length はプロトコルエラーとして切断・再接続)。
 
-MQTT Destination は `delivery.MqttOutgoing` として配送され、1 回の試行ごとに接続 → CONNECT → CONNACK → PUBLISH → (QoS 1 は PUBACK、QoS 0 は PING/PONG) → DISCONNECT → 切断を行う。body は HTTP / NATS と同じく保存済み transform snapshot(無ければ Envelope)。`retain` 設定は PUBLISH の retain フラグへ反映する。成功は `Published`、timeout は `TimedOut`、接続/プロトコルエラーは retry 対象、CONNACK の認証・権限エラー(return code 4/5)は `PermanentFailure` として即 dead-letter になる。MQTT 3.1.1 は broker 側の永続化を前提にしないため、配信保証は Vectum の受理・再試行による at-least-once で、QoS 1 の retry による重複は Consumer が Envelope の `id` で冪等処理する前提。QoS 0 は broker 層で at-most-once、retained message の保存・配信は接続先 broker の挙動に従う。
+MQTT Destination は `delivery.MqttOutgoing` として配送され、1 回の試行ごとに接続 → CONNECT → CONNACK → PUBLISH → (QoS 1 は PUBACK、QoS 0 は PINGREQ/PINGRESP) → DISCONNECT → 切断を行う。body は HTTP / NATS と同じく保存済み transform snapshot(無ければ Envelope)。`retain` 設定は PUBLISH の retain フラグへ反映する。成功は `Published`、timeout は `TimedOut`、接続/プロトコルエラーは retry 対象、CONNACK の認証・権限エラー(return code 4/5)は `PermanentFailure` として即 dead-letter になる。MQTT 3.1.1 は broker 側の永続化を前提にしないため、配信保証は Vectum の受理・再試行による at-least-once で、QoS 1 の retry による重複は Consumer が Envelope の `id` で冪等処理する前提。QoS 0 は broker 層で at-most-once、retained message の保存・配信は接続先 broker の挙動に従う。
 
-MQTT Source は `MqttManager` 配下で source ごとに unlinked worker として起動され、live config の追加・削除・broker/topic/qos/credentials 変更を 200ms 間隔の照合で反映する。broker 障害・worker kill は HTTP Ingress / Dispatcher / Storage / NATS Adapter に影響せず、manager が capped backoff で worker を再起動する。`mqtts://` はシステム CA での `verify_peer` + ホスト名検証を行う(自動テストは平文 fake broker のみで、TLS ハンドシェイクは未テスト)。
+MQTT Source は `MqttManager` 配下で source ごとに unlinked worker として起動され、live config の追加・削除・broker/topic/qos/credentials 変更を 200ms 間隔の照合で反映する。broker 障害・worker kill は HTTP Ingress / Dispatcher / Storage / NATS Adapter に影響せず、manager が capped backoff で worker を再起動する。`mqtts://` はシステム CA での `verify_peer` + ホスト名検証を行い、TLS 検証はテスト用 TLS 終端プロキシとテスト CA 注入で自動テストしている(詳細は [security.md](./security.md) / [decisions.md](./decisions.md))。

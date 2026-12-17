@@ -5,10 +5,10 @@
 構造化 JSON 1 行を標準出力へ出す。
 
 ```json
-{"level":"info","msg":"event_accepted","event_id":"...","source":"github","event_type":"push"}
+{"level":"info","time":"2026-08-23T00:00:00Z","msg":"event_accepted","event_id":"...","source":"github","event_type":"push","deliveries":"1"}
 ```
 
-時刻は `time` キーに RFC 3339 形式で出力する。
+時刻は `time` キーに RFC 3339 形式で出力する。フィールド値はすべて JSON 文字列として出力する。
 
 主なメッセージ (いずれも `msg` フィールドの値):
 
@@ -20,7 +20,7 @@
 - `delivery_claim_failed` — claim_due の取得失敗
 - `delivery_success` — 配送成功
 - `delivery_retry` — retry スケジュール
-- `delivery_failed` — 配送失敗(リトライ予定)
+- `delivery_failed` — 配送前の内部エラー(Event 取得失敗・未知 destination など)。retry ポリシーを適用して `delivery_retry` / `delivery_dead` へ進む
 - `delivery_dead` — dead letter 移行
 - `delivery_persist_failed` — 配送結果の永続化失敗
 - `delivery_stale` — stale(古い)delivering 行を検知し mark を無視
@@ -33,24 +33,24 @@
 - `shutdown_complete` — graceful shutdown 完了
 - `config_reloaded` — 設定 hot reload 成功(`config`: 設定パス、`sources` / `destinations` / `routes` / `warnings` 件数)。secret 値は含まない(#40)
 - `config_reload_failed` — 設定 hot reload 失敗(`config`: 設定パス、`reason`: `invalid_config` / `immutable_change`、`error`)。旧設定を維持し、secret 値は含まない(#40)
-- `nats_worker_started` / `nats_worker_stopped` — NatsManager による source worker の起動・停止(`source`, `broker` / `reason`)
-- `nats_worker_exited` / `nats_worker_restarting` — source worker の異常終了検知と backoff 再起動(`source`, `failures`, `delay_ms`)
+- `nats_worker_started` / `nats_worker_stopped` — NatsManager による source worker の起動(`source`, `broker`)・停止(`source`, `reason`)
+- `nats_worker_exited` / `nats_worker_restarting` — source worker の異常終了検知(`source`)と backoff 再起動(`source`, `failures`, `delay_ms`)
 - `nats_connecting` — source worker が FFI 接続プロセスを起動(`source`, `broker`)
 - `nats_connected` — NATS 接続 + SUB + PONG に成功(`source`, `broker`)
 - `nats_disconnected` — NATS 接続断・接続失敗(`source`, `broker`, `reason`)
 - `nats_reconnecting` — capped backoff で再接続待ち(`source`, `broker`, `reason`, `backoff_ms`)
 - `nats_error` — NATS 接続プロセスのエラー・処理 panic 等(`source`, `broker`, `reason`)
-- `nats_message_rejected` — NATS 受信メッセージ拒否(`source`, `subject`, `status`, `reason`。oversize は `size` も)。同じ拒否で `event_rejected` も出る(`events_rejected_total` は 1 回だけ加算)
+- `nats_message_rejected` — NATS 受信メッセージ拒否(`source`, `subject`, `status`, `reason`。oversize は `size` も)。通常の受理前拒否では `event_rejected` も出て `events_rejected_total` は 1 回だけ加算される。永続化失敗時は `persist_failed` とこのログ、storage 利用不可時はこのログのみが出る(後者は `events_rejected_total` を加算しない)
 - `nats_message_dropped` — shutdown 中などで NATS メッセージを受理せず破棄(`source`, `subject`, `reason`)
 - `nats_publish_failed` — NATS Destination の publish 失敗(`broker`, `subject`, `error`)。認証情報は含まない
-- `mqtt_worker_started` / `mqtt_worker_stopped` — MqttManager による source worker の起動・停止(`source`, `broker` / `reason`)
-- `mqtt_worker_exited` / `mqtt_worker_restarting` — source worker の異常終了検知と backoff 再起動(`source`, `failures`, `delay_ms`)
+- `mqtt_worker_started` / `mqtt_worker_stopped` — MqttManager による source worker の起動(`source`, `broker`)・停止(`source`, `reason`)
+- `mqtt_worker_exited` / `mqtt_worker_restarting` — source worker の異常終了検知(`source`)と backoff 再起動(`source`, `failures`, `delay_ms`)
 - `mqtt_connecting` — source worker が FFI 接続プロセスを起動(`source`, `broker`, `topic`)
 - `mqtt_connected` — MQTT 接続 + SUBSCRIBE + SUBACK に成功(`source`, `broker`)
 - `mqtt_disconnected` — MQTT 接続断・接続失敗(`source`, `broker`, `reason`)
 - `mqtt_reconnecting` — capped backoff で再接続待ち(`source`, `broker`, `reason`, `backoff_ms`)。backoff は最大 5 秒のため障害中もログは約 5 秒間隔
 - `mqtt_error` — MQTT 接続プロセスのエラー・処理 panic 等(`source`, `broker`, `reason`)
-- `mqtt_message_rejected` — MQTT 受信メッセージ拒否(`source`, `topic`, `status`, `reason`。oversize は `size` も)。同じ拒否で `event_rejected` も出る(`events_rejected_total` は 1 回だけ加算)
+- `mqtt_message_rejected` — MQTT 受信メッセージ拒否(`source`, `topic`, `status`, `reason`。oversize は `size` も)。通常の受理前拒否では `event_rejected` も出て `events_rejected_total` は 1 回だけ加算される。永続化失敗時は `persist_failed` とこのログ、storage 利用不可時はこのログのみが出る(後者は `events_rejected_total` を加算せず ack もしない)
 - `mqtt_message_dropped` — shutdown 中などで MQTT メッセージを受理せず破棄(`source`, `topic`, `reason`)
 - `mqtt_publish_failed` — MQTT Destination の publish 失敗(`broker`, `topic`, `error`)。認証情報は含まない
 
@@ -63,7 +63,7 @@
 | 名前 | 型 | 説明 |
 | --- | --- | --- |
 | `events_received_total` | counter | 永続化後に受理した数 |
-| `events_rejected_total` | counter | 受理前に拒否した数 |
+| `events_rejected_total` | counter | 受理前に拒否した数と永続化に失敗した数 |
 | `deliveries_total` | counter | 配送試行数 |
 | `deliveries_success_total` | counter | 配送成功数 |
 | `deliveries_retry_total` | counter | retry した数 |
@@ -71,10 +71,10 @@
 | `deliveries_reaped_total` | counter | 滞留 delivering の再開数(reaper) |
 | `retention_deleted_deliveries_total` | counter | 自動 retention prune で削除した terminal Delivery 数（`succeeded` + `dead_letter`） |
 | `retention_deleted_events_total` | counter | 自動 retention prune で削除した孤児 Event 数 |
-| `delivery_latency_milliseconds_sum` | counter | 配送レイテンシ合計（ミリ秒） |
-| `delivery_latency_milliseconds_count` | counter | レイテンシ件数 |
-| `delivery_latency_seconds` | histogram | 配送レイテンシ(秒)。`_bucket{le="…"}`(累積) / `_sum` / `_count`。境界はミリ秒で 5 / 10 / 25 / 50 / 100 / 250 / 500 / 1000 / 2500 / 5000 / 10000 + `+Inf`(#42) |
-| `pending_deliveries` | gauge | 未完了 Delivery |
+| `delivery_latency_milliseconds_sum` | counter | 成功配送のレイテンシ合計（ミリ秒） |
+| `delivery_latency_milliseconds_count` | counter | 成功配送のレイテンシ件数 |
+| `delivery_latency_seconds` | histogram | 成功配送のレイテンシ(秒)。`_bucket{le="…"}`(累積) / `_sum` / `_count`。境界はミリ秒で 5 / 10 / 25 / 50 / 100 / 250 / 500 / 1000 / 2500 / 5000 / 10000 + `+Inf`(#42) |
+| `pending_deliveries` | gauge | 未完了 Delivery(`pending` + `delivering` + `retry_scheduled`) |
 
 仕様ドラフトの候補名は `delivery_latency_seconds` ヒストグラムと `events_accepted_total` だった。`delivery_latency_seconds` ヒストグラムを実装し(#42)、ミリ秒の sum/count は後方互換のため残している。
 
@@ -89,4 +89,4 @@ histogram_quantile(0.95, sum(rate(delivery_latency_seconds_bucket[5m])) by (le))
 | パス | 意味 |
 | --- | --- |
 | `GET /health` | プロセス生存 |
-| `GET /ready` | SQLite に到達できる。失敗時は `503` |
+| `GET /ready` | SQLite に到達でき、受付可能。shutdown 中または失敗時は `503` |

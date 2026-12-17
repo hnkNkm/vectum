@@ -65,7 +65,9 @@ op = "eq"
 value = "push"
 ```
 
-プレフィックスがない場合は従来どおり Data の dotted path を解釈する。Metadata のキーは大小文字を区別しない(`X-GitHub-Event` と `x-github-event` は同じヘッダにマッチ)。値は文字列として比較する。
+プレフィックスがない場合は従来どおり Data の dotted path を解釈する。Metadata のキーは大小文字を区別しない(`X-GitHub-Event` と `x-github-event` は同じヘッダにマッチ)。Metadata の値は文字列として保持するが、フィルタの `value` が数値の場合は数値として解釈して比較する。
+
+`eq` / `neq` / 比較演算子 / `contains` は、対象 path が存在しない場合 False になる。フィールドが存在しないことは `not_exists` で表現する。
 
 ## Grouped condition(AND / OR)
 

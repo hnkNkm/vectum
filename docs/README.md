@@ -19,7 +19,7 @@
 | [cli.md](./cli.md) | CLI |
 | [observability.md](./observability.md) | ログ、メトリクス、health |
 | [operations.md](./operations.md) | デプロイ、運用、スケール境界 |
-| [roadmap.md](./roadmap.md) | 将来拡張 |
+| [roadmap.md](./roadmap.md) | 実装済みの範囲と将来拡張 |
 | [decisions.md](./decisions.md) | v0.1 で固定した実装判断 |
 | [spec-compliance.md](./spec-compliance.md) | 仕様に対する実装の充足状況 |
 

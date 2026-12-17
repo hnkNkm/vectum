@@ -10,16 +10,17 @@ Internet なしで起動、設定、配送、再配送、監視ができる。De
 
 ## デプロイ
 
-単一バイナリ、または Docker。
+単一プロセス(erlang-shipment)、または Docker。
 
-イメージ既定は `examples/docker.toml` を `/config/router.toml` に焼き込む。`storage.path` は `/data/router.db`、listen は `0.0.0.0:8080`。`/app` は root 所有のため、相対パス `./router.db` だと `vectum` ユーザーで書けない。
+イメージ既定は `examples/docker.toml` を `/config/router.toml` に焼き込む。`storage.path` は `/data/router.db`、listen は `0.0.0.0:8080`。`/app` は root 所有のため、相対パス `./router.db` だと `vectum` ユーザーで書けない。イメージは非 root の uid 10001 (`vectum`) で起動するため、`/data` には名前付きボリュームを使うか、bind mount 側の所有権を合わせること (`chown 10001` するか `--user` で起動)。
 
 > 既定設定の Destination は動作確認用のプレースホルダ(`127.0.0.1`)のため、上書きしない限り配送は失敗し dead-letter になる。コンテナを公開するネットワークに置く場合は、必ず Source に認証(HMAC または Bearer Token)を設定すること。
 
 ```bash
+docker build -t vectum:0.1.0 .
 docker run --rm -p 8080:8080 \
-  -v ./data:/data \
-  vectum
+  -v vectum-data:/data \
+  vectum:0.1.0
 ```
 
 独自設定を載せる場合は `storage.path` を `/data` 配下にし、データ用ボリュームを同じパスにマウントする。
@@ -28,8 +29,8 @@ docker run --rm -p 8080:8080 \
 docker run --rm -p 8080:8080 \
   -v ./router.toml:/config/router.toml:ro \
   -e VECTUM_CONFIG=/config/router.toml \
-  -v ./data:/data \
-  vectum
+  -v vectum-data:/data \
+  vectum:0.1.0
 ```
 
 Ingress の TLS は reverse proxy に委譲する。
@@ -65,8 +66,10 @@ vectum deliveries show <delivery-id> --config router.toml
 
 保存済み Event を再投入したい場合は `vectum events replay <event-id>` を使う。
 指定 Event を新しい Event ID と現在時刻で clone し、metadata に元 Event ID
-(`replayed_from`) を記録したうえで、現在の `[[routes]]` を再評価して一致する
-destination の pending Delivery を追加する。元の Event / Delivery は変更しない。
+(`replayed_from`) を記録したうえで、現在の `[[routes]]`(filters / condition /
+`[routes.transform]` を含む)を再評価して一致する destination の pending
+Delivery を追加する。元の Event / Delivery は変更しない。変換失敗・destination
+衝突時は書き込み前に exit 1 で終了する。
 
 ```bash
 vectum events replay <event-id> --config router.toml
@@ -205,13 +208,17 @@ LB や orchestrator は `/ready` を drain・再起動判定に使い、`/health
   再接続は worker が継続する
 - SIGTERM / SIGINT では shutdown フラグを立てて新規 NATS メッセージを受理せず、manager
   が worker に停止を通知して接続を閉じる。猶予超過時はプロセス終了とともに切断される
-- 観測: `nats_worker_*` / `nats_connected` / `nats_disconnected` / `nats_reconnecting` /
-  `nats_error` / `nats_message_rejected` / `nats_publish_failed` ログと、共通の
-  `events_received_total` / `events_rejected_total` / Delivery メトリクスを使う
+- 観測: `nats_worker_*` / `nats_connecting` / `nats_connected` / `nats_disconnected` /
+  `nats_reconnecting` / `nats_error` / `nats_message_rejected` / `nats_message_dropped` /
+  `nats_publish_failed` ログと、共通の `events_received_total` /
+  `events_rejected_total` / Delivery メトリクスを使う
 - Core NATS に対応し、JetStream は使用しない。broker 側の永続化・Ack・consumer group・
   offset 管理はなく、配送保証は Vectum の SQLite 永続化 + 再試行による at-least-once
   (重複は Consumer が Envelope ID で冪等処理する)。NATS 障害中に sub がいないメッセージは
   broker に保持されないため、必要な場合は NATS 側の JetStream や別 Broker を併用する
+- `tls://` はシステム CA での `verify_peer` + ホスト名検証を行い、テスト用 TLS 終端
+  プロキシとテスト CA の一時注入で信頼できない証明書拒否・trusted CA 正常系・
+  ホスト名不一致拒否を検証している(外部 broker 不要、本番検証設定は変更なし)
 
 ## MQTT Adapter の運用 (#33)
 
@@ -220,8 +227,8 @@ LB や orchestrator は `/ready` を drain・再起動判定に使い、`/health
 [delivery.md](./delivery.md) を参照。
 
 - 対象は MQTT 3.1.1 の QoS 0/1 と `mqtt://` / `mqtts://`。MQTT 5、QoS 2、persistent
-  session、Will は使わない。QoS 2 は設定エラー、購読後に QoS 2 PUBLISH を受けた場合は
-  プロトコルエラーとして切断・再接続する
+  session、Will は使わない。QoS 2 は設定エラー、購読後に QoS 2 / 予約 QoS 3 PUBLISH を
+  受けた場合はプロトコルエラーとして切断・再接続する
 - 認証は `username` + `password` / `password_env` を環境変数から渡す。broker URL に
   credentials を埋め込む設定は拒否される。秘密値はログ・エラー・`last_error` に出力されない
 - MQTT source は broker 障害・切断時に capped backoff (500ms〜5000ms) で自動再接続し、
@@ -241,9 +248,10 @@ LB や orchestrator は `/ready` を drain・再起動判定に使い、`/health
 - QoS 1 source メッセージの PUBACK は永続化成功、または invalid JSON / missing type /
   no route / transform 失敗 / oversize の恒久的な拒否の確定後に返す。shutdown 破棄、
   storage 障害、panic 時は ack しない。QoS 0 は ack しない
-- payload 上限は `[server].max_body_bytes`。超過メッセージは payload をバッファせず
-  読み捨てて拒否し、adapter は生き続ける
-- Destination は 1 試行ごとに接続し、QoS 1 は PUBACK、QoS 0 は PING/PINGRESP を確認して
+- payload 上限は `[server].max_body_bytes`。上限超過の PUBLISH は payload をバッファせず
+  読み捨てて拒否し、adapter は生き続ける。上限を超える remaining length の非 PUBLISH
+  フレームはプロトコルエラーとして切断・再接続する
+- Destination は 1 試行ごとに接続し、QoS 1 は PUBACK、QoS 0 は PINGREQ/PINGRESP を確認して
   切断する。connect / timeout / protocol error は retry、CONNACK の認証・権限エラー
   (return code 4/5) は即 dead-letter。`retain` は PUBLISH フラグへ反映するが、retained
   message の保存・配信・削除は broker の仕様に従う
@@ -255,8 +263,9 @@ LB や orchestrator は `/ready` を drain・再起動判定に使い、`/health
   `mqtt_error` / `mqtt_message_rejected` / `mqtt_message_dropped` / `mqtt_publish_failed`
   ログと、共通の `events_received_total` / `events_rejected_total` / Delivery メトリクスを
   使う。再接続待ちは最大 5 秒の backoff のため、障害中もログは最大でも約 5 秒間隔に抑えられる
-- `mqtts://` はシステム CA での `verify_peer` + ホスト名検証を行う。TLS ハンドシェイクの
-  自動統合テストはない(CI は平文 fake broker を使用)
+- `mqtts://` はシステム CA での `verify_peer` + ホスト名検証を行う。テスト用 TLS 終端
+  プロキシとテスト CA の一時注入により、信頼できない証明書拒否・trusted CA 正常系・
+  ホスト名不一致拒否を自動テストで検証している(外部 broker 不要、本番検証設定は変更なし)
 
 ## スケール境界
 

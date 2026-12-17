@@ -48,8 +48,9 @@ subject は設定された concrete subject。HMAC / Bearer / HTTP ヘッダは�
   NATS 側の永続化・Ack はない
 - 接続失敗・タイムアウト・プロトコルエラーは retry 対象(`[delivery]` の
   backoff / `max_attempts` に従う)
-- server の `-ERR` が認証・権限違反の場合は再試行しても回復しない permanent
-  error として即 dead-letter にする
+- server の `-ERR` が認証・権限違反の場合や、publish body が server の
+  `max_payload` を超える場合は再試行しても回復しない permanent error として
+  即 dead-letter にする
 - timeout は Destination の `timeout_ms`、省略時は `[delivery].timeout_ms`
 - retry / `dead retry` は保存済み payload snapshot をそのまま再 publish する。
   重複が起こり得るため Consumer は Envelope の `id` で冪等処理することを推奨
@@ -92,13 +93,13 @@ password_env = "MQTT_PASSWORD"
   かは接続先 Broker の仕様に従う。Vectum は retain フラグを付けるだけで、retained
   message の削除・TTL・保持期間は管理しない(必要なら空 payload を retain で publish する
   等、Broker の規則に従う)
-- MQTT 5、QoS 2、persistent session は対象外
+- MQTT 5、QoS 2、persistent session、Will は対象外
 
 `timeout_ms` を省略すると `[delivery].timeout_ms`（既定 10000）を使う。
 
 ## Event Transformation と配送 (#35)
 
-`[routes.transform]` がある Event は、受理時に変換済みの outbound Envelope JSON を生成し、Delivery ごとに `deliveries.payload` へ保存する。Dispatcher はその snapshot をそのまま POST body として使う。
+`[routes.transform]` がある Event は、受理時に変換済みの outbound Envelope JSON を生成し、Delivery ごとに `deliveries.payload` へ保存する。Dispatcher はその snapshot をそのまま送信 body として使う(HTTP は POST body、NATS / MQTT は publish payload)。
 
 - `deliveries.payload` が NULL の Delivery(transform なし / 既存 DB の旧行)は、保存済み Event から Envelope を組み立てる
 - 同じ Delivery の retry / `dead retry` は保存済み payload を再送する。受理後に設定を変更・再起動しても、pending の Delivery の body は変わらない(snapshot 固定)
@@ -139,7 +140,7 @@ concurrency = 8
 | timeout / connection error | retry |
 | NATS / MQTT timeout・接続失敗・protocol error | retry |
 | その他 HTTP 4xx / 3xx | fail（dead letter へ） |
-| NATS 認証・権限エラー (`-ERR` permanent) / MQTT CONNACK 4・5 | fail（即 dead letter へ） |
+| NATS 認証・権限エラー (`-ERR` permanent) / NATS `max_payload` 超過 / MQTT CONNACK 4・5 | fail（即 dead letter へ） |
 
 Backoff は exponential + equal jitter。上限は `max_backoff_ms`(既定 60s)。
 
@@ -162,7 +163,7 @@ retry 対象 (408 / 429 / 5xx) の応答に有効な `Retry-After` ヘッダが�
 ## 状態
 
 ```text
-pending → delivering → success
+pending → delivering → succeeded
                    ├→ retry_scheduled → pending
                    └→ dead_letter
 ```

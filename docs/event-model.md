@@ -1,6 +1,6 @@
 # Event Model
 
-Transport 非依存の共通 Event Envelope。HTTP Webhook も MQTT Message も、内部では同じ形に正規化する。
+Transport 非依存の共通 Event Envelope。HTTP Webhook も NATS / MQTT Message も、内部では同じ形に正規化する。
 
 ## Envelope
 
@@ -24,15 +24,14 @@ Transport 非依存の共通 Event Envelope。HTTP Webhook も MQTT Message も�
 | `data` | はい | 正規化後の Payload |
 | `metadata` | いいえ | HTTP headers、NATS subject / reply / queue_group (`nats.subject` / `nats.reply` / `nats.queue_group`)、MQTT topic / qos / retain (`mqtt.topic` / `mqtt.qos` / `mqtt.retain`)。いずれも小文字キー |
 
-`id` は UUID v7。仕様は ULID も候補としていたが、v0.1 では UUID v7 に固定した。
+`id` は UUID v7。仕様は ULID も候補としていたが、v0.1 では UUID v7 に固定した。`vectum events replay` で作られた Event の `metadata` には元 Event ID を `replayed_from` として記録する。
 
 ## Event Type の決定順
 
-1. Source 設定の `type_from_header`（HTTP Header）
-2. Source 設定の `type_from_json`（JSON フィールド）
-3. Source 設定の `type_fixed`
+- HTTP Source: `type_from_header`（HTTP Header）→ `type_from_json`（JSON フィールド）→ `type_fixed`
+- NATS / MQTT Source: `type_from_json` → `type_fixed`（`type_from_header` は使えない）
 
-いずれも取れない場合は受理しない。
+HTTP の header 値や JSON 値が空・空白のみの場合は未取得として次の設定にフォールバックする。いずれも取れない場合は受理しない。
 
 ## Event Data と JSON 値
 
@@ -55,7 +54,7 @@ Route ごとに宣言的な変換を設定できる。任意コードやスク�
 - **対象**: Event `data`(JSON Object)の field 操作と、Envelope `type` の差し替え
 - **対象外**: Envelope `id` / `source` / `time` / `metadata` は変更しない。Metadata は受信ヘッダ由来の値をそのまま保持する
 - **タイミング**: 受理時(および `vectum events replay` 時)に Routing Core の純関数として適用する。Transport Adapter には依存しない。ルートのフィルタ評価は変換前の Event に対して行う
-- **保持**: SQLite の `events` には元の Event をそのまま保存し、変換後の送信 Envelope JSON は Delivery ごとに `deliveries.payload` へ snapshot として保存する。`deliveries.payload` が NULL の Delivery は元 Event から Envelope を組み立てる(変換なし・旧行)
+- **保持**: SQLite の `events` には元の Event をそのまま保存し、変換後の送信 Envelope JSON は Delivery ごとに `deliveries.payload` へ snapshot として保存する。`deliveries.payload` が NULL の Delivery は元 Event から Envelope を組み立てる(変換なし / 変換結果が元 Envelope と同一 / 旧行)
 - **操作順**: `select` → `drop` → `rename` → `map` → `set` → `type`。詳細は [routing.md](./routing.md#event-transformation-35)
 - **path**: object の dotted path(空でない segment を `.` で連結)。配列添字は扱わない。`data` が object でない場合、field 操作を設定していると変換失敗になる(`type` のみの変換は配列などでも適用可能)
 - **欠損と null**: 参照元 path が存在しない `rename` / `map` は何も書かずにスキップする。値が `Null` の場合は存在する値として移動・コピーする
