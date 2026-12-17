@@ -196,7 +196,7 @@ increase_backoff(Backoff) ->
 reconnect_wait(Cfg, Backoff, Reason) ->
     Owner = maps:get(owner, Cfg),
     OwnerMon = maps:get(owner_mon, Cfg),
-    send_event(Owner, <<"reconnecting">>, Reason, <<>>, 0, 0, 0, 0, Backoff),
+    send_event(Owner, <<"reconnecting">>, Reason, <<>>, 0, 0, 0, Backoff, 0),
     receive
         stop ->
             exit(normal);
@@ -519,8 +519,8 @@ parse_frames(St) ->
             {error, Reason};
         {ok, Type, Flags, Len, AfterRl} ->
             Limit = frame_limit(St),
-            case Type =:= 3 andalso Len > Limit of
-                true ->
+            case {Type, Len > Limit} of
+                {3, true} ->
                     case handle_large_publish(St, Flags, Len, AfterRl) of
                         {ok, St2} ->
                             parse_frames(St2);
@@ -529,7 +529,9 @@ parse_frames(St) ->
                         {error, Reason} ->
                             {error, Reason}
                     end;
-                false ->
+                {_, true} ->
+                    {error, <<"protocol: frame too large">>};
+                {_, false} ->
                     case byte_size(AfterRl) >= Len of
                         false ->
                             {ok, St};
@@ -555,6 +557,8 @@ handle_large_publish(St, Flags, Len, AfterRl) ->
     case Qos of
         2 ->
             {error, <<"protocol: QoS 2 is not supported">>};
+        3 ->
+            {error, <<"protocol: invalid QoS 3">>};
         _ ->
             case AfterRl of
                 <<TLen:16/big, _/binary>> when TLen > 0 ->
@@ -653,6 +657,8 @@ process_publish(St, Flags, Body) ->
     case Qos of
         2 ->
             {error, <<"protocol: QoS 2 is not supported">>};
+        3 ->
+            {error, <<"protocol: invalid QoS 3">>};
         _ ->
             case parse_utf8(Body) of
                 {error, Reason} ->
