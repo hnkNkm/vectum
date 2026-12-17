@@ -3,6 +3,7 @@ import gleam/int
 import gleam/list
 import gleam/string
 import vectum/nats_ffi
+import vectum/publish_error
 
 @external(erlang, "nats_ffi", "start")
 fn server_start() -> Int
@@ -80,13 +81,10 @@ pub fn publish_without_credentials_omits_auth_fields_test() {
 pub fn publish_to_unavailable_broker_returns_connect_error_test() {
   let port = server_start()
   server_stop(port)
-  case nats_ffi.publish(broker(port), "", "", "", "out.events", "{}", 1000) {
-    Error(reason) -> {
-      assert string.starts_with(reason, "connect: ")
-      assert !string.contains(reason, "secret")
-    }
-    Ok(_) -> panic as "expected connect failure"
-  }
+  let assert Error(publish_error.Retryable(reason)) =
+    nats_ffi.publish(broker(port), "", "", "", "out.events", "{}", 1000)
+  assert string.starts_with(reason, "connect: ")
+  assert !string.contains(reason, "secret")
 }
 
 pub fn publish_times_out_when_server_never_sends_info_test() {
@@ -94,7 +92,7 @@ pub fn publish_times_out_when_server_never_sends_info_test() {
   let result =
     nats_ffi.publish(broker(port), "", "", "", "out.events", "{}", 120)
   server_stop(port)
-  assert result == Error("timeout")
+  assert result == Error(publish_error.Timeout)
 }
 
 pub fn publish_auth_error_is_classified_permanent_test() {
@@ -110,13 +108,10 @@ pub fn publish_auth_error_is_classified_permanent_test() {
       2000,
     )
   server_stop(port)
-  case result {
-    Error(reason) -> {
-      assert string.starts_with(reason, "permanent: ")
-      assert string.contains(reason, "Authorization Violation")
-    }
-    Ok(_) -> panic as "expected auth error"
-  }
+  let assert Error(publish_error.Permanent(reason)) = result
+  assert string.contains(reason, "Authorization Violation")
+  assert !string.contains(reason, "permanent:")
+  assert !string.contains(reason, "bad-token")
 }
 
 pub fn publish_server_max_payload_no_pong_and_protocol_error_test() {
@@ -132,7 +127,8 @@ pub fn publish_server_max_payload_no_pong_and_protocol_error_test() {
       "123456789",
       1000,
     )
-  assert too_big == Error("permanent: payload exceeds server max_payload")
+  assert too_big
+    == Error(publish_error.Permanent("payload exceeds server max_payload"))
   assert server_published(limit_port) == []
   let at_limit =
     nats_ffi.publish(
@@ -157,7 +153,7 @@ pub fn publish_server_max_payload_no_pong_and_protocol_error_test() {
     1000,
   )
   server_stop(no_pong_port)
-  assert no_pong == Error("timeout")
+  assert no_pong == Error(publish_error.Timeout)
 
   // Non-auth server -ERR is a retryable protocol error, not permanent.
   let error_port = server_start_publish_error()
@@ -176,11 +172,40 @@ pub fn publish_server_max_payload_no_pong_and_protocol_error_test() {
     1000,
   )
   server_stop(error_port)
-  let assert Error(reason) = error_result
+  let assert Error(publish_error.Retryable(reason)) = error_result
   assert string.starts_with(reason, "protocol: ")
   assert string.contains(reason, "Unknown Protocol Operation")
   assert !string.contains(reason, "permanent:")
   assert !string.contains(reason, "tok-secret")
+}
+
+@external(erlang, "vectum_nats_ffi", "publish")
+fn raw_publish(
+  broker: Int,
+  token: Int,
+  username: Int,
+  password: Int,
+  subject: Int,
+  payload: Int,
+  timeout_ms: Int,
+) -> Result(Nil, publish_error.PublishError)
+
+@external(erlang, "vectum_nats_ffi", "source_start")
+fn raw_source_start(
+  broker: Int,
+  token: Int,
+  username: Int,
+  password: Int,
+  subject: Int,
+  queue_group: Int,
+  max_bytes: Int,
+  owner: Int,
+) -> Result(process.Pid, String)
+
+pub fn ffi_invalid_arguments_return_errors_test() {
+  assert raw_publish(1, 2, 3, 4, 5, 6, 7)
+    == Error(publish_error.Retryable("invalid arguments"))
+  assert raw_source_start(1, 2, 3, 4, 5, 6, 7, 8) == Error("invalid arguments")
 }
 
 pub fn source_process_connects_subscribes_and_replies_pong_test() {

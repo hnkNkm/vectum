@@ -1716,3 +1716,97 @@ pub fn immutable_changes_rejects_server_and_storage_test() {
     string.contains(message, "storage.path")
   })
 }
+
+pub fn source_blank_type_selectors_are_rejected_test() {
+  let cases = [
+    #("type_from_header = \"\"", "type_from_header"),
+    #("type_from_header = \"   \"", "type_from_header"),
+    #("type_from_json = \"\"", "type_from_json"),
+    #("type_from_json = \"   \"", "type_from_json"),
+    #("type_fixed = \"\"", "type_fixed"),
+    #("type_fixed = \"   \"", "type_fixed"),
+  ]
+  list.each(cases, fn(entry) {
+    let toml = "
+[[sources]]
+name = \"s\"
+" <> entry.0 <> "
+[[destinations]]
+name = \"ok\"
+url = \"http://127.0.0.1/x\"
+[[routes]]
+name = \"r\"
+source = \"s\"
+event = \"ping\"
+destinations = [\"ok\"]
+"
+    let assert Error(config.ConfigError(messages)) =
+      config.parse_with(toml, getenv)
+    assert list.any(messages, fn(message) {
+      string.contains(message, entry.1)
+      && string.contains(message, "must not be blank")
+    })
+  })
+}
+
+pub fn source_type_from_json_rejects_invalid_dotted_path_test() {
+  let toml =
+    "
+[[sources]]
+name = \"s\"
+type_from_json = \"a..b\"
+[[destinations]]
+name = \"ok\"
+url = \"http://127.0.0.1/x\"
+[[routes]]
+name = \"r\"
+source = \"s\"
+event = \"ping\"
+destinations = [\"ok\"]
+"
+  let assert Error(config.ConfigError(messages)) =
+    config.parse_with(toml, getenv)
+  assert list.any(messages, fn(message) {
+    string.contains(message, "type_from_json")
+    && string.contains(message, "is not a valid dotted path")
+  })
+}
+
+pub fn empty_or_blank_route_event_is_rejected_test() {
+  list.each(["", "   "], fn(event_value) {
+    let toml = "
+[[sources]]
+name = \"s\"
+type_fixed = \"ping\"
+[[destinations]]
+name = \"ok\"
+url = \"http://127.0.0.1/x\"
+[[routes]]
+name = \"r\"
+source = \"s\"
+event = \"" <> event_value <> "\"
+destinations = [\"ok\"]
+"
+    let assert Error(config.ConfigError(messages)) =
+      config.parse_with(toml, getenv)
+    assert list.any(messages, fn(message) {
+      string.contains(message, "route r event must not be empty")
+    })
+  })
+
+  let wildcard =
+    "
+[[sources]]
+name = \"s\"
+type_fixed = \"ping\"
+[[destinations]]
+name = \"ok\"
+url = \"http://127.0.0.1/x\"
+[[routes]]
+name = \"r\"
+source = \"s\"
+event = \"*\"
+destinations = [\"ok\"]
+"
+  let assert Ok(_) = config.parse_with(wildcard, getenv)
+}

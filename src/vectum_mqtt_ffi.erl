@@ -44,6 +44,9 @@
 %%                          F=Size, G=Generation
 %%
 %% Error binaries never include credentials.
+%% publish/10 returns {ok, nil} | {error, timeout} |
+%% {error, {permanent, Reason}} | {error, {retryable, Reason}}.
+%% Source API errors remain binary strings for compatibility.
 
 -define(CONNECT_TIMEOUT_MS, 2000).
 -define(HANDSHAKE_TIMEOUT_MS, 3000).
@@ -305,20 +308,29 @@ source_handshake(Cfg, Transport, Sock) ->
             {error, iolist_to_binary([<<"connect: ">>, format_reason(Reason)])}
     end.
 
-parse_connack(<<_AckFlags:8, Code:8, _/binary>>) ->
+parse_connack(Body) ->
+    case parse_connack_typed(Body) of
+        ok -> ok;
+        {error, {permanent, Reason}} ->
+            {error, <<"permanent: ", Reason/binary>>};
+        {error, {retryable, Reason}} ->
+            {error, Reason}
+    end.
+
+parse_connack_typed(<<_AckFlags:8, Code:8, _/binary>>) ->
     case Code of
         0 -> ok;
-        1 -> {error, <<"connack: unacceptable protocol version">>};
-        2 -> {error, <<"connack: identifier rejected">>};
-        3 -> {error, <<"connack: server unavailable">>};
-        4 -> {error, <<"permanent: connack: bad username or password">>};
-        5 -> {error, <<"permanent: connack: not authorized">>};
+        1 -> {error, {retryable, <<"connack: unacceptable protocol version">>}};
+        2 -> {error, {retryable, <<"connack: identifier rejected">>}};
+        3 -> {error, {retryable, <<"connack: server unavailable">>}};
+        4 -> {error, {permanent, <<"connack: bad username or password">>}};
+        5 -> {error, {permanent, <<"connack: not authorized">>}};
         _ ->
-            {error, iolist_to_binary([<<"connack: return code ">>,
-                                      integer_to_binary(Code)])}
+            {error, {retryable, iolist_to_binary([<<"connack: return code ">>,
+                                                  integer_to_binary(Code)])}}
     end;
-parse_connack(_) ->
-    {error, <<"protocol: malformed CONNACK">>}.
+parse_connack_typed(_) ->
+    {error, {retryable, <<"protocol: malformed CONNACK">>}}.
 
 parse_suback(<<PacketId:16/big, Codes/binary>>, ExpectedId, RequestedQos, Rest) ->
     case PacketId == ExpectedId of
@@ -758,17 +770,28 @@ publish(Broker, Username, Password, ClientId, Topic, Payload, Qos, Retain,
                          Qos, Retain, Keepalive, TimeoutMs);
         1 -> publish_run(Broker, Username, Password, ClientId, Topic, Payload,
                          Qos, Retain, Keepalive, TimeoutMs);
-        2 -> {error, <<"permanent: QoS 2 is not supported">>};
-        _ -> {error, <<"permanent: invalid QoS">>}
+        2 -> {error, {permanent, <<"QoS 2 is not supported">>}};
+        _ -> {error, {permanent, <<"invalid QoS">>}}
     end;
 publish(_, _, _, _, _, _, _, _, _, _) ->
-    {error, <<"invalid arguments">>}.
+    {error, {retryable, <<"invalid arguments">>}}.
+
+publish_connect_error(<<"timeout">>) -> timeout;
+publish_connect_error(Reason) -> {retryable, Reason}.
+
+publish_sock_error(timeout) ->
+    timeout;
+publish_sock_error(Reason) ->
+    {retryable, iolist_to_binary([<<"connect: ">>, format_reason(Reason)])}.
+
+publish_frame_error(<<"timeout">>) -> timeout;
+publish_frame_error(Reason) -> {retryable, Reason}.
 
 publish_run(Broker, Username, Password, ClientId, Topic, Payload, Qos, Retain,
             Keepalive, TimeoutMs) ->
     case parse_broker(Broker) of
         {error, Reason} ->
-            {error, Reason};
+            {error, {retryable, Reason}};
         {ok, Transport, Host, Port} ->
             EffectiveId = ensure_client_id(<<"vectum-dst-">>, ClientId),
             Cfg = #{
@@ -784,7 +807,7 @@ publish_run(Broker, Username, Password, ClientId, Topic, Payload, Qos, Retain,
             Deadline = now_ms() + Timeout,
             case connect_broker(Cfg, Timeout) of
                 {error, Reason} ->
-                    {error, Reason};
+                    {error, publish_connect_error(Reason)};
                 {ok, Tr, Sock} ->
                     try
                         case publish_session(Cfg, Tr, Sock, Topic, Payload, Qos,
@@ -792,8 +815,8 @@ publish_run(Broker, Username, Password, ClientId, Topic, Payload, Qos, Retain,
                             ok ->
                                 _ = sock_send(Tr, Sock, <<16#E0, 0>>),
                                 {ok, nil};
-                            {error, Reason} ->
-                                {error, Reason}
+                            {error, Error} ->
+                                {error, Error}
                         end
                     after
                         close_sock(Tr, Sock)
@@ -808,7 +831,7 @@ publish_session(Cfg, Transport, Sock, Topic, Payload, Qos, Retain, Deadline) ->
             case recv_frame(Transport, Sock, <<>>, Deadline,
                             ?HANDSHAKE_FRAME_LIMIT) of
                 {ok, 2, _Flags, Body, Rest} ->
-                    case parse_connack(Body) of
+                    case parse_connack_typed(Body) of
                         ok ->
                             PacketId = case Qos > 0 of true -> 1; false -> 0 end,
                             Publish = encode_publish(Topic, Payload, Qos, Retain,
@@ -823,28 +846,26 @@ publish_session(Cfg, Transport, Sock, Topic, Payload, Qos, Retain, Deadline) ->
                                                     await_pingresp(Transport, Sock,
                                                                    Rest, Deadline);
                                                 {error, Reason} ->
-                                                    {error, iolist_to_binary(
-                                                        [<<"connect: ">>,
-                                                         format_reason(Reason)])}
+                                                    {error,
+                                                     publish_sock_error(Reason)}
                                             end;
                                         _ ->
                                             await_puback(Transport, Sock, Rest,
                                                          Deadline, PacketId)
                                     end;
                                 {error, Reason} ->
-                                    {error, iolist_to_binary(
-                                        [<<"connect: ">>, format_reason(Reason)])}
+                                    {error, publish_sock_error(Reason)}
                             end;
-                        {error, Reason} ->
-                            {error, Reason}
+                        {error, Error} ->
+                            {error, Error}
                     end;
                 {ok, _, _, _, _} ->
-                    {error, <<"protocol: expected CONNACK">>};
+                    {error, {retryable, <<"protocol: expected CONNACK">>}};
                 {error, Reason} ->
-                    {error, Reason}
+                    {error, publish_frame_error(Reason)}
             end;
         {error, Reason} ->
-            {error, iolist_to_binary([<<"connect: ">>, format_reason(Reason)])}
+            {error, publish_sock_error(Reason)}
     end.
 
 await_pingresp(Transport, Sock, Buf, Deadline) ->
@@ -853,10 +874,11 @@ await_pingresp(Transport, Sock, Buf, Deadline) ->
         {ok, 13, _Flags, _Body, _Rest} ->
             ok;
         {ok, Type, _Flags, _Body, _Rest} ->
-            {error, iolist_to_binary([<<"protocol: unexpected packet type ">>,
-                                      integer_to_binary(Type)])};
+            {error, {retryable,
+                     iolist_to_binary([<<"protocol: unexpected packet type ">>,
+                                       integer_to_binary(Type)])}};
         {error, Reason} ->
-            {error, Reason}
+            {error, publish_frame_error(Reason)}
     end.
 
 await_puback(Transport, Sock, Buf, Deadline, ExpectedId) ->
@@ -866,16 +888,17 @@ await_puback(Transport, Sock, Buf, Deadline, ExpectedId) ->
             when PacketId =:= ExpectedId ->
             ok;
         {ok, 4, _Flags, <<_PacketId:16/big, _/binary>>, _Rest} ->
-            {error, <<"protocol: mismatched PUBACK packet id">>};
+            {error, {retryable, <<"protocol: mismatched PUBACK packet id">>}};
         {ok, 4, _Flags, _Body, _Rest} ->
-            {error, <<"protocol: malformed PUBACK">>};
+            {error, {retryable, <<"protocol: malformed PUBACK">>}};
         {ok, 13, _Flags, _Body, Rest2} ->
             await_puback(Transport, Sock, Rest2, Deadline, ExpectedId);
         {ok, Type, _Flags, _Body, _Rest} ->
-            {error, iolist_to_binary([<<"protocol: unexpected packet type ">>,
-                                      integer_to_binary(Type)])};
+            {error, {retryable,
+                     iolist_to_binary([<<"protocol: unexpected packet type ">>,
+                                       integer_to_binary(Type)])}};
         {error, Reason} ->
-            {error, Reason}
+            {error, publish_frame_error(Reason)}
     end.
 
 %% ------------------------------------------------------------------

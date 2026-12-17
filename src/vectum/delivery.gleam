@@ -13,6 +13,7 @@ import vectum/hmac
 import vectum/log
 import vectum/mqtt_ffi
 import vectum/nats_ffi
+import vectum/publish_error
 import vectum/retry.{type Policy}
 
 /// gleam_httpc は per-request HTTP options に {autoretry, 0} を渡せないため、
@@ -263,7 +264,7 @@ pub fn send_nats(outgoing: Outgoing) -> SendResult {
         )
       {
         Ok(_) -> Published
-        Error("timeout") -> {
+        Error(publish_error.Timeout) -> {
           log.error([
             #("msg", "nats_publish_failed"),
             #("broker", broker),
@@ -272,17 +273,24 @@ pub fn send_nats(outgoing: Outgoing) -> SendResult {
           ])
           TimedOut
         }
-        Error(reason) -> {
+        Error(publish_error.Permanent(reason)) -> {
+          let message = "permanent: " <> reason
+          log.error([
+            #("msg", "nats_publish_failed"),
+            #("broker", broker),
+            #("subject", subject),
+            #("error", message),
+          ])
+          PermanentFailure("nats publish failed: " <> message)
+        }
+        Error(publish_error.Retryable(reason)) -> {
           log.error([
             #("msg", "nats_publish_failed"),
             #("broker", broker),
             #("subject", subject),
             #("error", reason),
           ])
-          case string.starts_with(reason, "permanent: ") {
-            True -> PermanentFailure("nats publish failed: " <> reason)
-            False -> ConnectFailed("nats publish failed: " <> reason)
-          }
+          ConnectFailed("nats publish failed: " <> reason)
         }
       }
     }
@@ -327,7 +335,7 @@ pub fn send_mqtt(outgoing: Outgoing) -> SendResult {
         )
       {
         Ok(_) -> Published
-        Error("timeout") -> {
+        Error(publish_error.Timeout) -> {
           log.error([
             #("msg", "mqtt_publish_failed"),
             #("broker", broker),
@@ -336,17 +344,24 @@ pub fn send_mqtt(outgoing: Outgoing) -> SendResult {
           ])
           TimedOut
         }
-        Error(reason) -> {
+        Error(publish_error.Permanent(reason)) -> {
+          let message = "permanent: " <> reason
+          log.error([
+            #("msg", "mqtt_publish_failed"),
+            #("broker", broker),
+            #("topic", topic),
+            #("error", message),
+          ])
+          PermanentFailure("mqtt publish failed: " <> message)
+        }
+        Error(publish_error.Retryable(reason)) -> {
           log.error([
             #("msg", "mqtt_publish_failed"),
             #("broker", broker),
             #("topic", topic),
             #("error", reason),
           ])
-          case string.starts_with(reason, "permanent: ") {
-            True -> PermanentFailure("mqtt publish failed: " <> reason)
-            False -> ConnectFailed("mqtt publish failed: " <> reason)
-          }
+          ConnectFailed("mqtt publish failed: " <> reason)
         }
       }
     }

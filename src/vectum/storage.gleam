@@ -372,23 +372,43 @@ pub fn accept_with_payloads(
   use unique <- result.try(
     prepare_deliveries(destinations, payloads, dict.new(), []),
   )
+  in_transaction(conn, fn() {
+    insert_accepted(conn, event, unique, now_ms, delivery_ids)
+  })
+}
+
+/// `begin immediate` → body → `commit`。body または commit が失敗したら
+/// rollback して同じ sqlight.Error を返す。接続は再利用可能な状態に戻る。
+fn in_transaction(
+  conn: sqlight.Connection,
+  body: fn() -> Result(a, sqlight.Error),
+) -> Result(a, sqlight.Error) {
   use _ <- result.try(sqlight.exec("begin immediate", conn))
-  let result = insert_accepted(conn, event, unique, now_ms, delivery_ids)
-  case result {
-    Ok(deliveries) -> {
+  case body() {
+    Ok(value) ->
       case sqlight.exec("commit", conn) {
-        Ok(_) -> Ok(deliveries)
+        Ok(_) -> Ok(value)
         Error(error) -> {
           let _ = sqlight.exec("rollback", conn)
           Error(error)
         }
       }
-    }
     Error(error) -> {
       let _ = sqlight.exec("rollback", conn)
       Error(error)
     }
   }
+}
+
+/// dry-run 用。body の結果に関わらずトランザクションを rollback して返す。
+fn in_rolled_back_transaction(
+  conn: sqlight.Connection,
+  body: fn() -> Result(a, sqlight.Error),
+) -> Result(a, sqlight.Error) {
+  use _ <- result.try(sqlight.exec("begin immediate", conn))
+  let outcome = body()
+  let _ = sqlight.exec("rollback", conn)
+  outcome
 }
 
 /// 同一 destination は最初の 1 件だけを残す。payload も位置対応で一緒に畳む。
@@ -552,7 +572,7 @@ pub fn mark_success(
   now_ms: Int,
   token: Int,
 ) -> Result(Int, sqlight.Error) {
-  update_delivery(conn, id, "succeeded", attempts, now_ms, now_ms, None, token)
+  update_delivery(conn, id, Succeeded, attempts, now_ms, now_ms, None, token)
 }
 
 /// delivering の行にだけ効き、かつ token(claim 時の updated_at)が現在値と
@@ -618,7 +638,7 @@ pub fn mark_dead(
 fn update_delivery(
   conn: sqlight.Connection,
   id: String,
-  status: String,
+  status: DeliveryStatus,
   attempts: Int,
   last_attempt_at: Int,
   now_ms: Int,
@@ -635,7 +655,7 @@ fn update_delivery(
      where id = ? and status = 'delivering' and updated_at = ?",
     on: conn,
     with: [
-      sqlight.text(status),
+      sqlight.text(status_name(status)),
       sqlight.int(attempts),
       sqlight.int(last_attempt_at),
       sqlight.nullable(sqlight.text, error),
@@ -761,22 +781,7 @@ pub fn prune(
   now_ms: Int,
   retention: Retention,
 ) -> Result(PruneCounts, sqlight.Error) {
-  use _ <- result.try(sqlight.exec("begin immediate", conn))
-  let outcome = prune_in_tx(conn, now_ms, retention)
-  case outcome {
-    Ok(counts) ->
-      case sqlight.exec("commit", conn) {
-        Ok(_) -> Ok(counts)
-        Error(error) -> {
-          let _ = sqlight.exec("rollback", conn)
-          Error(error)
-        }
-      }
-    Error(error) -> {
-      let _ = sqlight.exec("rollback", conn)
-      Error(error)
-    }
-  }
+  in_transaction(conn, fn() { prune_in_tx(conn, now_ms, retention) })
 }
 
 /// prune と同じ削除判定を実行して件数だけ返し、トランザクションは
@@ -786,10 +791,7 @@ pub fn prune_dry_run(
   now_ms: Int,
   retention: Retention,
 ) -> Result(PruneCounts, sqlight.Error) {
-  use _ <- result.try(sqlight.exec("begin immediate", conn))
-  let outcome = prune_in_tx(conn, now_ms, retention)
-  let _ = sqlight.exec("rollback", conn)
-  outcome
+  in_rolled_back_transaction(conn, fn() { prune_in_tx(conn, now_ms, retention) })
 }
 
 fn prune_in_tx(
@@ -802,7 +804,7 @@ fn prune_in_tx(
     True ->
       delete_old_deliveries(
         conn,
-        "succeeded",
+        Succeeded,
         now_ms - succeeded_days * ms_per_day,
       )
     False -> Ok(0)
@@ -811,7 +813,7 @@ fn prune_in_tx(
     True ->
       delete_old_deliveries(
         conn,
-        "dead_letter",
+        DeadLetter,
         now_ms - dead_letter_days * ms_per_day,
       )
     False -> Ok(0)
@@ -827,13 +829,13 @@ fn prune_in_tx(
 /// status が一致し updated_at が cutoff より前の Delivery を削除し、件数を返す。
 fn delete_old_deliveries(
   conn: sqlight.Connection,
-  status: String,
+  status: DeliveryStatus,
   cutoff_ms: Int,
 ) -> Result(Int, sqlight.Error) {
   use _ <- result.try(sqlight.query(
     "delete from deliveries where status = ? and updated_at < ?",
     on: conn,
-    with: [sqlight.text(status), sqlight.int(cutoff_ms)],
+    with: [sqlight.text(status_name(status)), sqlight.int(cutoff_ms)],
     expecting: decode.success(Nil),
   ))
   changed_rows(conn)
@@ -870,22 +872,9 @@ pub fn prune_batch(
   limit: Int,
 ) -> Result(PruneBatchOutcome, sqlight.Error) {
   let batch_limit = int.max(limit, 1)
-  use _ <- result.try(sqlight.exec("begin immediate", conn))
-  let outcome = prune_batch_in_tx(conn, now_ms, retention, batch_limit)
-  case outcome {
-    Ok(batch) ->
-      case sqlight.exec("commit", conn) {
-        Ok(_) -> Ok(batch)
-        Error(error) -> {
-          let _ = sqlight.exec("rollback", conn)
-          Error(error)
-        }
-      }
-    Error(error) -> {
-      let _ = sqlight.exec("rollback", conn)
-      Error(error)
-    }
-  }
+  in_transaction(conn, fn() {
+    prune_batch_in_tx(conn, now_ms, retention, batch_limit)
+  })
 }
 
 fn prune_batch_in_tx(
@@ -899,7 +888,7 @@ fn prune_batch_in_tx(
     True ->
       delete_old_deliveries_batch(
         conn,
-        "succeeded",
+        Succeeded,
         now_ms - succeeded_days * ms_per_day,
         limit,
       )
@@ -909,7 +898,7 @@ fn prune_batch_in_tx(
     True ->
       delete_old_deliveries_batch(
         conn,
-        "dead_letter",
+        DeadLetter,
         now_ms - dead_letter_days * ms_per_day,
         limit,
       )
@@ -933,7 +922,7 @@ fn prune_batch_in_tx(
 
 fn delete_old_deliveries_batch(
   conn: sqlight.Connection,
-  status: String,
+  status: DeliveryStatus,
   cutoff_ms: Int,
   limit: Int,
 ) -> Result(Int, sqlight.Error) {
@@ -945,7 +934,11 @@ fn delete_old_deliveries_batch(
        limit ?
      )",
     on: conn,
-    with: [sqlight.text(status), sqlight.int(cutoff_ms), sqlight.int(limit)],
+    with: [
+      sqlight.text(status_name(status)),
+      sqlight.int(cutoff_ms),
+      sqlight.int(limit),
+    ],
     expecting: decode.success(Nil),
   ))
   changed_rows(conn)
@@ -1357,7 +1350,7 @@ fn delivery_decoder() -> decode.Decoder(Delivery) {
   use id <- decode.field(0, decode.string)
   use event_id <- decode.field(1, decode.string)
   use destination <- decode.field(2, decode.string)
-  use status_raw <- decode.field(3, decode.string)
+  use status <- decode.field(3, delivery_status_decoder())
   use attempts <- decode.field(4, decode.int)
   use next_attempt_at <- decode.field(5, decode.int)
   use last_attempt_at <- decode.field(6, decode.optional(decode.int))
@@ -1368,7 +1361,7 @@ fn delivery_decoder() -> decode.Decoder(Delivery) {
     id:,
     event_id:,
     destination:,
-    status: parse_status(status_raw),
+    status:,
     attempts:,
     next_attempt_at:,
     last_attempt_at:,
@@ -1384,7 +1377,7 @@ fn delivery_with_payload_decoder() -> decode.Decoder(Delivery) {
   use id <- decode.field(0, decode.string)
   use event_id <- decode.field(1, decode.string)
   use destination <- decode.field(2, decode.string)
-  use status_raw <- decode.field(3, decode.string)
+  use status <- decode.field(3, delivery_status_decoder())
   use attempts <- decode.field(4, decode.int)
   use next_attempt_at <- decode.field(5, decode.int)
   use last_attempt_at <- decode.field(6, decode.optional(decode.int))
@@ -1396,7 +1389,7 @@ fn delivery_with_payload_decoder() -> decode.Decoder(Delivery) {
     id:,
     event_id:,
     destination:,
-    status: parse_status(status_raw),
+    status:,
     attempts:,
     next_attempt_at:,
     last_attempt_at:,
@@ -1407,18 +1400,11 @@ fn delivery_with_payload_decoder() -> decode.Decoder(Delivery) {
   ))
 }
 
-fn parse_status(raw: String) -> DeliveryStatus {
-  case raw {
-    "pending" -> Pending
-    "delivering" -> Delivering
-    "retry_scheduled" -> RetryScheduled
-    "succeeded" -> Succeeded
-    "dead_letter" -> DeadLetter
-    _ -> Pending
-  }
+/// --- #31: read-only ops CLI 用クエリ（追加分のみ。参照で状態を変えない） ---
+pub fn statuses() -> List(DeliveryStatus) {
+  [Pending, Delivering, RetryScheduled, Succeeded, DeadLetter]
 }
 
-/// --- #31: read-only ops CLI 用クエリ（追加分のみ。参照で状態を変えない） ---
 /// DeliveryStatus の DB 表記。読み出しフィルタと表示に使う。
 pub fn status_name(status: DeliveryStatus) -> String {
   case status {
@@ -1427,6 +1413,19 @@ pub fn status_name(status: DeliveryStatus) -> String {
     RetryScheduled -> "retry_scheduled"
     Succeeded -> "succeeded"
     DeadLetter -> "dead_letter"
+  }
+}
+
+/// DB 表記から DeliveryStatus へ戻す。未知の値は Error(破損行として報告)。
+pub fn parse_status_name(raw: String) -> Result(DeliveryStatus, Nil) {
+  list.find(statuses(), fn(status) { status_name(status) == raw })
+}
+
+fn delivery_status_decoder() -> decode.Decoder(DeliveryStatus) {
+  use raw <- decode.then(decode.string)
+  case parse_status_name(raw) {
+    Ok(status) -> decode.success(status)
+    Error(_) -> decode.failure(Pending, expected: "valid delivery status")
   }
 }
 
@@ -1455,9 +1454,9 @@ pub fn counts_by_status(
     on: conn,
     with: [],
     expecting: {
-      use raw <- decode.field(0, decode.string)
+      use status <- decode.field(0, delivery_status_decoder())
       use count <- decode.field(1, decode.int)
-      decode.success(#(parse_status(raw), count))
+      decode.success(#(status, count))
     },
   )
 }

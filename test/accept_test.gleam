@@ -148,6 +148,83 @@ pub fn empty_header_event_type_is_missing_test() {
     )
 }
 
+const adapter_sources_toml = "
+[[sources]]
+name = \"http\"
+type_fixed = \"ping\"
+
+[[sources]]
+name = \"bus\"
+type = \"nats\"
+broker = \"nats://127.0.0.1:4222\"
+subject = \"events\"
+type_fixed = \"ping\"
+
+[[sources]]
+name = \"sensors\"
+type = \"mqtt\"
+broker = \"mqtt://127.0.0.1:1883\"
+topic = \"sensors/#\"
+type_fixed = \"ping\"
+
+[[destinations]]
+name = \"audit\"
+url = \"http://127.0.0.1:9/events\"
+
+[[routes]]
+name = \"r-http\"
+source = \"http\"
+event = \"*\"
+destinations = [\"audit\"]
+
+[[routes]]
+name = \"r-nats\"
+source = \"bus\"
+event = \"*\"
+destinations = [\"audit\"]
+
+[[routes]]
+name = \"r-mqtt\"
+source = \"sensors\"
+event = \"*\"
+destinations = [\"audit\"]
+"
+
+pub fn blank_fixed_type_in_hand_built_config_is_missing_event_type_test() {
+  let assert Ok(base) =
+    config.parse_with(adapter_sources_toml, fn(_) { Error(Nil) })
+  let assert Ok(http_source) = config.find_source(base, "http")
+  let assert Ok(nats_source) = config.find_source(base, "bus")
+  let assert Ok(mqtt_source) = config.find_source(base, "sensors")
+  let parsed =
+    config.Config(..base, sources: [
+      config.Source(
+        ..http_source,
+        type_from_header: None,
+        type_from_json: None,
+        type_fixed: Some("   "),
+      ),
+      config.Source(..nats_source, type_from_json: None, type_fixed: Some("")),
+      config.Source(..mqtt_source, type_from_json: None, type_fixed: Some("  ")),
+    ])
+
+  let assert Error(accept.Reject(400, "missing event type")) =
+    accept.normalize(parsed, "http", "application/json", [], "{}", "t", "id")
+  let assert Error(accept.Reject(400, "missing event type")) =
+    accept.normalize_nats(parsed, "bus", "events", "", None, "{}", "t", "id")
+  let assert Error(accept.Reject(400, "missing event type")) =
+    accept.normalize_mqtt(
+      parsed,
+      "sensors",
+      "sensors/x",
+      0,
+      False,
+      "{}",
+      "t",
+      "id",
+    )
+}
+
 // ---- Bearer Token 認証 (#38) ----
 
 const bearer_token = "tok-secret"

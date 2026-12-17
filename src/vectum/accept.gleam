@@ -171,7 +171,16 @@ fn extract_adapter_event_type(
   source: Source,
   data: event.EventValue,
 ) -> Result(String, Reject) {
-  let from_json = case source.type_from_json {
+  type_from_json(source, data)
+  |> result.or(type_from_fixed(source))
+  |> result.replace_error(Reject(400, "missing event type"))
+}
+
+fn type_from_json(
+  source: Source,
+  data: event.EventValue,
+) -> Result(String, Nil) {
+  case source.type_from_json {
     Some(path) ->
       case event.get_path(data, path) {
         Ok(event.String(value)) -> non_blank(Ok(value))
@@ -179,13 +188,15 @@ fn extract_adapter_event_type(
       }
     None -> Error(Nil)
   }
-  let from_fixed = case source.type_fixed {
-    Some(value) -> Ok(value)
+}
+
+/// 空・空白のみの固定 type は欠損扱い。hand-built Config でも
+/// 空の event.type を永続化しないための防御。
+fn type_from_fixed(source: Source) -> Result(String, Nil) {
+  case source.type_fixed {
+    Some(value) -> non_blank(Ok(value))
     None -> Error(Nil)
   }
-  from_json
-  |> result.or(from_fixed)
-  |> result.replace_error(Reject(400, "missing event type"))
 }
 
 fn collect_mqtt_metadata(
@@ -291,21 +302,9 @@ fn extract_event_type(
     Some(name) -> non_blank(header_value(headers, name))
     None -> Error(Nil)
   }
-  let from_json = case source.type_from_json {
-    Some(path) ->
-      case event.get_path(data, path) {
-        Ok(event.String(value)) -> non_blank(Ok(value))
-        _ -> Error(Nil)
-      }
-    None -> Error(Nil)
-  }
-  let from_fixed = case source.type_fixed {
-    Some(value) -> Ok(value)
-    None -> Error(Nil)
-  }
   from_header
-  |> result.or(from_json)
-  |> result.or(from_fixed)
+  |> result.or(type_from_json(source, data))
+  |> result.or(type_from_fixed(source))
   |> result.replace_error(Reject(400, "missing event type"))
 }
 

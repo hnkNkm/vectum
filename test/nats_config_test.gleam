@@ -577,3 +577,41 @@ type_fixed = \"ping\"
     string.contains(message, "duplicate source name: bus")
   })
 }
+
+fn nats_source_toml(extra: String) -> String {
+  "
+[[sources]]
+name = \"bus\"
+type = \"nats\"
+broker = \"nats://127.0.0.1:4222\"
+subject = \"events\"
+" <> extra
+}
+
+pub fn nats_source_blank_type_selectors_are_rejected_test() {
+  let cases = [
+    #("type_from_json = \"\"\n", "type_from_json"),
+    #("type_from_json = \"   \"\n", "type_from_json"),
+    #("type_fixed = \"\"\n", "type_fixed"),
+    #("type_fixed = \"   \"\n", "type_fixed"),
+    #("type_fixed = \"ping\"\ntype_from_json = \"   \"\n", "type_from_json"),
+  ]
+  list.each(cases, fn(entry) {
+    let assert Error(config.ConfigError(messages)) =
+      config.parse_with(nats_source_toml(entry.0), no_env)
+    assert list.any(messages, fn(message) {
+      string.contains(message, entry.1)
+      && string.contains(message, "must not be blank")
+    })
+  })
+}
+
+pub fn nats_source_type_from_json_rejects_invalid_dotted_path_test() {
+  let toml = nats_source_toml("type_from_json = \"a..b\"\n")
+  let assert Error(config.ConfigError(messages)) =
+    config.parse_with(toml, no_env)
+  assert list.any(messages, fn(message) {
+    string.contains(message, "type_from_json")
+    && string.contains(message, "is not a valid dotted path")
+  })
+}
