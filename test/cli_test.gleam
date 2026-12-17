@@ -7,6 +7,7 @@ import sqlight
 import vectum/app
 import vectum/cli
 import vectum/clock
+import vectum/env
 import vectum/event
 import vectum/storage.{Delivery}
 
@@ -492,4 +493,114 @@ events_days = 1
 
   let _ = simplifile.delete(config_path)
   remove_cli_prune_files(db_path)
+}
+
+const old_schema_sql = "
+create table events (
+  id text primary key,
+  source text not null,
+  event_type text not null,
+  timestamp text not null,
+  received_at integer not null,
+  payload text not null,
+  metadata text not null
+);
+create table deliveries (
+  id text primary key,
+  event_id text not null references events(id),
+  destination text not null,
+  status text not null,
+  attempts integer not null,
+  next_attempt_at integer not null,
+  last_attempt_at integer,
+  last_error text,
+  created_at integer not null,
+  updated_at integer not null,
+  unique(event_id, destination)
+);
+"
+
+/// Read-only CLI ops must work against a DB created before the deliveries
+/// payload column existed (no migration is run for status/events/deliveries).
+pub fn cli_readonly_ops_work_on_pre_payload_schema_test() {
+  let config_path = "tmp/vectum-cli-old-schema-test.toml"
+  let db_path = "tmp/vectum-cli-old-schema-test.db"
+  let _ = simplifile.create_directory("tmp")
+  remove_cli_prune_files(db_path)
+  let _ = simplifile.delete(config_path)
+  let assert Ok(_) =
+    simplifile.write(config_path, "[storage]\npath = \"" <> db_path <> "\"\n")
+
+  let assert Ok(conn) = storage.connect(db_path)
+  let assert Ok(Nil) = sqlight.exec(old_schema_sql, conn)
+  let assert Ok(_) =
+    sqlight.query(
+      "insert into events
+       (id, source, event_type, timestamp, received_at, payload, metadata)
+       values ('e-old-cli', 'github', 'push', '2026-01-01T00:00:00.000Z',
+               1000, '{\"ref\":\"main\"}', '{}')",
+      on: conn,
+      with: [],
+      expecting: decode.success(Nil),
+    )
+  let assert Ok(_) =
+    sqlight.query(
+      "insert into deliveries
+       (id, event_id, destination, status, attempts, next_attempt_at,
+        last_attempt_at, last_error, created_at, updated_at)
+       values ('d-old-cli', 'e-old-cli', 'ci', 'pending', 0, 1000,
+               null, null, 1000, 1000)",
+      on: conn,
+      with: [],
+      expecting: decode.success(Nil),
+    )
+  let assert Ok(Nil) = sqlight.close(conn)
+  let _ = simplifile.delete(db_path <> "-wal")
+  let _ = simplifile.delete(db_path <> "-shm")
+
+  let status_output =
+    capture_output(fn() {
+      app.run_command(["status", "--config", config_path])
+      Nil
+    })
+  let deliveries_output =
+    capture_output(fn() {
+      app.run_command([
+        "deliveries",
+        "show",
+        "d-old-cli",
+        "--config",
+        config_path,
+      ])
+      Nil
+    })
+  let events_output =
+    capture_output(fn() {
+      app.run_command(["events", "list", "--config", config_path])
+      Nil
+    })
+
+  let _ = simplifile.delete(config_path)
+  remove_cli_prune_files(db_path)
+
+  assert string.contains(status_output, "storage_path\t" <> db_path)
+  assert string.contains(status_output, "pending_total\t1")
+  assert string.contains(deliveries_output, "d-old-cli")
+  assert string.contains(deliveries_output, "e-old-cli")
+  assert string.contains(events_output, "e-old-cli")
+}
+
+pub fn default_config_path_uses_vectum_config_env_test() {
+  let previous = env.get("VECTUM_CONFIG")
+  env.unset("VECTUM_CONFIG")
+  let assert cli.Run("router.toml") = cli.parse([])
+  env.set("VECTUM_CONFIG", "custom.toml")
+  let assert cli.Run("custom.toml") = cli.parse([])
+  let assert cli.Status("custom.toml") = cli.parse(["status"])
+  env.set("VECTUM_CONFIG", "   ")
+  let assert cli.Run("router.toml") = cli.parse([])
+  case previous {
+    Ok(value) -> env.set("VECTUM_CONFIG", value)
+    Error(_) -> env.unset("VECTUM_CONFIG")
+  }
 }

@@ -167,7 +167,7 @@ connect_broker(Cfg, TimeoutMs) ->
                 {error, Reason} ->
                     {error, iolist_to_binary([<<"connect: ">>, format_reason(Reason)])}
             end;
-        tls ->
+        ssl ->
             connect_tls(Host, Port, TimeoutMs)
     end.
 

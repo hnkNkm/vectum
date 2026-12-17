@@ -301,3 +301,53 @@ pub fn validate_accepts_valid_full_rule_test() {
     ])
   assert transform.validate(nested_ok, "route r transform") == []
 }
+
+pub fn non_object_select_set_and_primitive_type_override_test() {
+  let primitive = base_event(event.String("raw"))
+  let select_rule =
+    transform.Transform(..transform.empty(), select: Some(["a"]))
+  let assert Error(transform.DataNotObject) =
+    transform.apply(select_rule, primitive)
+  let set_rule =
+    transform.Transform(..transform.empty(), set: [#("a", event.Int(1))])
+  let assert Error(transform.DataNotObject) =
+    transform.apply(set_rule, primitive)
+  let map_rule = transform.Transform(..transform.empty(), map: [#("a", "b")])
+  let assert Error(transform.DataNotObject) =
+    transform.apply(map_rule, primitive)
+  let rename_rule =
+    transform.Transform(..transform.empty(), rename: [#("a", "b")])
+  let assert Error(transform.DataNotObject) =
+    transform.apply(rename_rule, primitive)
+
+  // event_type only transforms do not require object data.
+  let type_rule =
+    transform.Transform(..transform.empty(), event_type: Some("renamed"))
+  let assert Ok(mapped) = transform.apply(type_rule, primitive)
+  assert mapped.event_type == "renamed"
+  assert mapped.data == primitive.data
+}
+
+pub fn rename_and_map_through_scalar_are_path_conflicts_test() {
+  let event =
+    base_event(
+      obj([
+        #("scalar", event.String("x")),
+        #("src", event.String("v")),
+      ]),
+    )
+  let rename_rule =
+    transform.Transform(..transform.empty(), rename: [
+      #("src", "scalar.child"),
+    ])
+  let assert Error(transform.PathConflict("scalar.child")) =
+    transform.apply(rename_rule, event)
+  let map_rule =
+    transform.Transform(..transform.empty(), map: [#("src", "scalar.child")])
+  let assert Error(transform.PathConflict("scalar.child")) =
+    transform.apply(map_rule, event)
+
+  // The original input is never mutated on failure.
+  assert event.get_path(event.data, "src") == Ok(event.String("v"))
+  assert event.get_path(event.data, "scalar") == Ok(event.String("x"))
+}

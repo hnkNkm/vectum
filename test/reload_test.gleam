@@ -26,6 +26,7 @@ import vectum/config
 import vectum/config_store
 import vectum/delivery
 import vectum/dispatcher
+import vectum/event
 import vectum/hmac
 import vectum/ingress
 import vectum/metrics
@@ -41,6 +42,12 @@ fn send_raw(port: Int, packet: BitArray) -> BitArray
 
 @external(erlang, "signal_ffi", "send_sighup")
 fn send_sighup() -> Nil
+
+@external(erlang, "signal_ffi", "notify_sigterm")
+fn notify_sigterm() -> Nil
+
+@external(erlang, "signal_ffi", "notify_sighup")
+fn notify_sighup() -> Nil
 
 @external(erlang, "signal_ffi", "restore_default_handler")
 fn restore_default_handler() -> Nil
@@ -1000,4 +1007,96 @@ pub fn dispatcher_applies_reloaded_retention_test() {
   let _ = simplifile.delete(path)
   remove_db(db_path)
   Nil
+}
+
+pub fn reload_applies_transform_to_new_events_and_keeps_planned_payloads_test() {
+  let saved_live = config_store.current()
+  let path = prepare_path("transform-reload.toml")
+  let old_toml =
+    basic_toml(
+      storage_path: ":memory:",
+      max_body_bytes: 1024,
+      source_path: "/events/internal",
+      source_extra: "",
+      dest_name: "audit",
+      dest_url: "http://127.0.0.1:9/events",
+      dest_timeout_ms: 1111,
+      route_event: "*",
+      route_transform: "[routes.transform]\nset.\"version\" = \"v1\"\n",
+      max_attempts: 1,
+      concurrency: 1,
+    )
+  write_file(path, old_toml)
+  let assert Ok(old_cfg) = config.parse_with(old_toml, no_env)
+  config_store.publish(old_cfg)
+  let assert Ok(accepted_v1) =
+    accept.normalize(
+      old_cfg,
+      "internal",
+      "application/json",
+      [],
+      "{\"type\":\"ping\",\"version\":\"original\"}",
+      "2026-01-01T00:00:00.000Z",
+      "evt-reload-transform-v1",
+    )
+  let assert [planned_v1] = accepted_v1.deliveries
+  let assert Some(payload_v1) = planned_v1.payload
+  let assert Ok(envelope_v1) = event.parse_json(payload_v1)
+  assert event.get_path(envelope_v1, "data.version") == Ok(event.String("v1"))
+
+  let new_toml =
+    basic_toml(
+      storage_path: ":memory:",
+      max_body_bytes: 1024,
+      source_path: "/events/internal",
+      source_extra: "",
+      dest_name: "audit",
+      dest_url: "http://127.0.0.1:9/events",
+      dest_timeout_ms: 1111,
+      route_event: "*",
+      route_transform: "[routes.transform]\nset.\"version\" = \"v2\"\n",
+      max_attempts: 1,
+      concurrency: 1,
+    )
+  write_file(path, new_toml)
+  let assert Ok(new_cfg) = config_store.reload_with(path, no_env)
+  let assert Ok(accepted_v2) =
+    accept.normalize(
+      new_cfg,
+      "internal",
+      "application/json",
+      [],
+      "{\"type\":\"ping\",\"version\":\"original\"}",
+      "2026-01-01T00:00:01.000Z",
+      "evt-reload-transform-v2",
+    )
+  let assert [planned_v2] = accepted_v2.deliveries
+  let assert Some(payload_v2) = planned_v2.payload
+  let assert Ok(envelope_v2) = event.parse_json(payload_v2)
+  assert event.get_path(envelope_v2, "data.version") == Ok(event.String("v2"))
+  // Previously planned payload snapshot is not re-transformed.
+  assert event.get_path(envelope_v1, "data.version") == Ok(event.String("v1"))
+
+  restore_live(saved_live)
+  let _ = simplifile.delete(path)
+  Nil
+}
+
+pub fn sighup_during_shutdown_is_ignored_test() {
+  let shutdown_calls = process.new_subject()
+  let reload_calls = process.new_subject()
+  shutdown.install_handler(fn() { process.send(shutdown_calls, True) }, fn() {
+    process.send(reload_calls, True)
+  })
+  notify_sigterm()
+  notify_sigterm()
+  notify_sighup()
+  let first_shutdown = process.receive(shutdown_calls, 1000)
+  let duplicate_shutdown = process.receive(shutdown_calls, 0)
+  let reloaded = process.receive(reload_calls, 0)
+  restore_default_handler()
+
+  assert first_shutdown == Ok(True)
+  assert duplicate_shutdown == Error(Nil)
+  assert reloaded == Error(Nil)
 }

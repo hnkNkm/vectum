@@ -914,3 +914,98 @@ pub fn source_handles_fragmented_coalesced_frames_and_err_reconnect_test() {
 
   source_teardown(manager, store, m, saved, port)
 }
+
+pub fn source_discards_oversize_coalesced_frames_and_recovers_from_malformed_line_test() {
+  let saved = save_globals()
+  let port = server_start()
+  let routes =
+    "[[routes]]\n"
+    <> "name = \"ok\"\n"
+    <> "source = \"bus\"\n"
+    <> "event = \"ok\"\n"
+    <> "destinations = [\"http-out\"]\n"
+  let toml = base_toml(port, "events.>", "", 64, routes)
+  let cfg = parse_config(toml, no_env)
+  let assert Ok(store) = storage.start(":memory:")
+  let assert Ok(m) = metrics.start()
+  registry.put_store(store)
+  registry.put_metrics(m)
+  config_store.publish(cfg)
+
+  let logs =
+    capture_output(fn() {
+      let assert Ok(started) = nats_manager.start_supervised(cfg)
+      let manager = started.data
+      assert wait_until(
+        fn() {
+          server_active_connections(port) == 1
+          && list.length(server_subscribes(port)) >= 1
+        },
+        5000,
+      )
+
+      // Oversize MSG (payload > max_body_bytes 64) coalesced with a valid
+      // MSG: the oversize body is discarded and the parser resynchronizes on
+      // the following frame without dropping the connection.
+      let big_payload =
+        "{\"type\":\"ok\",\"pad\":\""
+        <> string.join(list.repeat("x", 80), "")
+        <> "\"}"
+      let valid_payload = "{\"type\":\"ok\",\"v\":1}"
+      let raw =
+        "MSG events.big 1 "
+        <> int.to_string(string.byte_size(big_payload))
+        <> "\r\n"
+        <> big_payload
+        <> "\r\n"
+        <> "MSG events.ok 1 "
+        <> int.to_string(string.byte_size(valid_payload))
+        <> "\r\n"
+        <> valid_payload
+        <> "\r\n"
+      let _ = server_send_raw(port, raw)
+      assert wait_until(
+        fn() { rejected_count(m) >= 1 && event_count(store) == 1 },
+        4000,
+      )
+      let assert Ok([stored]) = storage.call_list_events(store, None, None, 10)
+      assert event.get_path(stored.data, "v") == Ok(event.Int(1))
+      assert server_active_connections(port) == 1
+
+      // Malformed MSG size line is a protocol error: log, disconnect,
+      // reconnect, resubscribe, and keep processing later messages.
+      let _ = server_send_raw(port, "MSG events.bad 1 nope\r\n")
+      assert wait_until(
+        fn() {
+          server_connections(port) >= 2
+          && server_active_connections(port) == 1
+          && list.length(server_subscribes(port)) >= 2
+        },
+        5000,
+      )
+      let _ = server_publish(port, "events.after", "{\"type\":\"ok\",\"v\":2}")
+      assert wait_until(fn() { event_count(store) == 2 }, 4000)
+
+      let workers =
+        list.map(nats_manager.worker_pids(manager), fn(item) { item.1 })
+      nats_manager.stop(manager)
+      assert wait_until(
+        fn() {
+          !process.is_alive(started.pid)
+          && list.all(workers, fn(pid) { !process.is_alive(pid) })
+          && server_active_connections(port) == 0
+        },
+        4000,
+      )
+      Nil
+    })
+  server_stop(port)
+  restore_globals(saved)
+  kill_subject(store.subject)
+  kill_subject(m.subject)
+
+  assert string.contains(logs, "nats_message_rejected")
+  assert string.contains(logs, "payload size exceeded")
+  assert string.contains(logs, "nats_error")
+  assert string.contains(logs, "invalid MSG size")
+}

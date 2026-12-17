@@ -19,6 +19,9 @@ fn server_start_silent() -> Int
 @external(erlang, "mqtt_ffi", "start_no_puback")
 fn server_start_no_puback() -> Int
 
+@external(erlang, "mqtt_ffi", "start_connack_code")
+fn server_start_connack_code(code: Int) -> Int
+
 @external(erlang, "mqtt_ffi", "stop")
 fn server_stop(port: Int) -> Nil
 
@@ -145,7 +148,10 @@ pub fn packet_encoding_decoding_test() {
   assert decode_rl_hex("8001ff") == #("ok", 128, "ff")
   assert decode_rl_hex("808001aa") == #("ok", 16_384, "aa")
   assert decode_rl_hex("80") == #("incomplete", 0, "")
+  assert decode_rl_hex("8080") == #("incomplete", 0, "")
+  assert decode_rl_hex("ffffff7f") == #("ok", 268_435_455, "")
   assert decode_rl_hex("ffffffff") == #("malformed", 0, "")
+  assert decode_rl_hex("ffffffff00") == #("malformed", 0, "")
 
   let qos1_retain = encode_publish_hex("out/events", "hi", 1, True, 7, False)
   assert qos1_retain
@@ -159,6 +165,7 @@ pub fn packet_encoding_decoding_test() {
   assert decode_packet_hex(qos1_retain <> qos0)
     == #("ok", 3, 3, "000a6f75742f6576656e747300076869", qos0)
   assert decode_packet_hex("33") == #("more", 0, 0, "", "")
+  assert decode_packet_hex("") == #("more", 0, 0, "", "")
   assert decode_packet_hex("3310000a6f") == #("more", 0, 0, "", "")
   assert decode_packet_hex("30ffffffff") == #("error", 0, 0, "", "")
 }
@@ -402,11 +409,12 @@ pub fn source_auth_failure_reports_permanent_and_reconnects_test() {
       1024,
       process.self(),
     )
-  let assert #("reconnecting", reason, _a, _b, _c, _d, _e, _f) =
+  let assert #("reconnecting", reason, _a, _b, _c, _d, backoff, _f) =
     receive_event_erlang("reconnecting", 3000)
   assert string.contains(reason, "permanent: ")
   assert string.contains(reason, "not authorized")
   assert !string.contains(reason, "source-secret")
+  assert backoff == 1000
   mqtt_ffi.source_close(pid)
   server_stop(port)
 }
@@ -632,6 +640,128 @@ pub fn source_handles_fragmented_coalesced_frames_and_qos2_disconnect_test() {
       && list.length(server_subscribes(port)) >= 2
     },
     4000,
+  )
+  mqtt_ffi.source_close(pid)
+  assert wait_until(fn() { server_active_connections(port) == 0 }, 2000)
+  server_stop(port)
+}
+
+pub fn publish_connack_error_codes_test() {
+  let cases = [
+    #(1, "connack: unacceptable protocol version"),
+    #(3, "connack: server unavailable"),
+    #(4, "permanent: connack: bad username or password"),
+    #(6, "connack: return code 6"),
+  ]
+  list.each(cases, fn(entry) {
+    let port = server_start_connack_code(entry.0)
+    let result =
+      mqtt_ffi.publish(
+        broker(port),
+        "alice",
+        "connack-secret-pass",
+        "",
+        "out/events",
+        "{}",
+        0,
+        False,
+        60,
+        1000,
+      )
+    server_stop(port)
+    let assert Error(reason) = result
+    assert reason == entry.1
+    assert !string.contains(reason, "connack-secret-pass")
+    // Only code 4 is a permanent auth failure; the rest stay retryable.
+    assert string.starts_with(reason, "permanent: ") == { entry.0 == 4 }
+  })
+}
+
+pub fn source_invalid_utf8_payload_qos3_and_oversized_frame_test() {
+  flush_events()
+  let port = server_start()
+  let assert Ok(pid) =
+    mqtt_ffi.source_start(
+      broker(port),
+      "",
+      "",
+      "",
+      "sensors/#",
+      1,
+      30,
+      1024,
+      process.self(),
+    )
+  assert wait_until(
+    fn() {
+      server_active_connections(port) == 1
+      && list.length(server_subscribes(port)) == 1
+    },
+    3000,
+  )
+
+  // QoS 1 PUBLISH with valid topic and non-UTF-8 payload: reported as
+  // message_invalid, QoS1 is still acked, and the connection stays usable.
+  server_send_raw(port, hex_to_bin("320e000973656e736f72732f780007ff"))
+  let assert #(
+    "message_invalid",
+    topic,
+    reason,
+    qos,
+    retain,
+    packet_id,
+    size,
+    gen,
+  ) = receive_event_erlang("message_invalid", 3000)
+  assert topic == "sensors/x"
+  assert reason == "invalid utf8"
+  assert qos == 1
+  assert retain == 0
+  assert packet_id == 7
+  assert size == 1
+  assert gen > 0
+  mqtt_ffi.source_ack(pid, gen, packet_id)
+  assert wait_until(fn() { server_pubacks(port) == [7] }, 2000)
+  server_clear_pubacks(port)
+
+  server_publish_qos(port, "sensors/ok", "{}", 1, False)
+  let assert #("message", topic2, payload2, qos2, _ret2, pid2, _size2, gen2) =
+    receive_event_erlang("message", 3000)
+  assert topic2 == "sensors/ok"
+  assert payload2 == "{}"
+  assert qos2 == 1
+  mqtt_ffi.source_ack(pid, gen2, pid2)
+  assert wait_until(fn() { server_pubacks(port) == [1] }, 2000)
+  server_clear_pubacks(port)
+
+  // Reserved QoS 3 is rejected as a protocol error and reconnects.
+  let qos3_frame = encode_publish_hex("sensors/qos3", "{}", 3, False, 9, False)
+  server_send_raw(port, hex_to_bin(qos3_frame))
+  let assert #("error", reason3, _a1, _b1, _c1, _d1, _e1, _f1) =
+    receive_event_erlang("error", 3000)
+  assert string.contains(reason3, "invalid QoS 3")
+  assert wait_until(
+    fn() {
+      server_connections(port) >= 2
+      && server_active_connections(port) == 1
+      && list.length(server_subscribes(port)) >= 2
+    },
+    4000,
+  )
+
+  // Oversized non-PUBLISH frame (PINGRESP with max remaining length) is
+  // rejected without waiting for a body, and reconnects.
+  server_send_raw(port, hex_to_bin("d0ffffff7f"))
+  let assert #("error", reason4, _a2, _b2, _c2, _d2, _e2, _f2) =
+    receive_event_erlang("error", 3000)
+  assert string.contains(reason4, "frame too large")
+  assert wait_until(
+    fn() {
+      server_connections(port) >= 3
+      && server_active_connections(port) == 1
+      && list.length(server_subscribes(port)) >= 3
+    },
+    5000,
   )
   mqtt_ffi.source_close(pid)
   assert wait_until(fn() { server_active_connections(port) == 0 }, 2000)
