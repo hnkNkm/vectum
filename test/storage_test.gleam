@@ -1282,3 +1282,91 @@ pub fn readonly_queries_work_on_pre_payload_schema_test() {
   let assert Ok(Nil) = sqlight.close(ro)
   remove_db(path)
 }
+
+pub fn prune_batch_exact_limit_and_repeat_are_idempotent_test() {
+  use conn <- with_db
+  let #(_succ, _dead, _events) = seed_prune_db(conn)
+  let retention =
+    storage.Retention(succeeded_days: 10, dead_letter_days: 30, events_days: 20)
+  let now = 100 * day_ms
+
+  // First batch fills the limit in multiple categories, so more=true.
+  let assert Ok(first) = storage.prune_batch(conn, now, retention, 2)
+  assert first.counts
+    == storage.PruneCounts(succeeded: 2, dead_letter: 1, events: 2)
+  assert first.more == True
+
+  // Second batch removes the remaining orphan event (< limit), more=false.
+  let assert Ok(second) = storage.prune_batch(conn, now, retention, 2)
+  assert second.counts
+    == storage.PruneCounts(succeeded: 0, dead_letter: 0, events: 1)
+  assert second.more == False
+
+  // Repeating on an already-pruned DB is a no-op.
+  let assert Ok(third) = storage.prune_batch(conn, now, retention, 2)
+  assert third.counts
+    == storage.PruneCounts(succeeded: 0, dead_letter: 0, events: 0)
+  assert third.more == False
+
+  // A zero limit is clamped to 1 so pruning still makes bounded progress.
+  let assert Ok(other) = storage.connect(":memory:")
+  let assert Ok(Nil) = storage.migrate(other)
+  insert_event_at(other, "e-zero-limit", 1000)
+  insert_delivery_at(
+    other,
+    "d-zero-limit",
+    "e-zero-limit",
+    "ci",
+    "succeeded",
+    1000,
+  )
+  let assert Ok(clamped) =
+    storage.prune_batch(
+      other,
+      now,
+      storage.Retention(succeeded_days: 10, dead_letter_days: 0, events_days: 0),
+      0,
+    )
+  assert clamped.counts
+    == storage.PruneCounts(succeeded: 1, dead_letter: 0, events: 0)
+  assert clamped.more == True
+}
+
+pub fn migrate_is_idempotent_and_preserves_payloads_test() {
+  let assert Ok(conn) = storage.connect(":memory:")
+  let assert Ok(Nil) = sqlight.exec(old_deliveries_schema, conn)
+  let ev = sample_event("evt-old-idem")
+  let assert Ok(_) =
+    sqlight.query(
+      "insert into events
+       (id, source, event_type, timestamp, received_at, payload, metadata)
+       values (?, 'github', 'push', '2026-01-01T00:00:00.000Z', 1000,
+               '{\"ref\":\"main\"}', '{}')",
+      on: conn,
+      with: [sqlight.text(ev.id)],
+      expecting: decode.success(Nil),
+    )
+  insert_old_delivery_row(conn, "old-d-idem", "evt-old-idem")
+  let assert Ok(Nil) = storage.migrate(conn)
+
+  let assert Ok([new_delivery]) =
+    storage.accept_with_payloads(
+      conn,
+      sample_event("evt-new-idem"),
+      ["ci"],
+      [Some("{\"keep\":true}")],
+      2000,
+      ["new-d-idem"],
+    )
+  assert new_delivery.payload == Some("{\"keep\":true}")
+
+  // Re-running migrate on the migrated schema is a no-op and keeps payloads.
+  let assert Ok(Nil) = storage.migrate(conn)
+  let assert Ok(Nil) = storage.migrate(conn)
+  let assert Ok(claimed) = storage.claim_due(conn, 2000, 10)
+  assert list.length(claimed) == 2
+  let assert Ok(old) = list.find(claimed, fn(d) { d.id == "old-d-idem" })
+  let assert Ok(fresh) = list.find(claimed, fn(d) { d.id == "new-d-idem" })
+  assert old.payload == None
+  assert fresh.payload == Some("{\"keep\":true}")
+}

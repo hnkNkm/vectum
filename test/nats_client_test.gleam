@@ -13,6 +13,15 @@ fn server_start_silent() -> Int
 @external(erlang, "nats_ffi", "start_auth_error")
 fn server_start_auth_error() -> Int
 
+@external(erlang, "nats_ffi", "start_max_payload")
+fn server_start_max_payload(limit: Int) -> Int
+
+@external(erlang, "nats_ffi", "start_no_pong")
+fn server_start_no_pong() -> Int
+
+@external(erlang, "nats_ffi", "start_publish_error")
+fn server_start_publish_error() -> Int
+
 @external(erlang, "nats_ffi", "stop")
 fn server_stop(port: Int) -> Nil
 
@@ -108,6 +117,70 @@ pub fn publish_auth_error_is_classified_permanent_test() {
     }
     Ok(_) -> panic as "expected auth error"
   }
+}
+
+pub fn publish_server_max_payload_no_pong_and_protocol_error_test() {
+  // Server INFO max_payload is enforced before the payload is sent.
+  let limit_port = server_start_max_payload(8)
+  let too_big =
+    nats_ffi.publish(
+      broker(limit_port),
+      "tok-secret",
+      "",
+      "",
+      "out.events",
+      "123456789",
+      1000,
+    )
+  assert too_big == Error("permanent: payload exceeds server max_payload")
+  assert server_published(limit_port) == []
+  let at_limit =
+    nats_ffi.publish(
+      broker(limit_port),
+      "tok-secret",
+      "",
+      "",
+      "out.events",
+      "12345678",
+      1000,
+    )
+  assert at_limit == Ok(Nil)
+  assert server_published(limit_port) == [#("out.events", "12345678")]
+  server_stop(limit_port)
+
+  // Server accepts INFO/PUB but never answers PING with PONG.
+  let no_pong_port = server_start_no_pong()
+  let no_pong =
+    nats_ffi.publish(broker(no_pong_port), "", "", "", "out.events", "{}", 150)
+  assert wait_until(
+    fn() { server_published(no_pong_port) == [#("out.events", "{}")] },
+    1000,
+  )
+  server_stop(no_pong_port)
+  assert no_pong == Error("timeout")
+
+  // Non-auth server -ERR is a retryable protocol error, not permanent.
+  let error_port = server_start_publish_error()
+  let error_result =
+    nats_ffi.publish(
+      broker(error_port),
+      "tok-secret",
+      "",
+      "",
+      "out.events",
+      "{}",
+      1000,
+    )
+  assert wait_until(
+    fn() { server_published(error_port) == [#("out.events", "{}")] },
+    1000,
+  )
+  server_stop(error_port)
+  let assert Error(reason) = error_result
+  assert string.starts_with(reason, "protocol: ")
+  assert string.contains(reason, "Unknown Protocol Operation")
+  assert !string.contains(reason, "permanent:")
+  assert !string.contains(reason, "tok-secret")
 }
 
 pub fn source_process_connects_subscribes_and_replies_pong_test() {

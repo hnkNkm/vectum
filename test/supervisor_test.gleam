@@ -10,6 +10,25 @@ import vectum/registry
 import vectum/storage
 import vectum/supervisor
 
+@external(erlang, "process_ffi", "links")
+fn process_links(pid: process.Pid) -> List(process.Pid)
+
+/// `supervisor.start_tree` links the root supervisor to the calling process.
+/// Unlink and kill it after each test so its managers cannot react to later
+/// global config_store snapshots (and its children do not outlive the test).
+fn cleanup_tree() -> Nil {
+  let assert Ok(store) = registry.get_store()
+  let assert Ok(store_pid) = process.subject_owner(store.subject)
+  let sup_pid = case process_links(store_pid) {
+    [pid] -> pid
+    _ -> panic as "expected storage child linked to root supervisor"
+  }
+  process.unlink(sup_pid)
+  process.kill(sup_pid)
+  wait_until(fn() { !process.is_alive(sup_pid) }, 2000)
+  Nil
+}
+
 const toml = "
 [storage]
 path = \":memory:\"
@@ -60,6 +79,7 @@ pub fn supervisor_restarts_storage_after_kill_test() {
   assert new_pid != pid
 
   let assert Ok(_) = storage.call_ping(restarted)
+  cleanup_tree()
 }
 
 /// Metrics actor も同様に再起動されること。単独実行でも動くよう
@@ -77,6 +97,7 @@ pub fn supervisor_restarts_metrics_after_kill_test() {
   let assert Ok(_) = metrics.snapshot(restarted)
   let assert Ok(new_pid) = process.subject_owner(restarted.subject)
   assert new_pid != pid
+  cleanup_tree()
 }
 
 fn wait_until(cond: fn() -> Bool, timeout_ms: Int) -> Nil {

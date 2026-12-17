@@ -5,6 +5,7 @@
     start_auth_error/0,
     start_silent/0,
     start_no_puback/0,
+    start_connack_code/1,
     stop/1,
     publish_qos/5,
     publish_fragmented/6,
@@ -50,6 +51,9 @@ start_silent() ->
 
 start_no_puback() ->
     start_with(0, no_puback).
+
+start_connack_code(Code) when is_integer(Code), Code >= 0, Code =< 255 ->
+    start_with(0, {connack_code, Code}).
 
 start_with(ListenPort, Mode) ->
     ensure_table(),
@@ -441,6 +445,11 @@ handle_connect(Body, _Flags, Sock, Main, Mode, St) ->
                                     _ = gen_tcp:send(Sock, <<16#20, 2, 0, 0>>);
                                 auth_error ->
                                     _ = gen_tcp:send(Sock, <<16#20, 2, 0, 5>>);
+                                {connack_code, ConnackCode} ->
+                                    _ = gen_tcp:send(
+                                        Sock,
+                                        <<16#20, 2, 0, ConnackCode:8>>
+                                    );
                                 silent ->
                                     ok
                             end;

@@ -1,0 +1,12 @@
+-module(process_ffi).
+-export([links/1]).
+
+%% Test-only helper for finding the supervisor linked to a supervised child
+%% so tests can clean up root supervision trees they started.
+links(Pid) when is_pid(Pid) ->
+    case erlang:process_info(Pid, links) of
+        {links, Links} -> [Link || Link <- Links, is_pid(Link)];
+        _ -> []
+    end;
+links(_) ->
+    [].

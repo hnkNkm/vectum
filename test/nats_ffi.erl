@@ -4,6 +4,9 @@
     start_on/1,
     start_silent/0,
     start_auth_error/0,
+    start_max_payload/1,
+    start_no_pong/0,
+    start_publish_error/0,
     stop/1,
     publish/3,
     publish_with_reply/4,
@@ -40,6 +43,15 @@ start_silent() ->
 
 start_auth_error() ->
     start_with(0, auth_error).
+
+start_max_payload(Limit) when is_integer(Limit), Limit > 0 ->
+    start_with(0, {max_payload, Limit}).
+
+start_no_pong() ->
+    start_with(0, no_pong).
+
+start_publish_error() ->
+    start_with(0, protocol_error).
 
 start_with(ListenPort, Mode) ->
     ensure_table(),
@@ -168,12 +180,12 @@ accept_loop(Listen, Main, Mode) ->
             ok
     end.
 
-conn_entry(normal, Sock, Main) ->
-    conn_init(Sock, Main);
 conn_entry(silent, Sock, Main) ->
     conn_silent(Sock, Main);
 conn_entry(auth_error, Sock, Main) ->
-    conn_auth_error(Sock, Main).
+    conn_auth_error(Sock, Main);
+conn_entry(Mode, Sock, Main) ->
+    conn_init(Sock, Main, Mode).
 
 server_loop(State) ->
     receive
@@ -254,14 +266,21 @@ handle_call(_Unknown, State) ->
 broadcast(State, Message) ->
     maps:foreach(fun(Pid, _) -> Pid ! Message end, maps:get(conns, State)).
 
-info_frame() ->
+info_frame({max_payload, Limit}) ->
+    iolist_to_binary([
+        <<"INFO {\"server_id\":\"fake\",\"version\":\"0.1.0\","
+          "\"proto\":1,\"max_payload\":">>,
+        integer_to_binary(Limit),
+        <<"}\r\n">>
+    ]);
+info_frame(_Mode) ->
     <<"INFO {\"server_id\":\"fake\",\"version\":\"0.1.0\","
       "\"proto\":1,\"max_payload\":1048576}\r\n">>.
 
-conn_init(Sock, Main) ->
-    _ = gen_tcp:send(Sock, info_frame()),
+conn_init(Sock, Main, Mode) ->
+    _ = gen_tcp:send(Sock, info_frame(Mode)),
     _ = inet:setopts(Sock, [{active, once}]),
-    conn_loop(Sock, Main, <<>>, undefined, []).
+    conn_loop(Sock, Main, <<>>, undefined, [], Mode).
 
 conn_silent(Sock, Main) ->
     receive
@@ -276,7 +295,7 @@ conn_silent(Sock, Main) ->
     end.
 
 conn_auth_error(Sock, Main) ->
-    _ = gen_tcp:send(Sock, info_frame()),
+    _ = gen_tcp:send(Sock, info_frame(auth_error)),
     _ = gen_tcp:recv(Sock, 0, 3000),
     _ = gen_tcp:send(Sock, <<"-ERR 'Authorization Violation'\r\n">>),
     timer:sleep(100),
@@ -284,23 +303,23 @@ conn_auth_error(Sock, Main) ->
     Main ! {conn_closed, self()},
     ok.
 
-conn_loop(Sock, Main, Buf, Pending, Subs) ->
+conn_loop(Sock, Main, Buf, Pending, Subs, Mode) ->
     receive
         {tcp, Sock, Data} ->
             {Buf2, Pending2, Subs2} = parse_client(
-                Sock, Main, <<Buf/binary, Data/binary>>, Pending, Subs
+                Sock, Main, <<Buf/binary, Data/binary>>, Pending, Subs, Mode
             ),
             _ = inet:setopts(Sock, [{active, once}]),
-            conn_loop(Sock, Main, Buf2, Pending2, Subs2);
+            conn_loop(Sock, Main, Buf2, Pending2, Subs2, Mode);
         {deliver, Subject, Reply, Payload} ->
             send_msgs(Sock, Subs, Subject, Reply, Payload),
-            conn_loop(Sock, Main, Buf, Pending, Subs);
+            conn_loop(Sock, Main, Buf, Pending, Subs, Mode);
         {raw, Bin} ->
             _ = gen_tcp:send(Sock, Bin),
-            conn_loop(Sock, Main, Buf, Pending, Subs);
+            conn_loop(Sock, Main, Buf, Pending, Subs, Mode);
         {ping} ->
             _ = gen_tcp:send(Sock, <<"PING\r\n">>),
-            conn_loop(Sock, Main, Buf, Pending, Subs);
+            conn_loop(Sock, Main, Buf, Pending, Subs, Mode);
         drop ->
             _ = gen_tcp:close(Sock),
             Main ! {conn_closed, self()},
@@ -313,16 +332,16 @@ conn_loop(Sock, Main, Buf, Pending, Subs) ->
             ok
     end.
 
-parse_client(Sock, Main, Buf, {Subject, Size} = Pending, Subs) ->
+parse_client(Sock, Main, Buf, {Subject, Size} = Pending, Subs, Mode) ->
     case byte_size(Buf) >= Size + 2 of
         true ->
             <<Payload:Size/binary, _CRLF:2/binary, Rest/binary>> = Buf,
             Main ! {published, self(), Subject, Payload},
-            parse_client(Sock, Main, Rest, undefined, Subs);
+            parse_client(Sock, Main, Rest, undefined, Subs, Mode);
         false ->
             {Buf, Pending, Subs}
     end;
-parse_client(Sock, Main, Buf, undefined, Subs) ->
+parse_client(Sock, Main, Buf, undefined, Subs, Mode) ->
     case binary:match(Buf, <<"\r\n">>) of
         nomatch ->
             {Buf, undefined, Subs};
@@ -332,47 +351,68 @@ parse_client(Sock, Main, Buf, undefined, Subs) ->
             case Line of
                 <<"CONNECT ", Json/binary>> ->
                     Main ! {connect_json, self(), Json},
-                    parse_client(Sock, Main, Rest, undefined, Subs);
+                    parse_client(Sock, Main, Rest, undefined, Subs, Mode);
                 <<"SUB ", SubRest/binary>> ->
                     Main ! {subscribe_line, self(), Line},
-                    parse_client(Sock, Main, Rest, undefined, add_sub(SubRest, Subs));
+                    parse_client(
+                        Sock, Main, Rest, undefined, add_sub(SubRest, Subs),
+                        Mode
+                    );
                 <<"UNSUB ", _/binary>> ->
-                    parse_client(Sock, Main, Rest, undefined, Subs);
+                    parse_client(Sock, Main, Rest, undefined, Subs, Mode);
                 <<"PING">> ->
-                    _ = gen_tcp:send(Sock, <<"PONG\r\n">>),
-                    parse_client(Sock, Main, Rest, undefined, Subs);
+                    handle_client_ping(Sock, Mode),
+                    parse_client(Sock, Main, Rest, undefined, Subs, Mode);
                 <<"PONG">> ->
                     Main ! {pong, self()},
-                    parse_client(Sock, Main, Rest, undefined, Subs);
+                    parse_client(Sock, Main, Rest, undefined, Subs, Mode);
                 <<"PUB ", PubRest/binary>> ->
                     case binary:split(PubRest, <<" ">>, [global]) of
                         [Subject, SizeBin] ->
-                            start_pub(Sock, Main, Subject, SizeBin, Rest, Subs);
+                            start_pub(
+                                Sock, Main, Subject, SizeBin, Rest, Subs, Mode
+                            );
                         [Subject, _Reply, SizeBin] ->
-                            start_pub(Sock, Main, Subject, SizeBin, Rest, Subs);
+                            start_pub(
+                                Sock, Main, Subject, SizeBin, Rest, Subs, Mode
+                            );
                         _ ->
-                            parse_client(Sock, Main, Rest, undefined, Subs)
+                            parse_client(
+                                Sock, Main, Rest, undefined, Subs, Mode
+                            )
                     end;
                 <<>> ->
-                    parse_client(Sock, Main, Rest, undefined, Subs);
+                    parse_client(Sock, Main, Rest, undefined, Subs, Mode);
                 _ ->
-                    parse_client(Sock, Main, Rest, undefined, Subs)
+                    parse_client(Sock, Main, Rest, undefined, Subs, Mode)
             end
     end.
 
-start_pub(Sock, Main, Subject, SizeBin, Rest, Subs) ->
+handle_client_ping(Sock, no_pong) ->
+    _ = Sock,
+    ok;
+handle_client_ping(Sock, protocol_error) ->
+    _ = gen_tcp:send(
+        Sock, <<"-ERR 'Unknown Protocol Operation'\r\n">>
+    ),
+    ok;
+handle_client_ping(Sock, _Mode) ->
+    _ = gen_tcp:send(Sock, <<"PONG\r\n">>),
+    ok.
+
+start_pub(Sock, Main, Subject, SizeBin, Rest, Subs, Mode) ->
     case catch binary_to_integer(SizeBin) of
         Size when is_integer(Size), Size >= 0 ->
             case byte_size(Rest) >= Size + 2 of
                 true ->
                     <<Payload:Size/binary, _CRLF:2/binary, Tail/binary>> = Rest,
                     Main ! {published, self(), Subject, Payload},
-                    parse_client(Sock, Main, Tail, undefined, Subs);
+                    parse_client(Sock, Main, Tail, undefined, Subs, Mode);
                 false ->
                     {Rest, {Subject, Size}, Subs}
             end;
         _ ->
-            parse_client(Sock, Main, Rest, undefined, Subs)
+            parse_client(Sock, Main, Rest, undefined, Subs, Mode)
     end.
 
 add_sub(RestLine, Subs) ->
