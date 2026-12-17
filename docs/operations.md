@@ -60,7 +60,7 @@ vectum deliveries show <delivery-id> --config router.toml
 
 サーバー稼働中でも WAL モードのため読み取りは可能。参照コマンドは
 読み取り専用接続で SELECT のみを行い、retry や削除などの操作は
-`dead retry` / `dead delete` を使う。
+`dead retry` / `dead delete` を使う。DB に既知の status 以外の値が混入している行がある場合、参照コマンドはその行を `pending` とみなさず読み出しエラーで終了する。
 
 ## Basic Replay (#32)
 

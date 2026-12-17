@@ -54,6 +54,8 @@ Basic Replay(#32) も Event 受理と同じトランザクション境界を使�
 
 起動時は `delivering` を `pending` に戻し、クラッシュ直後の未完了配送を再開する。この全件復旧はプロセス起動時に一度だけ行う。actor 再起動時には復旧せず、実行中の滞留は reaper が拾う(即時二重送信を避けるため)。
 
+`deliveries.status` は `pending` / `delivering` / `retry_scheduled` / `succeeded` / `dead_letter` のみを有効とする。DB に未知・破損した status 値が混入している場合、読み出しは `pending` として扱わず storage の decode error として報告する(#96)。CLI の `status` / `deliveries` / `events show` など、Delivery 行を読む操作もエラー終了する。
+
 ## 保持期間
 
 terminal 状態の行は `[retention]` 設定に従って自動 / 手動で削除できる(#30)。
