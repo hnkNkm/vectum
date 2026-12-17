@@ -763,6 +763,12 @@ fn decode_mqtt_source(
     "source " <> name,
     "is not valid for type = \"mqtt\"",
   ))
+  use _ <- result.try(reject_present_keys(
+    table,
+    ["retain"],
+    "source " <> name,
+    "is only valid for type = \"mqtt\" destinations",
+  ))
   use broker <- result.try(req_string(table, ["broker"]))
   use topic <- result.try(req_string(table, ["topic"]))
   use qos <- result.try(opt_int(table, ["qos"], 0))
@@ -1717,21 +1723,29 @@ fn validate_source(source: Source) -> List(String) {
   }
   case source.adapter {
     HttpSource -> {
+      let label = "source " <> source.name
       let type_errors = case
         source.type_from_header,
         source.type_from_json,
         source.type_fixed
       {
         None, None, None -> [
-          "source "
-          <> source.name
-          <> " must set type_from_header, type_from_json, or type_fixed",
+          label <> " must set type_from_header, type_from_json, or type_fixed",
         ]
         _, _, _ -> []
       }
-      let hmac_errors =
-        validate_hmac_header(source.hmac_header, "source " <> source.name)
-      list.append(name_errors, list.append(type_errors, hmac_errors))
+      let selector_errors =
+        list.flatten([
+          validate_type_selector(
+            "type_from_header",
+            source.type_from_header,
+            label,
+          ),
+          validate_type_from_json(source.type_from_json, label),
+          validate_type_selector("type_fixed", source.type_fixed, label),
+        ])
+      let hmac_errors = validate_hmac_header(source.hmac_header, label)
+      list.flatten([name_errors, type_errors, selector_errors, hmac_errors])
     }
     NatsSource(broker:, subject:, queue_group:, ..) -> {
       let label = "source " <> source.name
@@ -1741,6 +1755,11 @@ fn validate_source(source: Source) -> List(String) {
         ]
         _, _ -> []
       }
+      let selector_errors =
+        list.append(
+          validate_type_from_json(source.type_from_json, label),
+          validate_type_selector("type_fixed", source.type_fixed, label),
+        )
       let broker_errors = validate_nats_broker(broker, label)
       let subject_errors =
         validate_nats_subject(subject, label <> " subject", True)
@@ -1748,6 +1767,7 @@ fn validate_source(source: Source) -> List(String) {
       list.flatten([
         name_errors,
         type_errors,
+        selector_errors,
         broker_errors,
         subject_errors,
         queue_errors,
@@ -1761,6 +1781,11 @@ fn validate_source(source: Source) -> List(String) {
         ]
         _, _ -> []
       }
+      let selector_errors =
+        list.append(
+          validate_type_from_json(source.type_from_json, label),
+          validate_type_selector("type_fixed", source.type_fixed, label),
+        )
       let broker_errors = validate_mqtt_broker(broker, label)
       let topic_errors =
         validate_mqtt_topic(topic, label <> " topic filter", True)
@@ -1770,6 +1795,7 @@ fn validate_source(source: Source) -> List(String) {
       list.flatten([
         name_errors,
         type_errors,
+        selector_errors,
         broker_errors,
         topic_errors,
         qos_errors,
@@ -1777,6 +1803,44 @@ fn validate_source(source: Source) -> List(String) {
         client_id_errors,
       ])
     }
+  }
+}
+
+fn validate_type_selector(
+  key: String,
+  value: Option(String),
+  label: String,
+) -> List(String) {
+  case value {
+    None -> []
+    Some(text) ->
+      case string.trim(text) {
+        "" -> [label <> " " <> key <> " must not be blank"]
+        _ -> []
+      }
+  }
+}
+
+fn validate_type_from_json(
+  value: Option(String),
+  label: String,
+) -> List(String) {
+  case value {
+    None -> []
+    Some(path) ->
+      case string.trim(path) {
+        "" -> [label <> " type_from_json must not be blank"]
+        _ ->
+          case transform.valid_path(path) {
+            True -> []
+            False -> [
+              label
+              <> " type_from_json path \""
+              <> path
+              <> "\" is not a valid dotted path",
+            ]
+          }
+      }
   }
 }
 
@@ -2268,6 +2332,10 @@ fn validate_route_names(
     [] -> ["route " <> route.name <> " must list at least one destination"]
     _ -> []
   }
+  let event_error = case string.trim(route.event) {
+    "" -> ["route " <> route.name <> " event must not be empty"]
+    _ -> []
+  }
   let dest_errors =
     list.filter_map(route.destinations, fn(dest) {
       case list.contains(destinations, dest) {
@@ -2278,7 +2346,10 @@ fn validate_route_names(
           )
       }
     })
-  list.append(source_error, list.append(empty_error, dest_errors))
+  list.append(
+    source_error,
+    list.append(event_error, list.append(empty_error, dest_errors)),
+  )
 }
 
 /// 空・空白のみの name を拒否する。空 source 名は到達不能、
@@ -2481,6 +2552,7 @@ const source_keys = [
   "password_env",
   "topic",
   "qos",
+  "retain",
   "client_id",
   "keepalive",
   "path",

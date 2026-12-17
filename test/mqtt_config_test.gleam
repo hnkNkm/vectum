@@ -664,3 +664,59 @@ type_fixed = \"ping\"
 "
   let assert Ok(_) = config.parse_with(two_sources, no_env)
 }
+
+pub fn mqtt_source_blank_type_selectors_are_rejected_test() {
+  let base =
+    "
+[[sources]]
+name = \"bus\"
+type = \"mqtt\"
+broker = \"mqtt://127.0.0.1:1883\"
+topic = \"sensors/#\"
+"
+  let cases = [
+    #(base <> "type_from_json = \"\"\n", "type_from_json"),
+    #(base <> "type_from_json = \"   \"\n", "type_from_json"),
+    #(base <> "type_fixed = \"\"\n", "type_fixed"),
+    #(base <> "type_fixed = \"   \"\n", "type_fixed"),
+    #(
+      base <> "type_fixed = \"ping\"\ntype_from_json = \"   \"\n",
+      "type_from_json",
+    ),
+  ]
+  list.each(cases, fn(entry) {
+    let assert Error(config.ConfigError(messages)) =
+      config.parse_with(entry.0, no_env)
+    assert list.any(messages, fn(message) {
+      string.contains(message, entry.1)
+      && string.contains(message, "must not be blank")
+    })
+  })
+}
+
+pub fn mqtt_source_type_from_json_rejects_invalid_dotted_path_test() {
+  let toml =
+    mqtt_source_toml("")
+    |> string.replace(
+      "type_fixed = \"ping\"",
+      "type_fixed = \"ping\"\ntype_from_json = \"a..b\"",
+    )
+  let assert Error(config.ConfigError(messages)) =
+    config.parse_with(toml, no_env)
+  assert list.any(messages, fn(message) {
+    string.contains(message, "type_from_json")
+    && string.contains(message, "is not a valid dotted path")
+  })
+}
+
+pub fn mqtt_source_rejects_retain_test() {
+  list.each(["true", "false"], fn(value) {
+    let toml = mqtt_source_toml("retain = " <> value <> "\n")
+    let assert Error(config.ConfigError(messages)) =
+      config.parse_with(toml, no_env)
+    assert list.any(messages, fn(message) {
+      string.contains(message, "retain")
+      && string.contains(message, "destination")
+    })
+  })
+}
