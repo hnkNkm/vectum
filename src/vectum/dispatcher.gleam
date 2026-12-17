@@ -5,6 +5,7 @@ import gleam/list
 import gleam/otp/actor
 import gleam/result
 import gleam/string
+import sqlight
 import vectum/clock
 import vectum/config.{type Config}
 import vectum/config_store
@@ -108,7 +109,7 @@ fn handle(state: State, message: Msg) -> actor.Next(State, Msg) {
             Error(error) ->
               log.error([
                 #("msg", "delivery_claim_failed"),
-                #("error", error),
+                #("error", string.inspect(error)),
               ])
           }
           let state = reap_if_due(state, config, store, metrics)
@@ -294,7 +295,7 @@ pub fn tick(
   store: Store,
   metrics: Metrics,
   send: fn(Outgoing) -> SendResult,
-) -> Result(Int, String) {
+) -> Result(Int, sqlight.Error) {
   case shutdown.is_shutting_down() {
     True -> Ok(0)
     False -> {
@@ -305,7 +306,6 @@ pub fn tick(
         0 -> Ok(0)
         _ ->
           storage.call_claim_due(store, clock.now_ms(), capacity)
-          |> result.map_error(string.inspect)
           |> result.map(fn(due) {
             list.each(due, fn(item) {
               // spawn_unlinked: Dispatcher が死んでもワーカーは殺さない。
@@ -457,7 +457,7 @@ fn persist_or_log(
       log.error([
         #("msg", "delivery_persist_failed"),
         #("delivery_id", item.id),
-        #("error", error),
+        #("error", string.inspect(error)),
       ])
   }
 }
@@ -470,7 +470,7 @@ fn persist_update(
   update: delivery.Update,
   now: Int,
   latency: Int,
-) -> Result(Nil, String) {
+) -> Result(Nil, sqlight.Error) {
   // mark 系は delivering の行にだけ効き、更新件数を返す。
   // token には item.updated_at(claim 時に claim_due が返した値)を渡す。
   // 0 件 = 自分の claim 世代が失効している(reaper に奪取済み)ため
@@ -485,7 +485,6 @@ fn persist_update(
           now,
           item.updated_at,
         )
-        |> result.map_error(string.inspect)
       {
         Ok(0) -> {
           log_stale(item, event_id, "success")
@@ -518,7 +517,6 @@ fn persist_update(
           now,
           item.updated_at,
         )
-        |> result.map_error(string.inspect)
       {
         Ok(0) -> {
           log_stale(item, event_id, "retry")
@@ -551,7 +549,6 @@ fn persist_update(
           now,
           item.updated_at,
         )
-        |> result.map_error(string.inspect)
       {
         Ok(0) -> {
           log_stale(item, event_id, "dead_letter")

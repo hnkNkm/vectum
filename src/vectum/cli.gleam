@@ -295,13 +295,9 @@ fn parse_status_flag(
   case raw {
     None -> Ok(None)
     Some(value) ->
-      case value {
-        "pending" -> Ok(Some(storage.Pending))
-        "delivering" -> Ok(Some(storage.Delivering))
-        "retry_scheduled" -> Ok(Some(storage.RetryScheduled))
-        "succeeded" -> Ok(Some(storage.Succeeded))
-        "dead_letter" -> Ok(Some(storage.DeadLetter))
-        _ ->
+      case storage.parse_status_name(value) {
+        Ok(status) -> Ok(Some(status))
+        Error(_) ->
           Error(
             "invalid --status value: "
             <> value
@@ -413,13 +409,7 @@ fn count_of(
 }
 
 fn status_order() -> List(storage.DeliveryStatus) {
-  [
-    storage.Pending,
-    storage.Delivering,
-    storage.RetryScheduled,
-    storage.Succeeded,
-    storage.DeadLetter,
-  ]
+  storage.statuses()
 }
 
 pub fn format_dead(deliveries: List(Delivery)) -> String {

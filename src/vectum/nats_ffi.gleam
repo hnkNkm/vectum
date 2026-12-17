@@ -4,6 +4,7 @@
 
 import gleam/erlang/process.{type Pid}
 import vectum/config.{type NatsAuth, NatsNoAuth, NatsTokenAuth, NatsUserPassAuth}
+import vectum/publish_error.{type PublishError}
 
 @external(erlang, "vectum_nats_ffi", "source_start")
 pub fn source_start(
@@ -30,6 +31,16 @@ pub fn source_is_alive(pid: Pid) -> Bool
 pub fn notify_worker(pid: Pid, command: String) -> Nil
 
 @external(erlang, "vectum_nats_ffi", "publish")
+fn publish_external(
+  broker: String,
+  token: String,
+  username: String,
+  password: String,
+  subject: String,
+  payload: String,
+  timeout_ms: Int,
+) -> Result(Nil, PublishError)
+
 pub fn publish(
   broker: String,
   token: String,
@@ -38,7 +49,17 @@ pub fn publish(
   subject: String,
   payload: String,
   timeout_ms: Int,
-) -> Result(Nil, String)
+) -> Result(Nil, PublishError) {
+  publish_external(
+    broker,
+    token,
+    username,
+    password,
+    subject,
+    payload,
+    timeout_ms,
+  )
+}
 
 pub fn auth_parts(auth: NatsAuth) -> #(String, String, String) {
   case auth {

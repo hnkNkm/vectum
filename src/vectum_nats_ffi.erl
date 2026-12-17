@@ -22,9 +22,9 @@
 %%
 %% Publish:
 %%   - one-shot connect, read INFO, CONNECT + PUB + PING, wait for PONG, close.
-%%   - returns {ok, nil} | {error, ReasonBinary}; Reason is
-%%       "timeout" | "connect: ..." | "protocol: ..." | "permanent: ..."
-%%     Never includes credentials.
+%%   - returns {ok, nil} | {error, timeout} | {error, {permanent, Reason}} |
+%%       {error, {retryable, Reason}}.
+%%     Reasons never include credentials.
 
 -define(CONNECT_TIMEOUT_MS, 2000).
 -define(HANDSHAKE_TIMEOUT_MS, 3000).
@@ -65,7 +65,9 @@ source_start(Broker, Token, Username, Password, Subject, QueueGroup, MaxBytes, O
                 connection_loop(Cfg, ?RECONNECT_MIN_MS)
             end),
             {ok, Pid}
-    end.
+    end;
+source_start(_, _, _, _, _, _, _, _) ->
+    {error, <<"invalid arguments">>}.
 
 source_close(Pid) when is_pid(Pid) ->
     Pid ! stop,
@@ -527,34 +529,45 @@ publish(Broker, Token, Username, Password, Subject, Payload, TimeoutMs)
          is_integer(TimeoutMs) ->
     case parse_broker(Broker) of
         {error, Reason} ->
-            {error, Reason};
+            {error, {retryable, Reason}};
         {ok, Transport, Host, Port} ->
             Timeout = max(TimeoutMs, 1),
             Deadline = now_ms() + Timeout,
             Cfg = #{transport => Transport, host => Host, port => Port},
             case connect_broker(Cfg, Timeout) of
                 {error, Reason} ->
-                    {error, Reason};
+                    {error, publish_connect_error(Reason)};
                 {ok, Tr, Sock} ->
                     try publish_inner(Tr, Sock, Token, Username, Password,
                                       Subject, Payload, Deadline) of
                         ok -> {ok, nil};
-                        {error, Reason} -> {error, Reason}
+                        {error, Error} -> {error, Error}
                     after
                         close_sock(Tr, Sock)
                     end
             end
-    end.
+    end;
+publish(_, _, _, _, _, _, _) ->
+    {error, {retryable, <<"invalid arguments">>}}.
+
+publish_connect_error(<<"timeout">>) -> timeout;
+publish_connect_error(Reason) -> {retryable, Reason}.
+
+publish_sock_error(timeout) ->
+    timeout;
+publish_sock_error(Reason) ->
+    {retryable, iolist_to_binary([<<"connect: ">>, format_reason(Reason)])}.
 
 publish_inner(Tr, Sock, Token, Username, Password, Subject, Payload, Deadline) ->
     case publish_read_info(Tr, Sock, <<>>, Deadline) of
-        {error, Reason} ->
-            {error, Reason};
+        {error, Error} ->
+            {error, Error};
         {ok, RestBuf, MaxPayload} ->
             Size = byte_size(Payload),
             case MaxPayload > 0 andalso Size > MaxPayload of
                 true ->
-                    {error, <<"permanent: payload exceeds server max_payload">>};
+                    {error, {permanent,
+                             <<"payload exceeds server max_payload">>}};
                 false ->
                     ConnectJson = connect_json_parts(Token, Username, Password),
                     SizeBin = integer_to_binary(Size),
@@ -566,18 +579,16 @@ publish_inner(Tr, Sock, Token, Username, Password, Subject, Payload, Deadline) -
                     case sock_send(Tr, Sock, Frame) of
                         ok ->
                             publish_await_pong(Tr, Sock, RestBuf, Deadline);
-                        {error, timeout} ->
-                            {error, <<"timeout">>};
                         {error, Reason} ->
-                            {error, iolist_to_binary([<<"connect: ">>, format_reason(Reason)])}
+                            {error, publish_sock_error(Reason)}
                     end
             end
     end.
 
 publish_read_info(Tr, Sock, Buf, Deadline) ->
     case recv_line(Tr, Sock, Buf, Deadline) of
-        {error, Reason} ->
-            {error, Reason};
+        {error, Error} ->
+            {error, Error};
         {ok, <<"INFO ", Json/binary>>, Rest} ->
             Max = case catch json:decode(Json) of
                 #{<<"max_payload">> := I} when is_integer(I), I > 0 -> I;
@@ -590,31 +601,31 @@ publish_read_info(Tr, Sock, Buf, Deadline) ->
             case sock_send(Tr, Sock, <<"PONG\r\n">>) of
                 ok -> publish_read_info(Tr, Sock, Rest, Deadline);
                 {error, Reason} ->
-                    {error, iolist_to_binary([<<"connect: ">>, format_reason(Reason)])}
+                    {error, publish_sock_error(Reason)}
             end;
         {ok, <<"PONG">>, Rest} ->
             publish_read_info(Tr, Sock, Rest, Deadline);
         {ok, <<"+OK">>, Rest} ->
             publish_read_info(Tr, Sock, Rest, Deadline);
         {ok, <<"-ERR ", Err/binary>>, _Rest} ->
-            {error, classify_server_error(Err)};
+            {error, classify_server_error_typed(Err)};
         {ok, <<"-ERR">>, _Rest} ->
-            {error, <<"protocol: server error">>};
+            {error, {retryable, <<"protocol: server error">>}};
         {ok, _Other, _Rest} ->
-            {error, <<"protocol: unexpected server line">>}
+            {error, {retryable, <<"protocol: unexpected server line">>}}
     end.
 
 publish_await_pong(Tr, Sock, Buf, Deadline) ->
     case recv_line(Tr, Sock, Buf, Deadline) of
-        {error, Reason} ->
-            {error, Reason};
+        {error, Error} ->
+            {error, Error};
         {ok, <<"PONG">>, _Rest} ->
             ok;
         {ok, <<"PING">>, Rest} ->
             case sock_send(Tr, Sock, <<"PONG\r\n">>) of
                 ok -> publish_await_pong(Tr, Sock, Rest, Deadline);
                 {error, Reason} ->
-                    {error, iolist_to_binary([<<"connect: ">>, format_reason(Reason)])}
+                    {error, publish_sock_error(Reason)}
             end;
         {ok, <<"+OK">>, Rest} ->
             publish_await_pong(Tr, Sock, Rest, Deadline);
@@ -623,11 +634,11 @@ publish_await_pong(Tr, Sock, Buf, Deadline) ->
         {ok, <<"INFO">>, Rest} ->
             publish_await_pong(Tr, Sock, Rest, Deadline);
         {ok, <<"-ERR ", Err/binary>>, _Rest} ->
-            {error, classify_server_error(Err)};
+            {error, classify_server_error_typed(Err)};
         {ok, <<"-ERR">>, _Rest} ->
-            {error, <<"protocol: server error">>};
+            {error, {retryable, <<"protocol: server error">>}};
         {ok, _Other, _Rest} ->
-            {error, <<"protocol: unexpected server line">>}
+            {error, {retryable, <<"protocol: unexpected server line">>}}
     end.
 
 recv_line(Tr, Sock, Buf, Deadline) ->
@@ -639,22 +650,24 @@ recv_line(Tr, Sock, Buf, Deadline) ->
         nomatch ->
             case byte_size(Buf) > ?MAX_LINE_BYTES of
                 true ->
-                    {error, <<"protocol: control line too long">>};
+                    {error, {retryable, <<"protocol: control line too long">>}};
                 false ->
                     Rem = Deadline - now_ms(),
                     case Rem =< 0 of
                         true ->
-                            {error, <<"timeout">>};
+                            {error, timeout};
                         false ->
                             case sock_recv(Tr, Sock, 0, Rem) of
                                 {ok, Data} ->
                                     recv_line(Tr, Sock, <<Buf/binary, Data/binary>>, Deadline);
                                 {error, timeout} ->
-                                    {error, <<"timeout">>};
+                                    {error, timeout};
                                 {error, closed} ->
-                                    {error, <<"connect: connection closed">>};
+                                    {error, {retryable, <<"connect: connection closed">>}};
                                 {error, Reason} ->
-                                    {error, iolist_to_binary([<<"connect: ">>, format_reason(Reason)])}
+                                    {error, {retryable,
+                                             iolist_to_binary([<<"connect: ">>,
+                                                               format_reason(Reason)])}}
                             end
                     end
             end
@@ -747,6 +760,12 @@ format_reason(Reason) ->
     iolist_to_binary(io_lib:format("~0p", [Reason])).
 
 classify_server_error(ErrRaw) ->
+    case classify_server_error_typed(ErrRaw) of
+        {permanent, Clean} -> <<"permanent: ", Clean/binary>>;
+        {retryable, Reason} -> Reason
+    end.
+
+classify_server_error_typed(ErrRaw) ->
     Clean = clean_text(ErrRaw),
     Lower = unicode:characters_to_binary(string:lowercase(Clean)),
     IsAuth = binary:match(Lower, <<"authorization">>) =/= nomatch
@@ -754,8 +773,8 @@ classify_server_error(ErrRaw) ->
         orelse binary:match(Lower, <<"permission">>) =/= nomatch
         orelse binary:match(Lower, <<"auth">>) =/= nomatch,
     case IsAuth of
-        true -> <<"permanent: ", Clean/binary>>;
-        false -> <<"protocol: ", Clean/binary>>
+        true -> {permanent, Clean};
+        false -> {retryable, <<"protocol: ", Clean/binary>>}
     end.
 
 clean_text(Bin) when is_binary(Bin) ->

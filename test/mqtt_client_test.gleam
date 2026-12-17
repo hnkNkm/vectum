@@ -3,6 +3,7 @@ import gleam/int
 import gleam/list
 import gleam/string
 import vectum/mqtt_ffi
+import vectum/publish_error
 
 @external(erlang, "mqtt_ffi", "start")
 fn server_start() -> Int
@@ -227,7 +228,7 @@ pub fn publish_qos1_waits_for_puback_and_honors_retain_test() {
 pub fn publish_connect_failure_timeout_and_no_puback_test() {
   let dead_port = server_start()
   server_stop(dead_port)
-  case
+  let assert Error(publish_error.Retryable(reason)) =
     mqtt_ffi.publish(
       broker(dead_port),
       "alice",
@@ -240,13 +241,8 @@ pub fn publish_connect_failure_timeout_and_no_puback_test() {
       60,
       1000,
     )
-  {
-    Error(reason) -> {
-      assert string.starts_with(reason, "connect: ")
-      assert !string.contains(reason, "connect-secret")
-    }
-    Ok(_) -> panic as "expected connect failure"
-  }
+  assert string.starts_with(reason, "connect: ")
+  assert !string.contains(reason, "connect-secret")
 
   let silent_port = server_start_silent()
   assert mqtt_ffi.publish(
@@ -261,7 +257,7 @@ pub fn publish_connect_failure_timeout_and_no_puback_test() {
       60,
       150,
     )
-    == Error("timeout")
+    == Error(publish_error.Timeout)
   server_stop(silent_port)
 
   let no_ack_port = server_start_no_puback()
@@ -277,7 +273,7 @@ pub fn publish_connect_failure_timeout_and_no_puback_test() {
       60,
       200,
     )
-    == Error("timeout")
+    == Error(publish_error.Timeout)
   assert mqtt_ffi.publish(
       broker(no_ack_port),
       "",
@@ -290,7 +286,7 @@ pub fn publish_connect_failure_timeout_and_no_puback_test() {
       60,
       200,
     )
-    == Error("timeout")
+    == Error(publish_error.Timeout)
   // no_puback broker に PUBLISH 自体は届いている。
   assert list.length(server_published(no_ack_port)) == 2
   server_stop(no_ack_port)
@@ -312,14 +308,52 @@ pub fn publish_auth_error_is_permanent_without_secret_test() {
       1000,
     )
   server_stop(port)
-  case result {
-    Error(reason) -> {
-      assert string.starts_with(reason, "permanent: ")
-      assert string.contains(reason, "not authorized")
-      assert !string.contains(reason, "auth-secret-password")
-    }
-    Ok(_) -> panic as "expected permanent auth error"
-  }
+  let assert Error(publish_error.Permanent(reason)) = result
+  assert string.contains(reason, "not authorized")
+  assert !string.contains(reason, "permanent:")
+  assert !string.contains(reason, "auth-secret-password")
+}
+
+pub fn publish_rejects_qos2_and_invalid_qos_permanently_test() {
+  assert mqtt_ffi.publish(
+      "mqtt://127.0.0.1:1883",
+      "alice",
+      "secret",
+      "",
+      "out/events",
+      "{}",
+      2,
+      False,
+      60,
+      1000,
+    )
+    == Error(publish_error.Permanent("QoS 2 is not supported"))
+  assert mqtt_ffi.publish(
+      "mqtt://127.0.0.1:1883",
+      "alice",
+      "secret",
+      "",
+      "out/events",
+      "{}",
+      3,
+      False,
+      60,
+      1000,
+    )
+    == Error(publish_error.Permanent("invalid QoS"))
+  assert mqtt_ffi.publish(
+      "mqtt://127.0.0.1:1883",
+      "alice",
+      "secret",
+      "",
+      "out/events",
+      "{}",
+      -1,
+      False,
+      60,
+      1000,
+    )
+    == Error(publish_error.Permanent("invalid QoS"))
 }
 
 pub fn source_connects_subscribes_and_acks_qos1_after_source_ack_test() {
@@ -648,10 +682,10 @@ pub fn source_handles_fragmented_coalesced_frames_and_qos2_disconnect_test() {
 
 pub fn publish_connack_error_codes_test() {
   let cases = [
-    #(1, "connack: unacceptable protocol version"),
-    #(3, "connack: server unavailable"),
-    #(4, "permanent: connack: bad username or password"),
-    #(6, "connack: return code 6"),
+    #(1, publish_error.Retryable("connack: unacceptable protocol version")),
+    #(3, publish_error.Retryable("connack: server unavailable")),
+    #(4, publish_error.Permanent("connack: bad username or password")),
+    #(6, publish_error.Retryable("connack: return code 6")),
   ]
   list.each(cases, fn(entry) {
     let port = server_start_connack_code(entry.0)
@@ -669,12 +703,39 @@ pub fn publish_connack_error_codes_test() {
         1000,
       )
     server_stop(port)
-    let assert Error(reason) = result
-    assert reason == entry.1
-    assert !string.contains(reason, "connack-secret-pass")
-    // Only code 4 is a permanent auth failure; the rest stay retryable.
-    assert string.starts_with(reason, "permanent: ") == { entry.0 == 4 }
+    assert result == Error(entry.1)
+    case result {
+      Error(publish_error.Permanent(reason)) -> {
+        // Only code 4 is a permanent auth failure; the rest stay retryable.
+        assert entry.0 == 4
+        assert !string.contains(reason, "permanent:")
+        assert !string.contains(reason, "connack-secret-pass")
+      }
+      Error(publish_error.Retryable(_)) -> {
+        assert entry.0 != 4
+      }
+      Error(publish_error.Timeout) | Ok(_) -> panic as "unexpected result"
+    }
   })
+}
+
+@external(erlang, "vectum_mqtt_ffi", "publish")
+fn raw_publish(
+  broker: Int,
+  username: Int,
+  password: Int,
+  client_id: Int,
+  topic: Int,
+  payload: Int,
+  qos: Int,
+  retain: Int,
+  keepalive: Int,
+  timeout_ms: Int,
+) -> Result(Nil, publish_error.PublishError)
+
+pub fn publish_invalid_arguments_returns_retryable_test() {
+  assert raw_publish(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+    == Error(publish_error.Retryable("invalid arguments"))
 }
 
 pub fn source_invalid_utf8_payload_qos3_and_oversized_frame_test() {

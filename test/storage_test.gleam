@@ -267,6 +267,24 @@ pub fn corrupt_metadata_is_error_test() {
   let assert Error(_) = storage.get_event(conn, "evt-bad-meta")
 }
 
+/// 未知の status 値は Pending に化けず、破損行として Error になる。
+pub fn corrupt_delivery_status_is_error_test() {
+  use conn <- with_db
+  insert_event_at(conn, "evt-bad-status", 1000)
+  insert_delivery_at(
+    conn,
+    "del-bad-status",
+    "evt-bad-status",
+    "ci",
+    "bogus",
+    1000,
+  )
+  let assert Error(_) = storage.get_delivery(conn, "del-bad-status")
+  let assert Error(_) = storage.list_deliveries(conn, None, None, 10)
+  let assert Error(_) = storage.list_event_deliveries(conn, "evt-bad-status")
+  let assert Error(_) = storage.counts_by_status(conn)
+}
+
 /// #49: ファイル DB は migrate 後に WAL モードである。
 pub fn file_db_uses_wal_mode_test() {
   let path = "tmp/vectum-wal-test.db"

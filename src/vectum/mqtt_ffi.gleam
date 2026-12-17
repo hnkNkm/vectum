@@ -5,6 +5,7 @@
 
 import gleam/erlang/process.{type Pid}
 import vectum/config.{type MqttAuth, MqttNoAuth, MqttUserPassAuth}
+import vectum/publish_error.{type PublishError}
 
 @external(erlang, "vectum_mqtt_ffi", "source_start")
 pub fn source_start(
@@ -35,6 +36,19 @@ pub fn source_ack(pid: Pid, generation: Int, packet_id: Int) -> Nil
 pub fn notify_worker(pid: Pid, command: String) -> Nil
 
 @external(erlang, "vectum_mqtt_ffi", "publish")
+fn publish_external(
+  broker: String,
+  username: String,
+  password: String,
+  client_id: String,
+  topic: String,
+  payload: String,
+  qos: Int,
+  retain: Bool,
+  keepalive: Int,
+  timeout_ms: Int,
+) -> Result(Nil, PublishError)
+
 pub fn publish(
   broker: String,
   username: String,
@@ -46,7 +60,20 @@ pub fn publish(
   retain: Bool,
   keepalive: Int,
   timeout_ms: Int,
-) -> Result(Nil, String)
+) -> Result(Nil, PublishError) {
+  publish_external(
+    broker,
+    username,
+    password,
+    client_id,
+    topic,
+    payload,
+    qos,
+    retain,
+    keepalive,
+    timeout_ms,
+  )
+}
 
 pub fn auth_parts(auth: MqttAuth) -> #(String, String) {
   case auth {
