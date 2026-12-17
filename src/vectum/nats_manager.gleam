@@ -1,54 +1,24 @@
 //// NATS Source Adapter の manager。
 ////
 //// RootSupervisor 配下では manager だけが supervised actor で、各 NATS Source
-//// worker は manager が `process.spawn_unlinked` で起動・監視する。
-//// broker 障害・worker kill・再接続は manager/worker 内で完結し、RootSupervisor
-//// の restart intensity を消費しない。manager は live config snapshot を
-//// 定期照合し、Source の追加・削除・設定変更、worker 異常終了時の再起動
-//// (capped backoff)、shutdown 時の停止を deterministically に行う。
+//// worker は `process.spawn_unlinked` で起動・監視される。共通の照合・
+//// backoff・停止ロジックは `source_manager` に委譲し、この module は
+//// NATS 固有の Source 抽出・worker 起動・停止だけを提供する。
 
-import gleam/dict
-import gleam/erlang/process.{type Pid, type Subject}
-import gleam/int
-import gleam/list
+import gleam/erlang/process.{type Pid}
 import gleam/otp/actor
-import vectum/clock
-import vectum/config.{
-  type Config, type Source, HttpSource, MqttSource, NatsSource,
-}
-import vectum/config_store
-import vectum/log
+import vectum/config.{type Config}
 import vectum/nats_ffi
 import vectum/nats_source
-import vectum/shutdown
+import vectum/source_manager
+import vectum/source_worker
 
-const reconcile_interval_ms = 200
+/// 互換用のメッセージ型エイリアス。
+pub type Msg =
+  source_manager.Msg
 
 pub opaque type Manager {
-  Manager(subject: Subject(Msg))
-}
-
-type Worker {
-  Worker(source: Source, pid: Pid, failures: Int, started_at: Int)
-}
-
-type Backoff {
-  Backoff(source: Source, failures: Int, next_at: Int)
-}
-
-type State {
-  State(
-    config: Config,
-    subject: Subject(Msg),
-    workers: dict.Dict(String, Worker),
-    backoffs: dict.Dict(String, Backoff),
-  )
-}
-
-pub type Msg {
-  Tick
-  GetWorkers(reply: Subject(List(#(String, Pid))))
-  Stop
+  Manager(inner: source_manager.Manager)
 }
 
 /// Supervisor 配下で manager actor を起動する。
@@ -56,214 +26,34 @@ pub type Msg {
 pub fn start_supervised(
   config: Config,
 ) -> Result(actor.Started(Manager), actor.StartError) {
-  actor.new_with_initialiser(2000, fn(subject) {
-    let state =
-      State(config:, subject:, workers: dict.new(), backoffs: dict.new())
-    let _ = process.send_after(subject, 0, Tick)
-    actor.initialised(state)
-    |> actor.returning(Manager(subject))
-    |> Ok
-  })
-  |> actor.on_message(handle)
-  |> actor.start
+  case source_manager.start_supervised(config, adapter()) {
+    Ok(started) -> Ok(actor.Started(..started, data: Manager(started.data)))
+    Error(error) -> Error(error)
+  }
 }
 
 /// manager を停止し、管理下の worker に stop を送る。
 pub fn stop(manager: Manager) -> Nil {
-  process.send(manager.subject, Stop)
+  source_manager.stop(manager.inner)
 }
 
 /// 現在の worker 一覧 (source 名 → worker pid)。テスト・観測用。
 pub fn worker_pids(manager: Manager) -> List(#(String, Pid)) {
-  let reply = process.new_subject()
-  process.send(manager.subject, GetWorkers(reply))
-  case process.receive(reply, 1000) {
-    Ok(entries) -> entries
-    Error(_) -> []
-  }
+  source_manager.worker_pids(manager.inner)
 }
 
-fn handle(state: State, message: Msg) -> actor.Next(State, Msg) {
-  case message {
-    Tick -> {
-      let state = reconcile(state)
-      let _ = process.send_after(state.subject, reconcile_interval_ms, Tick)
-      actor.continue(state)
-    }
-    GetWorkers(reply) -> {
-      let entries =
-        state.workers
-        |> dict.to_list
-        |> list.map(fn(entry) { #(entry.0, entry.1.pid) })
-      process.send(reply, entries)
-      actor.continue(state)
-    }
-    Stop -> {
-      stop_workers(state, "manager_stop")
-      actor.stop()
-    }
-  }
-}
-
-fn reconcile(state: State) -> State {
-  case shutdown.is_shutting_down() {
-    True -> {
-      let state = stop_workers(state, "shutdown")
-      State(..state, workers: dict.new(), backoffs: dict.new())
-    }
-    False -> {
-      let now = clock.now_ms()
-      let config = current_config(state.config)
-      let desired = config.nats_sources(config)
-      // 1. 不要・変更された worker を停止し、死んだ worker は backoff 予約する。
-      let state =
-        dict.fold(state.workers, state, fn(acc, name, worker) {
-          case list.find(desired, fn(source) { source.name == name }) {
-            Error(_) -> {
-              stop_worker(worker.pid)
-              log_stopped(name, "removed")
-              State(..acc, workers: dict.delete(acc.workers, name))
-            }
-            Ok(source) ->
-              case source == worker.source {
-                True ->
-                  case process.is_alive(worker.pid) {
-                    True -> {
-                      let worker = case
-                        worker.failures > 0 && now - worker.started_at >= 10_000
-                      {
-                        True -> Worker(..worker, failures: 0)
-                        False -> worker
-                      }
-                      State(
-                        ..acc,
-                        workers: dict.insert(acc.workers, name, worker),
-                      )
-                    }
-                    False -> {
-                      let failures = worker.failures + 1
-                      let delay = restart_delay_ms(failures)
-                      log.error([
-                        #("msg", "nats_worker_exited"),
-                        #("source", name),
-                      ])
-                      log.error([
-                        #("msg", "nats_worker_restarting"),
-                        #("source", name),
-                        #("failures", int.to_string(failures)),
-                        #("delay_ms", int.to_string(delay)),
-                      ])
-                      State(
-                        ..acc,
-                        workers: dict.delete(acc.workers, name),
-                        backoffs: dict.insert(
-                          acc.backoffs,
-                          name,
-                          Backoff(source:, failures:, next_at: now + delay),
-                        ),
-                      )
-                    }
-                  }
-                False -> {
-                  stop_worker(worker.pid)
-                  log_stopped(name, "config_changed")
-                  State(..acc, workers: dict.delete(acc.workers, name))
-                }
-              }
-          }
-        })
-      // 2. 不要になった backoff を破棄する。
-      let state =
-        dict.fold(state.backoffs, state, fn(acc, name, backoff) {
-          case list.find(desired, fn(source) { source.name == name }) {
-            Ok(source) if source == backoff.source -> acc
-            _ -> State(..acc, backoffs: dict.delete(acc.backoffs, name))
-          }
-        })
-      // 3. 未起動の desired source を起動する(backoff 待ちなら待つ)。
-      list.fold(desired, state, fn(acc, source) {
-        case dict.get(acc.workers, source.name) {
-          Ok(_) -> acc
-          Error(_) ->
-            case dict.get(acc.backoffs, source.name) {
-              Ok(backoff) ->
-                case backoff.source == source && now < backoff.next_at {
-                  True -> acc
-                  False ->
-                    start_worker(
-                      State(
-                        ..acc,
-                        backoffs: dict.delete(acc.backoffs, source.name),
-                      ),
-                      source,
-                      backoff.failures,
-                    )
-                }
-              Error(_) -> start_worker(acc, source, 0)
-            }
-        }
+fn adapter() -> source_manager.Adapter {
+  source_manager.Adapter(
+    kind: source_worker.Nats,
+    sources: fn(live_config) { config.nats_sources(live_config) },
+    broker_of: fn(source) {
+      source_worker.broker_of(source_worker.Nats, source)
+    },
+    spawn_worker: fn(run_config, source, manager_pid) {
+      process.spawn_unlinked(fn() {
+        nats_source.run(run_config, source, manager_pid)
       })
-    }
-  }
-}
-
-fn start_worker(state: State, source: Source, failures: Int) -> State {
-  let run_config = current_config(state.config)
-  let manager_pid = process.self()
-  let pid =
-    process.spawn_unlinked(fn() {
-      nats_source.run(run_config, source, manager_pid)
-    })
-  log.info([
-    #("msg", "nats_worker_started"),
-    #("source", source.name),
-    #("broker", broker_of(source)),
-  ])
-  let worker = Worker(source:, pid:, failures:, started_at: clock.now_ms())
-  State(..state, workers: dict.insert(state.workers, source.name, worker))
-}
-
-fn stop_workers(state: State, reason: String) -> State {
-  dict.fold(state.workers, state, fn(acc, name, worker) {
-    stop_worker(worker.pid)
-    log_stopped(name, reason)
-    State(..acc, workers: dict.delete(acc.workers, name))
-  })
-}
-
-fn stop_worker(pid: Pid) -> Nil {
-  nats_ffi.notify_worker(pid, "stop")
-}
-
-fn log_stopped(name: String, reason: String) -> Nil {
-  log.info([
-    #("msg", "nats_worker_stopped"),
-    #("source", name),
-    #("reason", reason),
-  ])
-}
-
-fn broker_of(source: Source) -> String {
-  case source.adapter {
-    NatsSource(broker:, ..) -> broker
-    HttpSource | MqttSource(..) -> ""
-  }
-}
-
-fn restart_delay_ms(failures: Int) -> Int {
-  restart_delay_loop(failures, 250)
-}
-
-fn restart_delay_loop(failures: Int, delay: Int) -> Int {
-  case failures <= 1 || delay >= 5000 {
-    True -> int.min(delay, 5000)
-    False -> restart_delay_loop(failures - 1, delay * 2)
-  }
-}
-
-fn current_config(fallback: Config) -> Config {
-  case config_store.current() {
-    Ok(config) -> config
-    Error(_) -> fallback
-  }
+    },
+    stop_worker: fn(pid) { nats_ffi.notify_worker(pid, "stop") },
+  )
 }
