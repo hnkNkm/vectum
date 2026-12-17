@@ -1,0 +1,378 @@
+//// NATS / MQTT Source worker の共通実行基盤。
+////
+//// selector による worker コマンド / manager 監視 / 200ms tick、socket の
+//// 起動・再起動・max_bytes 更新・close、shutdown/accept_guard ラッパー、
+//// 共通ログ・拒否ヘルパーを提供する。transport 固有のイベント解釈と
+//// ingest/ACK は各 adapter module の Ops コールバックに残す。
+
+import gleam/dynamic.{type Dynamic}
+import gleam/erlang/atom
+import gleam/erlang/process.{type Pid, type Selector}
+import gleam/option.{type Option, None, Some}
+import gleam/string
+import vectum/config.{type Config, type Source, MqttSource, NatsSource}
+import vectum/config_store
+import vectum/ingest
+import vectum/log
+import vectum/metrics
+import vectum/registry
+import vectum/shutdown
+import vectum/source_event
+
+const poll_interval_ms = 200
+
+pub type Kind {
+  Nats
+  Mqtt
+}
+
+pub type State {
+  State(
+    config: Config,
+    source: Source,
+    socket: Option(Pid),
+    max_bytes_sent: Int,
+  )
+}
+
+pub type SocketStart {
+  SocketStarted(pid: Pid)
+  SocketFailed(reason: String)
+  SocketSkipped
+}
+
+pub type Ops(event) {
+  Ops(
+    kind: Kind,
+    broker_of: fn(Source) -> String,
+    connecting_fields: fn(Source) -> List(#(String, String)),
+    socket_start: fn(Config, Source, Pid) -> SocketStart,
+    socket_is_alive: fn(Pid) -> Bool,
+    socket_set_max_bytes: fn(Pid, Int) -> Nil,
+    socket_close: fn(Pid) -> Nil,
+    decode_event: fn(Dynamic) -> Result(event, Nil),
+    handle_event: fn(State, event) -> Nil,
+  )
+}
+
+type Msg {
+  Raw(Dynamic)
+  WorkerCmd(source_event.WorkerCommand)
+  ManagerDown
+}
+
+@external(erlang, "vectum_ffi", "run_guarded_value")
+fn run_guarded_value(body: fn() -> a, after: fn() -> Nil) -> Result(a, Nil)
+
+pub fn run(
+  config: Config,
+  source: Source,
+  manager: Pid,
+  ops: Ops(event),
+) -> Nil {
+  let manager_monitor = process.monitor(manager)
+  let selector =
+    process.new_selector()
+    |> process.select_other(fn(dynamic) { Raw(dynamic) })
+    |> process.select_record(
+      atom.create("vectum_worker_cmd"),
+      1,
+      decode_worker_cmd,
+    )
+    |> process.select_specific_monitor(manager_monitor, fn(_) { ManagerDown })
+  let state =
+    State(config:, source:, socket: None, max_bytes_sent: 0)
+    |> start_socket(ops)
+  loop(state, selector, ops)
+}
+
+fn decode_worker_cmd(dynamic: Dynamic) -> Msg {
+  case source_event.decode_worker_command(dynamic) {
+    Ok(command) -> WorkerCmd(command)
+    Error(_) -> WorkerCmd(source_event.Unknown)
+  }
+}
+
+fn loop(state: State, selector: Selector(Msg), ops: Ops(event)) -> Nil {
+  case process.selector_receive(selector, poll_interval_ms) {
+    Ok(Raw(dynamic)) ->
+      case ops.decode_event(dynamic) {
+        Ok(event) -> {
+          ops.handle_event(state, event)
+          loop(state, selector, ops)
+        }
+        Error(_) -> loop(state, selector, ops)
+      }
+    Ok(WorkerCmd(source_event.Stop)) -> {
+      close_socket(state.socket, ops)
+      Nil
+    }
+    Ok(WorkerCmd(source_event.Unknown)) -> loop(state, selector, ops)
+    Ok(ManagerDown) -> {
+      close_socket(state.socket, ops)
+      Nil
+    }
+    Error(Nil) -> loop(tick(state, ops), selector, ops)
+  }
+}
+
+pub fn kind_prefix(kind: Kind) -> String {
+  case kind {
+    Nats -> "nats"
+    Mqtt -> "mqtt"
+  }
+}
+
+fn target_field(kind: Kind) -> String {
+  case kind {
+    Nats -> "subject"
+    Mqtt -> "topic"
+  }
+}
+
+pub fn broker_of(kind: Kind, source: Source) -> String {
+  case kind, source.adapter {
+    Nats, NatsSource(broker:, ..) -> broker
+    Mqtt, MqttSource(broker:, ..) -> broker
+    _, _ -> ""
+  }
+}
+
+pub fn log_connected(kind: Kind, source_name: String, broker: String) -> Nil {
+  log.info([
+    #("msg", kind_prefix(kind) <> "_connected"),
+    #("source", source_name),
+    #("broker", broker),
+  ])
+}
+
+pub fn log_disconnected(
+  kind: Kind,
+  source_name: String,
+  broker: String,
+  reason: String,
+) -> Nil {
+  log.error([
+    #("msg", kind_prefix(kind) <> "_disconnected"),
+    #("source", source_name),
+    #("broker", broker),
+    #("reason", reason),
+  ])
+}
+
+pub fn log_reconnecting(
+  kind: Kind,
+  source_name: String,
+  broker: String,
+  reason: String,
+  backoff_ms: Int,
+) -> Nil {
+  log.info([
+    #("msg", kind_prefix(kind) <> "_reconnecting"),
+    #("source", source_name),
+    #("broker", broker),
+    #("reason", reason),
+    #("backoff_ms", string.inspect(backoff_ms)),
+  ])
+}
+
+pub fn log_adapter_error(
+  kind: Kind,
+  source_name: String,
+  broker: String,
+  reason: String,
+) -> Nil {
+  log.error([
+    #("msg", kind_prefix(kind) <> "_error"),
+    #("source", source_name),
+    #("broker", broker),
+    #("reason", reason),
+  ])
+}
+
+pub fn log_message_dropped(
+  kind: Kind,
+  source_name: String,
+  target: String,
+  reason: String,
+) -> Nil {
+  log.info([
+    #("msg", kind_prefix(kind) <> "_message_dropped"),
+    #("source", source_name),
+    #(target_field(kind), target),
+    #("reason", reason),
+  ])
+}
+
+pub fn log_message_rejected(
+  kind: Kind,
+  source_name: String,
+  target: String,
+  status: Int,
+  reason: String,
+) -> Nil {
+  log.error([
+    #("msg", kind_prefix(kind) <> "_message_rejected"),
+    #("source", source_name),
+    #(target_field(kind), target),
+    #("status", string.inspect(status)),
+    #("reason", reason),
+  ])
+}
+
+pub fn log_storage_unavailable(
+  kind: Kind,
+  source_name: String,
+  target: String,
+) -> Nil {
+  log.error([
+    #("msg", kind_prefix(kind) <> "_message_rejected"),
+    #("source", source_name),
+    #(target_field(kind), target),
+    #("reason", "storage unavailable"),
+  ])
+}
+
+pub fn reject_with_metrics(
+  kind: Kind,
+  source_name: String,
+  target: String,
+  metrics: metrics.Metrics,
+  status: Int,
+  reason: String,
+) -> Nil {
+  log_message_rejected(kind, source_name, target, status, reason)
+  let _ = ingest.reject(metrics, source_name, status, reason)
+  Nil
+}
+
+pub fn reject_transport(
+  kind: Kind,
+  state: State,
+  target: String,
+  status: Int,
+  reason: String,
+  size: Int,
+) -> Nil {
+  log.error([
+    #("msg", kind_prefix(kind) <> "_message_rejected"),
+    #("source", state.source.name),
+    #(target_field(kind), target),
+    #("status", string.inspect(status)),
+    #("reason", reason),
+    #("size", string.inspect(size)),
+  ])
+  reject_with_registry_or_log(state.source.name, status, reason)
+}
+
+pub fn reject_without_registry(
+  kind: Kind,
+  state: State,
+  target: String,
+  status: Int,
+  reason: String,
+) -> Nil {
+  log_message_rejected(kind, state.source.name, target, status, reason)
+  reject_with_registry_or_log(state.source.name, status, reason)
+}
+
+fn reject_with_registry_or_log(
+  source_name: String,
+  status: Int,
+  reason: String,
+) -> Nil {
+  case registry.get_metrics_alive() {
+    Ok(metrics) -> {
+      let _ = ingest.reject(metrics, source_name, status, reason)
+      Nil
+    }
+    Error(_) -> {
+      log.error([
+        #("msg", "event_rejected"),
+        #("source", source_name),
+        #("reason", reason),
+        #("status", string.inspect(status)),
+      ])
+      Nil
+    }
+  }
+}
+
+pub fn run_admitted(body: fn() -> a) -> Result(a, Nil) {
+  run_guarded_value(fn() { shutdown.with_accept_guard(body) }, fn() { Nil })
+}
+
+pub fn current_config(fallback: Config) -> Config {
+  case config_store.current() {
+    Ok(config) -> config
+    Error(_) -> fallback
+  }
+}
+
+fn start_socket(state: State, ops: Ops(event)) -> State {
+  let live_config = current_config(state.config)
+  let max_bytes = live_config.server.max_body_bytes
+  case ops.socket_start(live_config, state.source, process.self()) {
+    SocketStarted(pid) -> {
+      log.info([
+        #("msg", kind_prefix(ops.kind) <> "_connecting"),
+        #("source", state.source.name),
+        #("broker", ops.broker_of(state.source)),
+        ..ops.connecting_fields(state.source)
+      ])
+      State(..state, socket: Some(pid), max_bytes_sent: max_bytes)
+    }
+    SocketFailed(reason) -> {
+      log.error([
+        #("msg", kind_prefix(ops.kind) <> "_error"),
+        #("source", state.source.name),
+        #("broker", ops.broker_of(state.source)),
+        #("reason", reason),
+      ])
+      State(..state, socket: None)
+    }
+    SocketSkipped -> state
+  }
+}
+
+fn tick(state: State, ops: Ops(event)) -> State {
+  let live_config = current_config(state.config)
+  let max_bytes = live_config.server.max_body_bytes
+  case shutdown.is_shutting_down() {
+    True -> {
+      close_socket(state.socket, ops)
+      State(..state, socket: None)
+    }
+    False ->
+      case state.socket {
+        None -> start_socket(state, ops)
+        Some(pid) ->
+          case ops.socket_is_alive(pid) {
+            False -> {
+              log_adapter_error(
+                ops.kind,
+                state.source.name,
+                ops.broker_of(state.source),
+                "connection process exited",
+              )
+              start_socket(State(..state, socket: None), ops)
+            }
+            True ->
+              case max_bytes != state.max_bytes_sent {
+                True -> {
+                  ops.socket_set_max_bytes(pid, max_bytes)
+                  State(..state, max_bytes_sent: max_bytes)
+                }
+                False -> state
+              }
+          }
+      }
+  }
+}
+
+fn close_socket(socket: Option(Pid), ops: Ops(event)) -> Nil {
+  case socket {
+    None -> Nil
+    Some(pid) -> ops.socket_close(pid)
+  }
+}

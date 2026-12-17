@@ -23,6 +23,9 @@ import vectum/storage
 @external(erlang, "log_capture_ffi", "capture")
 fn capture_output(body: fn() -> Nil) -> String
 
+@external(erlang, "source_test_ffi", "bytes")
+fn raw_bytes(bytes: List(Int)) -> String
+
 @external(erlang, "nats_ffi", "start")
 fn server_start() -> Int
 
@@ -1008,4 +1011,66 @@ pub fn source_discards_oversize_coalesced_frames_and_recovers_from_malformed_lin
   assert string.contains(logs, "payload size exceeded")
   assert string.contains(logs, "nats_error")
   assert string.contains(logs, "invalid MSG size")
+}
+
+pub fn source_rejects_invalid_utf8_without_dropping_connection_test() {
+  let saved = save_globals()
+  let port = server_start()
+  let routes =
+    "[[routes]]\n"
+    <> "name = \"ok\"\n"
+    <> "source = \"bus\"\n"
+    <> "event = \"ok\"\n"
+    <> "destinations = [\"http-out\"]\n"
+  let toml = base_toml(port, "events.>", "", 1024, routes)
+  let cfg = parse_config(toml, no_env)
+  let assert Ok(store) = storage.start(":memory:")
+  let assert Ok(m) = metrics.start()
+  registry.put_store(store)
+  registry.put_metrics(m)
+  config_store.publish(cfg)
+
+  let logs =
+    capture_output(fn() {
+      let assert Ok(started) = nats_manager.start_supervised(cfg)
+      let manager = started.data
+      assert wait_until(
+        fn() {
+          server_active_connections(port) == 1
+          && list.length(server_subscribes(port)) >= 1
+        },
+        5000,
+      )
+
+      let invalid = raw_bytes([0xff, 0xfe, 0xfd, 0x80])
+      let frame =
+        "MSG events.bad 1 "
+        <> int.to_string(string.byte_size(invalid))
+        <> "\r\n"
+        <> invalid
+        <> "\r\n"
+      let _ = server_send_raw(port, frame)
+      assert wait_until(fn() { rejected_count(m) == 1 }, 3000)
+      assert event_count(store) == 0
+      assert server_active_connections(port) == 1
+
+      // 不正 UTF-8 を拒否した後も同じ接続で正常メッセージを処理できる。
+      let _ = server_publish(port, "events.ok", "{\"type\":\"ok\"}")
+      assert wait_until(fn() { event_count(store) == 1 }, 4000)
+      let assert Ok(snap) = metrics.snapshot(m)
+      assert snap.events_received == 1
+      assert snap.events_rejected == 1
+
+      nats_manager.stop(manager)
+      assert wait_until(fn() { server_active_connections(port) == 0 }, 2000)
+      Nil
+    })
+  server_stop(port)
+  restore_globals(saved)
+  kill_subject(store.subject)
+  kill_subject(m.subject)
+
+  assert string.contains(logs, "nats_message_rejected")
+  assert string.contains(logs, "invalid json")
+  assert string.contains(logs, "\"size\":\"4\"")
 }

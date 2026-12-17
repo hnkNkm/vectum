@@ -24,6 +24,19 @@ import vectum/storage
 @external(erlang, "log_capture_ffi", "capture")
 fn capture_output(body: fn() -> Nil) -> String
 
+@external(erlang, "source_test_ffi", "bytes")
+fn raw_bytes(bytes: List(Int)) -> String
+
+@external(erlang, "source_test_ffi", "mqtt_publish_packet")
+fn mqtt_publish_packet(
+  topic: String,
+  payload: String,
+  qos: Int,
+  retain: Bool,
+  packet_id: Int,
+  dup: Bool,
+) -> String
+
 @external(erlang, "log_capture_ffi", "await_log")
 fn await_log(pattern: String, timeout_ms: Int) -> Bool
 
@@ -65,6 +78,9 @@ fn server_publish_coalesced(
   qos: Int,
   retain: Bool,
 ) -> Nil
+
+@external(erlang, "mqtt_ffi", "send_raw")
+fn server_send_raw(port: Int, packet: String) -> Nil
 
 @external(erlang, "mqtt_ffi", "drop_connections")
 fn server_drop_connections(port: Int) -> Nil
@@ -1090,4 +1106,71 @@ pub fn storage_failure_does_not_ack_qos1_then_recovers_test() {
 
   assert string.contains(logs, "storage unavailable")
   assert string.contains(logs, "mqtt_message_rejected")
+}
+
+pub fn source_rejects_invalid_utf8_acks_qos1_and_keeps_connection_test() {
+  let saved = save_globals()
+  let port = server_start()
+  let routes =
+    "[[routes]]\n"
+    <> "name = \"ok\"\n"
+    <> "source = \"bus\"\n"
+    <> "event = \"ok\"\n"
+    <> "destinations = [\"http-out\"]\n"
+  let toml = base_toml(port, "sensors/#", 1, 60, 1024, routes)
+  let cfg = parse_config(toml, no_env)
+  let assert Ok(store) = storage.start(":memory:")
+  let assert Ok(m) = metrics.start()
+  registry.put_store(store)
+  registry.put_metrics(m)
+  config_store.publish(cfg)
+
+  let logs =
+    capture_output(fn() {
+      let assert Ok(started) = mqtt_manager.start_supervised(cfg)
+      let manager = started.data
+      assert wait_until(
+        fn() {
+          server_active_connections(port) == 1 && subscribed(port, "sensors/#")
+        },
+        5000,
+      )
+
+      let invalid = raw_bytes([0xff, 0xfe, 0xfd, 0x80])
+      let frame =
+        mqtt_publish_packet("sensors/bad", invalid, 1, False, 7, False)
+      let _ = server_send_raw(port, frame)
+      assert wait_until(
+        fn() { rejected_count(m) == 1 && server_pubacks(port) == [7] },
+        3000,
+      )
+      assert event_count(store) == 0
+      assert server_active_connections(port) == 1
+
+      // 拒否した QoS1 を PUBACK した後も同じ接続で正常メッセージを処理する。
+      server_publish_qos(port, "sensors/ok", "{\"type\":\"ok\"}", 1, False)
+      assert wait_until(
+        fn() {
+          event_count(store) == 1 && list.length(server_pubacks(port)) == 2
+        },
+        4000,
+      )
+      assert list.any(server_pubacks(port), fn(packet_id) { packet_id == 1 })
+      let assert Ok(snap) = metrics.snapshot(m)
+      assert snap.events_received == 1
+      assert snap.events_rejected == 1
+
+      mqtt_manager.stop(manager)
+      assert wait_until(fn() { server_active_connections(port) == 0 }, 2000)
+      Nil
+    })
+  server_stop(port)
+  restore_globals(saved)
+  kill_subject(store.subject)
+  kill_subject(m.subject)
+
+  assert string.contains(logs, "mqtt_message_rejected")
+  assert string.contains(logs, "invalid json")
+  assert string.contains(logs, "\"size\":\"4\"")
+  assert !string.contains(logs, "\"size\":\"-1\"")
 }
