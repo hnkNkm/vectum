@@ -24,6 +24,9 @@ import vectum/storage
 @external(erlang, "log_capture_ffi", "capture")
 fn capture_output(body: fn() -> Nil) -> String
 
+@external(erlang, "log_capture_ffi", "await_log")
+fn await_log(pattern: String, timeout_ms: Int) -> Bool
+
 @external(erlang, "mqtt_ffi", "start")
 fn server_start() -> Int
 
@@ -574,6 +577,7 @@ pub fn source_reconnects_resubscribes_after_drop_test() {
 
   assert string.contains(logs, "mqtt_disconnected")
   assert string.contains(logs, "mqtt_reconnecting")
+  assert string.contains(logs, "\"backoff_ms\":\"500\"")
   assert list.length(string.split(logs, "\"msg\":\"mqtt_connected\"")) >= 3
 }
 
@@ -1001,4 +1005,89 @@ pub fn source_handles_fragmented_coalesced_frames_and_keepalive_test() {
   assert server_active_connections(port) == 1
 
   source_teardown(manager, store, m, saved, port)
+}
+
+pub fn storage_failure_does_not_ack_qos1_then_recovers_test() {
+  let saved = save_globals()
+  let port = server_start()
+  let routes =
+    "[[routes]]\n"
+    <> "name = \"ok\"\n"
+    <> "source = \"bus\"\n"
+    <> "event = \"ok\"\n"
+    <> "destinations = [\"http-out\"]\n"
+  let toml = base_toml(port, "sensors/#", 1, 60, 1024, routes)
+  let cfg = parse_config(toml, no_env)
+  let assert Ok(store) = storage.start(":memory:")
+  let assert Ok(m) = metrics.start()
+  registry.put_store(store)
+  registry.put_metrics(m)
+  config_store.publish(cfg)
+
+  let logs =
+    capture_output(fn() {
+      let assert Ok(started) = mqtt_manager.start_supervised(cfg)
+      let manager = started.data
+      assert wait_until(
+        fn() {
+          server_active_connections(port) == 1 && subscribed(port, "sensors/#")
+        },
+        5000,
+      )
+
+      // Storage actor dies while registry still points at it: QoS1 must NOT be
+      // acked because persistence failed.
+      kill_subject(store.subject)
+      assert wait_until(
+        fn() {
+          case registry.get_store_alive() {
+            Error(_) -> True
+            Ok(_) -> False
+          }
+        },
+        2000,
+      )
+      server_publish_qos(port, "sensors/fail", "{\"type\":\"ok\"}", 1, False)
+      assert await_log("storage unavailable", 3000)
+      assert server_pubacks(port) == []
+
+      // Restoring storage lets a new QoS1 message persist and be acked; the
+      // failed message is still unacked and was never persisted.
+      let assert Ok(new_store) = storage.start(":memory:")
+      registry.put_store(new_store)
+      server_publish_qos(
+        port,
+        "sensors/ok",
+        "{\"type\":\"ok\",\"v\":2}",
+        1,
+        False,
+      )
+      assert wait_until(
+        fn() { server_pubacks(port) == [2] && event_count(new_store) == 1 },
+        4000,
+      )
+      let assert Ok([stored]) =
+        storage.call_list_events(new_store, None, None, 10)
+      assert event.get_path(stored.data, "v") == Ok(event.Int(2))
+
+      let workers =
+        list.map(mqtt_manager.worker_pids(manager), fn(item) { item.1 })
+      mqtt_manager.stop(manager)
+      assert wait_until(
+        fn() {
+          !process.is_alive(started.pid)
+          && list.all(workers, fn(pid) { !process.is_alive(pid) })
+          && server_active_connections(port) == 0
+        },
+        4000,
+      )
+      kill_subject(new_store.subject)
+      Nil
+    })
+  server_stop(port)
+  restore_globals(saved)
+  kill_subject(m.subject)
+
+  assert string.contains(logs, "storage unavailable")
+  assert string.contains(logs, "mqtt_message_rejected")
 }

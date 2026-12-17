@@ -794,3 +794,111 @@ pub fn replay_transform_failure_leaves_no_writes_test() {
   assert list.length(events) == 1
   let assert Ok(0) = storage.call_pending_count(store)
 }
+
+const adapter_replay_toml = "
+[storage]
+path = \":memory:\"
+
+[[sources]]
+name = \"mqtt-bus\"
+type = \"mqtt\"
+broker = \"mqtts://broker.internal:8883\"
+topic = \"sensors/#\"
+qos = 1
+username = \"alice\"
+password_env = \"MISSING_REPLAY_MQTT_PASSWORD\"
+type_from_json = \"type\"
+
+[[sources]]
+name = \"nats-bus\"
+type = \"nats\"
+broker = \"tls://broker.internal:4222\"
+subject = \"events.>\"
+token_env = \"MISSING_REPLAY_NATS_TOKEN\"
+type_from_json = \"type\"
+
+[[destinations]]
+name = \"mqtt-out\"
+type = \"mqtt\"
+broker = \"mqtts://broker.internal:8883\"
+topic = \"out/events\"
+qos = 1
+username = \"alice\"
+password_env = \"MISSING_REPLAY_DST_MQTT_PASSWORD\"
+
+[[destinations]]
+name = \"nats-out\"
+type = \"nats\"
+broker = \"tls://broker.internal:4222\"
+subject = \"out.events\"
+token_env = \"MISSING_REPLAY_DST_NATS_TOKEN\"
+
+[[routes]]
+name = \"mqtt-reading\"
+source = \"mqtt-bus\"
+event = \"reading\"
+destinations = [\"nats-out\"]
+
+[[routes.filters]]
+path = \"metadata.mqtt.topic\"
+op = \"eq\"
+value = \"sensors/temp\"
+
+[routes.transform]
+set.\"channel\" = \"replayed\"
+"
+
+pub fn replay_adapter_sourced_event_uses_secret_free_loader_test() {
+  // parse_replay must load NATS/MQTT adapter configs without resolving the
+  // source/destination env secrets, and replay must preserve adapter metadata.
+  let assert Ok(replay_cfg) = config.parse_replay(adapter_replay_toml)
+  assert replay_cfg.sources == ["mqtt-bus", "nats-bus"]
+  assert replay_cfg.destinations == ["mqtt-out", "nats-out"]
+
+  let original =
+    event.Event(
+      id: "evt-mqtt-orig",
+      source: "mqtt-bus",
+      event_type: "reading",
+      timestamp: "2026-01-01T00:00:00.000Z",
+      data: event.Object(dict.from_list([#("value", event.Int(42))])),
+      metadata: dict.from_list([
+        #("mqtt.topic", "sensors/temp"),
+        #("mqtt.qos", "1"),
+        #("mqtt.retain", "false"),
+      ]),
+    )
+  let assert Ok(store) = storage.start(":memory:")
+  let assert Ok([_orig_delivery]) =
+    storage.call_accept(store, original, ["mqtt-out"], 1000, ["d-mqtt-orig"])
+
+  let assert Ok(replayed) =
+    replay.execute(
+      replay_cfg,
+      store,
+      "evt-mqtt-orig",
+      5000,
+      "2026-02-02T00:00:00.000Z",
+      "evt-mqtt-replayed",
+    )
+  assert replayed.event.source == "mqtt-bus"
+  assert replayed.event.event_type == "reading"
+  assert dict.get(replayed.event.metadata, "mqtt.topic") == Ok("sensors/temp")
+  assert dict.get(replayed.event.metadata, "mqtt.qos") == Ok("1")
+  assert dict.get(replayed.event.metadata, "replayed_from")
+    == Ok("evt-mqtt-orig")
+  assert list.map(replayed.deliveries, fn(d) { d.destination }) == ["nats-out"]
+  let assert [delivery] = replayed.deliveries
+  let assert Some(payload) = delivery.payload
+  let assert Ok(envelope) = event.parse_json(payload)
+  assert event.get_path(envelope, "source") == Ok(event.String("mqtt-bus"))
+  assert event.get_path(envelope, "data.channel")
+    == Ok(event.String("replayed"))
+  assert event.get_path(envelope, "data.value") == Ok(event.Int(42))
+  let assert Ok(event.Object(metadata_fields)) =
+    event.get_path(envelope, "metadata")
+  assert dict.get(metadata_fields, "mqtt.topic")
+    == Ok(event.String("sensors/temp"))
+  assert dict.get(metadata_fields, "replayed_from")
+    == Ok(event.String("evt-mqtt-orig"))
+}
