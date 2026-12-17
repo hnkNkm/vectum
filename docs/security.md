@@ -8,7 +8,7 @@ Source 受信と Destination 配送の両方で HMAC-SHA256 を使える。
 X-Hub-Signature-256: sha256=<hex>
 ```
 
-比較は定数時間。設定は `hmac_secret` または `hmac_secret_env`。秘密を TOML に直書きせず環境変数を使うことを推奨する。`hmac_secret_env` が指す変数が無いと `validate` / `run` は失敗する。
+Source 検証は `sha256=<hex>` のほか bare hex digest も受理する。Destination への署名は `sha256=<hex>` 形式で付与する。比較は定数時間。設定は `hmac_secret` または `hmac_secret_env`。秘密を TOML に直書きせず環境変数を使うことを推奨する。`hmac_secret_env` が指す変数が無いと `validate` / `run` は失敗する。
 
 | 用途 | 既定ヘッダ |
 | --- | --- |
@@ -56,13 +56,14 @@ NATS `tls://` 接続は FFI (`vectum_nats_ffi`) で `ssl:connect` を使い、`v
 システム CA (`public_key:cacerts_get()`) + ホスト名検証 (HTTPS と同様の match_fun) を
 設定する(IP アドレス指定時は SNI/hostname check を省略)。自己署名 / 未知 CA は接続失敗
 になる。MQTT `mqtts://` 接続も FFI (`vectum_mqtt_ffi`) で同じ `ssl:connect` の検証設定を
-使う(自動テストは平文 fake broker のみで、TLS ハンドシェイクは未テスト)。
+使う(IP アドレス指定時は SNI/hostname check を省略。自動テストは平文 fake broker のみで、
+TLS ハンドシェイクは未テスト)。
 
 ## NATS 認証情報 (#34)
 
 NATS Adapter の認証は `token` / `token_env`、または `username` + `password` /
-`password_env` で設定する。inline と env 参照の併設、空値、`*_env` が指す変数欠落、
-token と user/password の併設は設定エラー。broker URL に `user:pass@` を埋め込む設定は
+`password_env` で設定する(どちらも未設定なら認証なし)。inline と env 参照の併設、空値、
+`*_env` が指す変数欠落、token と user/password の併設は設定エラー。broker URL に `user:pass@` を埋め込む設定は
 拒否する(エラー文言に値を含めない)。秘密値は構造化ログ・エラー・metrics に出力せず、
 `CONNECT` の `auth_token` / `user` / `pass` にのみ載せる。Source 側で HTTP の HMAC /
 Bearer は使えない(設定エラー)。NATS Destination にも HMAC / Bearer は付与しない。
@@ -75,8 +76,8 @@ NATS 接続プロセスは server の `max_payload` と `max_body_bytes` を超�
 ## MQTT 認証情報 (#33)
 
 MQTT Adapter の認証は `username` + `password` / `password_env` のみをサポートする。
-username と password は両方必須で、inline と env 参照の併設、空値・空白のみ、`*_env` が
-指す変数の欠落は設定エラー。broker URL に `user:pass@` を埋め込む設定は拒否する(エラー
+認証を設定する場合は username と password の両方が必須で(どちらも未設定なら認証なし)、
+inline と env 参照の併設、空値・空白のみ、`*_env` が指す変数の欠落は設定エラー。broker URL に `user:pass@` を埋め込む設定は拒否する(エラー
 文言に値を含めない)。秘密値は構造化ログ・エラー・metrics・`last_error` に出力せず、
 MQTT `CONNECT` の username/password にのみ載せる。Source 側で HTTP の HMAC / Bearer は
 使えない(設定エラー)。MQTT Destination にも HMAC / Bearer は付与しない。

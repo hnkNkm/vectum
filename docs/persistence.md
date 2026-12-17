@@ -38,7 +38,7 @@ CREATE TABLE deliveries (
 );
 ```
 
-`UNIQUE(event_id, destination)` により同一 Event × Destination の重複配送レコードを防ぐ。
+`UNIQUE(event_id, destination)` により同一 Event × Destination の重複配送レコードを防ぐ。retention prune 用に `events(received_at)` と `deliveries(status, updated_at)` の索引も持つ。
 
 `deliveries.payload` は Event Transformation(#35) の受理時 / replay 時に生成した送信 body の snapshot。元 Event は `events` に変換前のまま 1 行だけ保存し、配送先ごとに異なる変換結果を `deliveries.payload` に持たせる。NULL は transform なし(または移行前の既存行)を意味し、dispatcher が Event から Envelope を組み立てる。既存 DB には起動時の migrate が `ALTER TABLE deliveries ADD COLUMN payload TEXT` を 1 度だけ実行して後方互換で列を追加する。既存行の payload は NULL のままなので、従来どおり元 Event の Envelope が配送される。
 

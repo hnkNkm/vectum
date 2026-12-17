@@ -146,7 +146,9 @@ d-4	evt-3	audit	retry_scheduled	3	1770000100000	1770000090000	1770000000000	1770
 コマンドごとに「列定義 + データ行」の構造で組み立てている
 (`src/vectum/cli.gleam` の `format_*`)。
 
-`events list` など件数 0 のときは `no events` / `no deliveries` と表示する。
+`events list` / `events show` の Delivery 一覧 / `deliveries list` は件数 0 のとき
+それぞれ `no events` / `no deliveries` と表示する。`dead list` は
+`no dead-letter deliveries` と表示する。
 
 ## Event Transformation と CLI (#35)
 
@@ -189,8 +191,9 @@ audit	0190f0e0-4444-7777-8888-dddddddddddd
   未設定でも実行できる(`prune` / dead 系と同じ)。
 - replay は冪等ではない。実行のたびに新しい Event ID と Delivery が作られる
   ため、同じ Event を複数回 replay すると重複配送が発生し得る(at-least-once)。
-  Delivery の `Idempotency-Key` / `X-Event-Id` は新しい Event ID になるため、
-  受信側で元 Event との対応を見るには envelope metadata の `replayed_from` を使う。
+  Delivery の Envelope `id`(HTTP では `Idempotency-Key` / `X-Event-Id`)は
+  新しい Event ID になるため、受信側で元 Event との対応を見るには envelope
+  metadata の `replayed_from` を使う。
 - `--dry-run` はない(即時に永続化・配送対象化する)。`--source` / `--since` /
   `--until` による範囲 replay は将来拡張。
 
@@ -229,12 +232,9 @@ deleted 3 deliveries and 3 events
 ### 使用上の注意
 
 - `--status` / `--destination` / `--source` / `--type` / `--limit` は
-  list 系コマンド専用。`show` / `status` / `run` / `dead` / `events replay` に
-  付けるとエラーになる。
+  list 系コマンド専用。許可されていないコマンドに付けるとエラーになる。
 - `events replay` は書き込みコマンドで、`--dry-run` は受け付けない。
 - `--dry-run` は `prune` 専用。他のコマンドに付けるとエラーになる。
-  `prune` は HMAC secret 不要で `[storage] path` と `[retention]` だけを読み、
-  `[retention]` の値がすべて 0 の場合は何もせず終了コード 0 で終わる。
 - 値が必要なフラグの値が省略された場合 (例:
   `events show --source --config router.toml`) は Usage エラー (exit 2) になる。
 - 大量データでも全件読み込まないよう、list 系は必ず `LIMIT` 付きの
