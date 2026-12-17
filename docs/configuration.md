@@ -247,7 +247,7 @@ token_env = "NATS_TOKEN"
 | `broker` | `nats://host:port` または `tls://host:port`。port 省略時は 4222。ホスト必須。path(`/` のみは許容)・query・fragment、URL 内の credentials (`user:pass@`) は不可 |
 | `subject` | 購読 subject。`.` 区切り。wildcard は `*`(単一 token、全体が `*` の token)と `>`(最終 token)を許可。空 token・空白/制御文字・混在 wildcard (`foo*`) は不可 |
 | `queue_group` | 任意。空・空白/制御文字・wildcard を含む値は不可 |
-| `type_from_json` / `type_fixed` | どちらか必須。HTTP の `type_from_header` は NATS source では不可 |
+| `type_from_json` / `type_fixed` | どちらか必須(空・空白のみ不可)。`type_from_json` は有効な dotted path。HTTP の `type_from_header` は NATS source では不可 |
 | `token` / `token_env` | NATS token 認証。inline と env 参照は併設不可、空・空白のみ不可、`*_env` の変数欠落はエラー。値はログ・エラーに出さない |
 | `username` + `password` / `password_env` | User/Password 認証。username と password は両方必須。inline と env は併設不可、空・空白のみ不可。token とは併設不可 |
 
@@ -312,11 +312,11 @@ password_env = "MQTT_PASSWORD"
 | `qos` | 任意。`0`(既定)または `1`。`2` は明示的に設定エラー、その他も不可 |
 | `client_id` | 任意。空・空白/制御文字・65535 bytes 超は不可。未指定時は接続ごとに一意な `vectum-src-*` を生成する。clean session で接続する |
 | `keepalive` | 任意。秒 (1〜65535、既定 60)。待機時に PINGREQ を送り、PINGRESP が返らなければ再接続する |
-| `type_from_json` / `type_fixed` | どちらか必須。HTTP の `type_from_header` は MQTT source では不可 |
+| `type_from_json` / `type_fixed` | どちらか必須(空・空白のみ不可)。`type_from_json` は有効な dotted path。HTTP の `type_from_header` は MQTT source では不可 |
 | `username` + `password` / `password_env` | 任意の User/Password 認証。username と password は両方必須。inline と env は併設不可、空・空白のみ不可、`*_env` の変数欠落はエラー。値はログ・エラーに出さない |
 
 MQTT source では HTTP 専用の `path` / `type_from_header` / `hmac_*` / `auth_bearer*` と、
-NATS 専用の `subject` / `queue_group` / `token` / `token_env` を指定すると設定エラーになる。
+NATS 専用の `subject` / `queue_group` / `token` / `token_env`、destination 専用の `retain` を指定すると設定エラーになる。
 MQTT 専用フィールドを `type = "http"` や `type = "nats"` の adapter に指定した場合も
 設定エラーになる。購読後に QoS 2 / 予約 QoS 3 の PUBLISH を受信した場合や、上限を超える
 remaining length の非 PUBLISH フレームを受信した場合はプロトコルエラーとして切断・再接続する。
@@ -381,9 +381,10 @@ auth_bearer_env = "NOTIFY_API_TOKEN"
 ## 起動時検証
 
 - Source / Destination / Route 名の重複・空名、Source 名の `/` 禁止、Source の受信パス重複・予約パス衝突
-- HTTP Source に `type_from_header` / `type_from_json` / `type_fixed` のいずれかが設定されていること
+- HTTP Source に `type_from_header` / `type_from_json` / `type_fixed` のいずれかが設定されていること(空・空白のみの値は不可)
 - `sources.path` が `/` で始まり `/` 単独でなく、`?` `#` 空白を含まないこと
 - Route が未知の Source または Destination を参照していないこと
+- `route.event` が空・空白のみでないこと(`*` は従来どおり許可)
 - 未知のフィルタ演算子がないこと
 - Route が `filters` と `condition` を併設していないこと
 - condition の group `op` が `all` / `any` であること、group が空でないこと、
@@ -396,11 +397,11 @@ auth_bearer_env = "NOTIFY_API_TOKEN"
 - HTTP Destination URL が http(s) であること
 - NATS `broker` が `nats://` / `tls://` で、ホスト・port が有効、URL 内に credentials や path/query/fragment がないこと
 - NATS source の `subject` が wildcard 規則(`*` token、最終 `>` token)を満たし、NATS destination の `subject` が concrete であること
-- NATS source の `type_from_json` / `type_fixed` のいずれかが設定され、`queue_group` が有効であること
+- NATS source の `type_from_json` / `type_fixed` のいずれかが設定され(空・空白のみ不可)、`type_from_json` は有効な dotted path で、`queue_group` が有効であること
 - MQTT `broker` が `mqtt://` / `mqtts://` で、ホスト・port が有効、URL 内に credentials や path/query/fragment がないこと
 - MQTT source の `topic` が wildcard 規則(`+` は level 全体、`#` は最終 level かつ level 全体)を満たし、MQTT destination の `topic` が concrete であること
 - MQTT `qos` が `0` または `1` であること(QoS 2 は明示的にエラー)、`keepalive` が 1〜65535、`client_id` が非空・空白/制御文字なし・65535 bytes 以下であること
-- MQTT source の `type_from_json` / `type_fixed` のいずれかが設定されていること
+- MQTT source の `type_from_json` / `type_fixed` のいずれかが設定され(空・空白のみ不可、`type_from_json` は有効な dotted path)、`retain` は destination 専用のため source では設定エラーであること
 - Adapter とフィールドの組み合わせが正しいこと(HTTP / NATS / MQTT 専用フィールドの混在禁止、`type` は `http` / `nats` / `mqtt`)
 - NATS / MQTT credentials の併設・欠落・空値がなく、`*_env` が指す環境変数が存在すること(値はエラー・ログに出さない)
 - `server.port` が 1〜65535、`server.max_body_bytes` が 1 以上、delivery の timeout / retry / concurrency が正の値で、`initial_backoff_ms <= max_backoff_ms` であること

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- NATS / MQTT の Source Adapter 実行基盤を共通化(#95)。manager の 200ms reconcile・worker の追加/削除/設定変更・capped backoff 再起動・shutdown 停止を `source_manager`、worker の select ループ・socket 管理・shutdown/accept guard・共通ログ/`*_message_rejected` メトリクスを `source_worker` に集約し、transport 固有の処理は各 source に維持。FFI から届く生イベント（NATS/MQTT 全 7 種）と worker コマンドを `source_event` で必須フィールド・型まで厳密にデコードし、デフォルト補完なしで不正なものは破棄する。MQTT `message_invalid` の拒否ログに `-1` ではなく実際の payload size を記録
+- 設定 / 受理検証を修正(#96)。HTTP/NATS/MQTT source の `type_from_header` / `type_from_json` / `type_fixed` で空・空白のみの値を設定エラーにし、`type_from_json` は有効な dotted path のみ許可、`route.event` の空・空白のみを拒否(`*` は許可)、MQTT source の `retain` を destination 専用として拒否。手組み `Config` の空・空白 `type_fixed` も欠損扱いにして `missing event type` 400 とし、空 event type の永続化を防止
+- NATS / MQTT publish FFI のエラーを `publish_error.PublishError`(`Timeout` / `Permanent` / `Retryable`)で型付き返却にする(#96)。NATS の auth/permission `-ERR`・`max_payload` 超過、MQTT CONNACK 4/5・SUBACK reject・QoS 2/不正 QoS は Permanent、connect/protocol/その他と NATS `source_start` / MQTT `publish` の不正引数ガードは Retryable に写像し、delivery 側で既存の `last_error` / ログ文言(`permanent: ...` 等)を維持
+- 破損した Delivery 行の status を `pending` とみなさず、storage 読み出しの decode error として報告するようにした(#96)
+- テストを 425 → 447 件に拡充(#95,#96)。`source_event_test` / `source_manager_test` と `test/source_test_ffi.erl` を追加し、FFI イベント厳密デコード(欠落・型違い・不正 retain/backoff)、NATS/MQTT 不正 UTF-8、設定検証(空 selector・不正 dotted path・空 route.event・MQTT source retain)、publish 型付きエラー、破損 status 読み出しを検証
 - NATS `tls://` 接続が実行時に `case_clause` でクラッシュしていたのを修正。`parse_broker` が返す transport `ssl` に合わせて `connect_broker` を修正し、TLS source / destination のテストを追加(#94)
 - MQTT reconnect ログの `backoff_ms` が常に 0 になっていたのを修正し、reconnect イベントのスロット配置を worker の読み取りに合わせた(#94)
 - MQTT で remaining length が上限を超える非 PUBLISH フレームを `protocol: frame too large` として拒否・再接続するようにし、過大フレームの無制限バッファを防止(#94)
