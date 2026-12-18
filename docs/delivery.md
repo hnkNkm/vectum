@@ -23,7 +23,7 @@ timeout_ms = 5000
 - Destination に HMAC がある場合は `hmac_header`（既定 `X-Vectum-Signature`）
 - Destination に Bearer Token がある場合は `authorization: Bearer <token>`（RFC 6750、#38）
 
-HTTP Destination の配送は inets httpc の既定プロファイル経由で、接続を keep-alive で再利用する(#101)。既定プロファイルには初回のみ `{ipfamily, inet6fb4}` と `{max_sessions, 16}` を設定し、per-request の `socket_opts` は渡さない(per-request `socket_opts` があると httpc が persistent connection を無効化して `Connection: close` を送るため)。`max_sessions=16` は dispatcher の既定並列度 8 を賄う。HTTP サーバが `Connection: close` を返す場合は従来どおりリクエストごとに新規接続になる。`autoretry=0`、`autoredirect=false`、タイムアウト、`Retry-After` パース、HTTPS の証明書/ホスト名検証は per-request のまま変更しない。接続の再利用は同一 HTTP/1.1 ホスト(スキーム・ホスト・ポート)単位で行われる。
+HTTP Destination の配送は inets httpc の既定プロファイル経由で、接続を keep-alive で再利用する(#101)。既定プロファイルには初回のみ `{ipfamily, inet6fb4}` と `{max_sessions, 16}` を設定し、per-request の `socket_opts` は渡さない(per-request `socket_opts` があると httpc が persistent connection を無効化して `Connection: close` を送るため)。`max_sessions=16` は dispatcher の既定並列度 8 を賄う。HTTP サーバが `Connection: close` を返す場合は従来どおりリクエストごとに新規接続になる。`autoretry=0`、`autoredirect=false`、タイムアウト、`Retry-After` パース、HTTPS の証明書/ホスト名検証は per-request のまま変更しない。接続の再利用は同一 HTTP/1.1 ホスト(スキーム・ホスト・ポート)単位で行われる。`public_key:cacerts_get()` は try/catch で保護し、OS CA ストアが欠落・取得不能な場合は空リスト `[]` にフォールバックして通常の `FailedToConnect`(retry 対象)にする。`verify_peer` とホスト名検証は有効のまま維持し、配送ワーカーを panic させない。
 
 ### NATS Destination (#34)
 
@@ -63,11 +63,19 @@ subject は設定された concrete subject。HMAC / Bearer / HTTP ヘッダは�
   (`[delivery]` の backoff / `max_attempts` に従う)。session は 500ms〜5000ms の
   capped backoff で再接続し、backoff 中の新規 request は即 retryable、ハンドシェイク
   中の request は deadline まで待機する
-- server の `-ERR` は最古の未確認 publish へ帰属する。認証・権限違反は permanent error
-  として即 dead-letter にし、session は設定/key 変更または再作成まで permanent を
-  返す `failed_permanent` 状態になる。それ以外の `-ERR` は retryable。publish body が
-  server の `max_payload` を超える場合も再試行しても回復しない permanent error として
-  即 dead-letter にする
+- server の `-ERR` は最古の未確認 publish へ帰属し、active 接続の retryable `-ERR` では切断により残りの pending も retryable になる。handshake の認証失敗は
+  `failed_permanent` 状態になり、設定/key 変更または再作成まで新規 request を permanent
+  として拒否する。接続確立後の subject-scoped publish permission `-ERR`(`permission` と
+  `publish` を含む)は最古の未確認 publish だけを permanent error として即 dead-letter にし、
+  session/socket は active のまま他 subject の publish を継続できる(該当 publish の
+  inflight barrier は残し後続 publish の PONG と誤対応付けしない)。active 接続中の
+  接続レベル認証エラーなどその他の `-ERR` は retryable として切断・backoff 再接続し、
+  資格情報が拒否され続ければ次の handshake で failed_permanent になる。server が接続を
+  閉じた場合は通常の backoff 再接続・retry。publish body が server の `max_payload` を
+  超える場合は再試行しても回復しない permanent error として即 dead-letter にする
+- プロトコルの control line は 1,048,576 bytes(`MAX_LINE_BYTES`)以下。CRLF が既にバッファ
+  済みでも分割受信でも同じ上限を適用し、超過は `protocol: control line too long` として
+  該当 publish を retryable 失敗にし再接続する(one-shot publish も retryable エラー)
 - timeout は Destination の `timeout_ms`、省略時は `[delivery].timeout_ms`。接続確立・
   ハンドシェイクは session が背景で行い、各 publish は deadline までに PONG が確認
   できなければ `TimedOut` になる。late reply は呼び出し元の alias 解除で破棄される。
@@ -145,6 +153,7 @@ PUBLISH の retain フラグへ反映する。HMAC / Bearer / HTTP ヘッダは�
 - session が死亡した場合、manager は map から外し、250ms〜5000ms の capped backoff で再起動する。gap 中の caller は即 retryable。session は manager の DOWN を監視し、owner DOWN で socket を閉じて終了する。manager が RootSupervisor により再起動された場合も新 manager が再照合し、旧 session は owner DOWN で終了する。
 - shutdown 開始時(`shutdown_started`)は session を閉じない。drain 完了後の post-drain hook から manager へ残り猶予を渡して active + retiring の全 session を stop し、猶予超過分は kill する。session map は即時クリアされる。
 - 観測用に `destination_session_started` / `destination_session_stopped` / `destination_session_exited` / `destination_session_restarting` / `destination_session_start_failed` ログを出す。フィールドは `protocol` / `broker` / `key` と理由・失敗回数・delay で、`key` は SHA-256 の不透明ハッシュ。credentials は含まれない。
+- `DestinationManager` の `session_pids` と shutdown hook RPC は使い捨てリレー(`rpc.gleam`)経由で待ち、タイムアウト時の遅延応答を呼び出し側メールボックスに残さない。shutdown hook は残り猶予を渡して停止を待ち、失敗時は `destination_connections.shutdown_sessions(0)` にフォールバックする。
 
 ## Event Transformation と配送 (#35)
 
@@ -161,7 +170,8 @@ PUBLISH の retain フラグへ反映する。HMAC / Bearer / HTTP ヘッダは�
 
 ## Delivery 意味論
 
-- 保証は **at-least-once**。exactly-once は提供しない
+- 保証は **at-least-once**。exactly-once は提供しない。at-least-once は SQLite に永続化された受理済み Event / Delivery の配送に適用され、timeout・再送・reaper による pending 戻し等による重複は想定内(すべての重複がバグではない)
+- MQTT Source は clean session のため、Stop / ManagerDown / hot reload / shutdown / storage 利用不可 / persist 失敗で ACK しなかった QoS 1 PUBLISH や pending batch は失われ得る(at-most-once 的な既知の制限)。MQTT プロトコルとしての persistent session (clean session=false) は対象外。受理後の配送は at-least-once
 - HTTP Destination は `X-Event-Id`、NATS / MQTT Destination は Envelope の `id` で
   Consumer が冪等に処理することを推奨する
 - タイムアウトしたリクエスト / publish は成功扱いにしない
@@ -190,9 +200,9 @@ concurrency = 8
 | HTTP 408 / 429 / 5xx | retry |
 | timeout / connection error | retry |
 | NATS / MQTT timeout・接続失敗・protocol error・session 再接続中/gap・queue full・retire 中 | retry |
-| NATS `-ERR` の恒久的でないエラー / MQTT CONNACK 1〜3 | retry |
+| NATS `-ERR` の恒久的でないエラー(active 接続の接続レベル認証エラー含む) / MQTT CONNACK 1〜3 | retry |
 | その他 HTTP 4xx / 3xx | fail（dead letter へ） |
-| NATS 認証・権限エラー (`-ERR` permanent) / NATS `max_payload` 超過 / MQTT CONNACK 4・5 / MQTT QoS 2 | fail（即 dead letter へ） |
+| NATS handshake 認証失敗 / subject-scoped publish permission `-ERR`(最古の未確認 publish のみ) / NATS `max_payload` 超過 / MQTT CONNACK 4・5 / MQTT QoS 2 | fail（即 dead letter へ） |
 
 Backoff は exponential + equal jitter。上限は `max_backoff_ms`(既定 60s)。
 
@@ -220,7 +230,7 @@ pending → delivering → succeeded
                    └→ dead_letter
 ```
 
-起動時は `delivering` を `pending` に戻す。加えて実行中も dispatcher が定期的に滞留 `delivering` を掃す(reaper)。各行は自身の Destination の実効タイムアウト(個別指定、無ければ `[delivery].timeout_ms`)について `now - updated_at >= max(2 * 実効タイムアウト, 10_000)` を満たすと `pending` に戻り、自動的に再配送される(#106)。これにより速い Destination の行が遅い Destination の timeout に引きずられない。現在の config に存在しない Destination(hot reload で削除済み等)は `stale_after_ms(config)`(全 Destination の実効タイムアウト最大値×2、最低 10 秒)をフォールバックとして使う。config は tick ごとに live snapshot を読むため、変更は次の reaper から反映される。ワーカーのクラッシュ等で失われた配送の検出手段。再開された数は `deliveries_reaped_total` メトリクスと `delivery_reaped` ログ(`count` / `cutoff_ms`、`cutoff_ms` はフォールバック閾値の cutoff)で観測できる。reaper 間隔(10 秒)、shutdown 中の抑止、claim token fencing は従来どおり(#102)。
+起動時は `delivering` を `pending` に戻す(`claim_deadline_ms` も NULL にする)。加えて実行中も dispatcher が定期的に滞留 `delivering` を掃す(reaper)。通常の claim は claim 時に宛先ごとの `claim_deadline_ms = now_ms + max(実効タイムアウト, 0) + 2 * storage.call_timeout_ms (10,000) + 1,000ms`(body 取得と mark の storage RPC 2 回分 + 余裕)を保存し、reaper は `claim_deadline_ms <= now_ms` の行を `pending` に戻して自動的に再配送する(#106)。これにより速い Destination の行が遅い Destination の timeout に引きずられず、健全な遅い worker や hot reload による timeout 短縮で live claim が早く reap されない。`claim_deadline_ms` が NULL の legacy 行(旧 DB / legacy claim API)だけ、自身の Destination の実効タイムアウトについて `now - updated_at >= max(2 * 実効タイムアウト, 10_000)` を満たすと `pending` に戻す。現在の config に存在しない Destination(hot reload で削除済み等)の新規 claim は現行 config の最大実効タイムアウトを使った保守的な期限を使い、legacy NULL 行のフォールバックは `stale_after_ms(config)`(全 Destination の実効タイムアウト最大値×2、最低 10 秒)を使う。recover / mark_success / mark_retry / mark_dead / `retry_dead` / reaper は `claim_deadline_ms` を NULL に戻す。config は tick ごとに live snapshot を読むため、timeout 変更は次の claim から、legacy 行の判定は次の reaper から反映される。ワーカーのクラッシュ等で失われた配送の検出手段。再開された数は `deliveries_reaped_total` メトリクスと `delivery_reaped` ログ(`count` / `cutoff_ms`、`cutoff_ms` はフォールバック閾値の cutoff)で観測できる。reaper 間隔(10 秒)、shutdown 中の抑止、claim token fencing は従来どおり(#102)。reap による再配送は at-least-once の重複を起こし得るが、Consumer が Envelope の `id` で冪等処理する前提。
 
 HTTP と NATS と MQTT の Destination は同じ Route に混在させて fan-out できる。production の
 配送試行は `destination_connections.send` が HTTP POST(既存 httpc keep-alive) / NATS PUB /

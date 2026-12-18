@@ -65,7 +65,7 @@ Route ごとに宣言的な変換を設定できる。任意コードやスク�
 
 ## Envelope Snapshot の永続化 (#108)
 
-- `events` に nullable な `envelope` 列を追加する。起動時の migrate が `deliveries.payload` と共通の `storage.ensure_text_column` で `pragma table_info(events)` を確認し、列が無ければ `ALTER TABLE events ADD COLUMN envelope text` を実行する。並行 migrate で `duplicate column name` が返った場合は大文字小文字を無視して冪等成功として扱い、それ以外のエラーはそのまま返す(#111)。既存行は NULL のままバックフィルしない。
+- `events` に nullable な `envelope` 列、`deliveries` に nullable な `claim_deadline_ms` 列を追加する。起動時の migrate が `deliveries.payload` と共通の `storage.ensure_column`(テキスト列用の薄いラッパー `ensure_text_column` を含む)で `pragma table_info(events)` を確認し、列が無ければ `ALTER TABLE events ADD COLUMN envelope text` を実行する。並行 migrate で `duplicate column name` が返った場合は大文字小文字を無視して冪等成功として扱い、それ以外のエラーはそのまま返す(#111)。既存行は NULL のままバックフィルしない。
 - 新規受理(HTTP / NATS / MQTT / replay)では Event ごとに 1 回だけ Envelope JSON を生成し、`events.envelope` に保存する。Delivery ごとには保存しない。
 - `storage.get_event_body` / `call_get_event_body` は配送用の Envelope 本文を返す。`envelope` が non-null なら保存済み文字列をそのまま返し、payload/metadata を parse しない。legacy 行(`envelope IS NULL`)は従来どおり `get_event` + Envelope 再構成を使い、payload/metadata 破損時は `EventCorrupt(detail)` を返す。行欠損は `EventNotFound`、SQLite/actor 障害は `EventUnavailable`。
 - `deliveries.payload` がある配送は自己完結した snapshot を使うため、Event row の読み出し・解析を一切行わず、Event row が欠損・破損していても配送できる。`deliveries.payload` が NULL の配送は `get_event_body` を使う。
