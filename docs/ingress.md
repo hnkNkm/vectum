@@ -7,6 +7,15 @@ SQS / Kafka / WebSocket は将来 Adapter。どの経路も受理後の Event �
 
 NATS / MQTT Source の接続プロセスは、オーナー worker のメールボックス長による送信側バックプレッシャーを持つ(#103)。ウォーターマークは high=128 / low=64 で固定。`{active, once}` を再設定する前に worker の `message_queue_len` を確認し、high 以上ならソケット読み取りを一時停止する。worker は各 Raw イベントを処理した後(厳密デコードで破棄された不正イベントを含む)に `source_resume` で `resume` を送り、キューが low 以下(または境界付きタイマー確認で低水位を確認)のときだけ再開する。一時停止中もソケットバッファとパーサ状態(NATS の `buf` / `discard`、MQTT の `buf` / `discard` / `pending`)を保持し、FIFO 順序とメッセージ損失ゼロを維持する。一時停止中も stop、owner の DOWN、`max_bytes` 変更、MQTT の `mqtt_ack`、keepalive タイマーは処理するため、停止・設定変更・owner 死亡で大量バックログを待たない。broker からの切断通知や PING/PONG 応答の処理は低水位到達まで遅延し得る(NATS の keepalive PING 送信は継続し、MQTT は一時停止中に outstanding PINGREQ のタイムアウトを抑止する)。ソース接続の TCP/TLS には `{send_timeout, 5000}` と `{send_timeout_close, true}` を設定し、エラー終了時は abortive close でソケットを閉じる。
 
+### Source batching (#109)
+
+NATS / MQTT Source worker は受信メッセージを最大 32 件 / 4 MiB / 2 ms の batch にまとめ、`ingest.persist_many` → `storage.call_accept_many` で 1 トランザクション永続化する。1 件目は上限を超えても受理し、追加直後に flush する。2 件目以降は item / byte 上限を超える前に pending を flush してから新 batch を開始する。item 上限、byte 上限、2 ms wait deadline、selector timeout、非 batchable event(control event)、decode エラーでは pending を flush する。control event(connected / disconnected / reconnecting / error / oversize / invalid 等)は pending を flush してから即時処理し、順序を保つ。Stop / ManagerDown では pending を永続化・ACK せず破棄する。各 Raw 処理後(デコード破棄を含む)には従来どおり `source_resume` を呼ぶ。
+
+- pending batch は Stop / ManagerDown / shutdown では永続化も ACK もせず破棄する(at-least-once の no-ACK-on-shutdown を維持)。shutdown 時は項目ごとに `nats_message_dropped` / `mqtt_message_dropped` を記録する。MQTT QoS 1 は broker が再配信するが、NATS は停止時に最大 2 ms 分の pending が失われ得る。
+- flush は既存の `run_admitted`(`run_guarded_value` + `shutdown.with_accept_guard`)で実行し、in-flight commit を shutdown drain が待つ。panic 時は guard を解放し adapter error をログする。
+- NATS は項目ごとに live config / source 存在 / oversize / `accept.normalize_nats` を処理し、正常項目を `persist_many` に渡す。ログ・metrics・拒否は従来どおり項目ごとに 1 回。
+- MQTT は項目ごとに `accept.normalize_mqtt` と packet metadata(gen / packet_id / qos)を処理する。QoS 1 ACK は次の matrix に従う: 正規化拒否(invalid JSON / missing type / no route / transform / oversize)は拒否直後に ACK、batch commit 成功項目は commit 後に ACK、制約で隔離された一部失敗は成功項目のみ ACK(失敗項目は再配信)、外側 storage failure / timeout は全項目 ACK なし、panic 時は ACK なし、flush 前 shutdown は破棄して persist / ACK なし、commit 中 shutdown は commit 完了後に ACK を抑制する。QoS 0 は ACK なし。接続 gen / packet_id guard は維持する。
+
 ## HTTP Ingress
 
 ### エンドポイント
@@ -35,6 +44,12 @@ POST /events/:source
 永続化失敗時は `500`。`POST` は起動準備中(actor 未登録)や shutdown 中に `503` を返し、
 `GET /ready` も shutdown 中は `503` になる。マッチする Route がなくても Source と
 Event Type が取れれば `202` を返し、Delivery 件数は 0 になる。
+
+Storage actor は単発の `Accept` に続く mailbox 内の連続 `Accept` を、追加タイマーなしで
+最大 32 件まで非ブロッキングに取り込み、1 回の `accept_many` で commit して各 caller に
+位置対応で reply する(#109)。非 `Accept` メッセージに当たった場合は batch commit 後に
+処理して到着順を保つ。単発 POST の追加レイテンシはなく、`202` は durable commit 後、
+shutdown 中は `503`、400 / 413 / 422 などの応答は従来どおり。
 
 ### HTTP Source 設定
 
@@ -91,7 +106,7 @@ token_env = "NATS_TOKEN"
   `nats.subject`(実 subject)、`nats.reply`(reply がある場合)、
   `nats.queue_group`(設定時)を持つ。`metadata.nats.subject` のようにフィルタできる
 - 受理時は HTTP と同じ `route.plan_deliveries`(transform 含む)と
-  `ingest.persist`(元 Event + 最大 1 Delivery/destination の同一 SQLite transaction)を通る
+  `ingest.persist` / `ingest.persist_many`(元 Event + 最大 1 Delivery/destination の同一 SQLite transaction、batch 時は複数項目をまとめて group commit)を通る。項目ごとに normalize / 拒否 / ログ / metrics を行い、batch 永続化でも各項目の結果は個別に扱う(#109)
 - 受理前の拒否時は Event を永続化せず、`nats_message_rejected` と `event_rejected` をログし、
   `events_rejected_total` を加算する。adapter は落ちず次のメッセージを処理し続ける。
   永続化失敗時は `persist_failed` と `nats_message_rejected` をログして
@@ -140,17 +155,20 @@ password_env = "MQTT_PASSWORD"
   `mqtt.topic`、`mqtt.qos`(`"0"` / `"1"`)、`mqtt.retain`(`"true"` / `"false"`)を持つ。
   `metadata.mqtt.topic` のようにフィルタできる
 - 受理時は HTTP / NATS と同じ `route.plan_deliveries`(transform 含む)と
-  `ingest.persist`(元 Event + 最大 1 Delivery/destination の同一 SQLite transaction)を通る
+  `ingest.persist` / `ingest.persist_many`(元 Event + 最大 1 Delivery/destination の同一 SQLite transaction、batch 時は複数項目をまとめて group commit)を通る(#109)
 - 受理前の拒否時は Event を永続化せず、`mqtt_message_rejected` と `event_rejected` をログし、
   `events_rejected_total` を加算する。adapter は落ちず次のメッセージを処理し続ける。
   永続化失敗時は `persist_failed` と `mqtt_message_rejected` をログして
   `events_rejected_total` を加算し、ack しない。storage 利用不可時は
   `mqtt_message_rejected` のみログして ack しない
 - QoS 1 の PUBACK は永続化成功、または下記の恒久的な拒否が確定してから返す
-  (拒否メッセージの無限再配信を防ぐ)。shutdown 中の破棄、storage 障害、処理 panic 時は
-  ack しない。QoS 0 は ack しない
-- `client_id` 未指定時は接続ごとに一意な `vectum-src-*` を生成する。persistent session
-  は使わないため、切断中のメッセージを broker が保持することは前提にしない
+  (拒否メッセージの無限再配信を防ぐ)。batch では正規化拒否は即時 ACK、commit 成功項目は
+  commit 後に ACK、制約エラーで隔離された一部失敗は成功項目のみ ACK、外側 storage 障害・
+  panic・shutdown 時は ACK しない。flush 前の pending は shutdown で破棄する。QoS 0 は
+  ack しない(#109)
+- `client_id` 未指定時は接続ごとに一意な `vectum-src-*` を生成する。MQTT プロトコルとしての
+  persistent session (clean session=false) は使わないため、切断中のメッセージを broker が
+  保持することは前提にしない
 
 | 状況 | 扱い |
 | --- | --- |
