@@ -41,7 +41,8 @@ pub fn run_command(arguments: List(String)) -> Nil {
     cli.DeliveriesList(path, status, destination, limit) ->
       ops_deliveries_list(path, status, destination, limit)
     cli.DeliveriesShow(path, id) -> ops_deliveries_show(path, id)
-    cli.Prune(path, dry_run) -> ops_prune(path, dry_run)
+    cli.Prune(path, dry_run, json, progress) ->
+      ops_prune(path, dry_run, json, progress)
   }
 }
 
@@ -154,31 +155,47 @@ fn require_dead_store(path: String) -> storage.Store {
 /// `vectum prune`: `[retention]` の保持日数を過ぎた terminal な Delivery と
 /// 孤児 Event を削除する。HMAC secret 不要で `[storage] path` + `[retention]`
 /// だけ読む(config.load_retention)。--dry-run は削除せず件数だけ表示する。
-fn ops_prune(path: String, dry_run: Bool) -> Nil {
+/// --json は結果を 1 行 JSON にし、--progress はライブ実行中にバッチごとの
+/// 累計件数を stderr へ出す。
+fn ops_prune(path: String, dry_run: Bool, json: Bool, progress: Bool) -> Nil {
   case config.load_retention(path) {
     Error(ConfigError(messages)) -> halt_config_error(path, messages)
     Ok(#(storage_path, retention)) ->
       case storage.retention_enabled(retention) {
         False ->
-          io.println(
-            "no retention configured: set [retention] succeeded_days / "
-            <> "dead_letter_days / events_days to values > 0 to prune",
-          )
+          case json {
+            True ->
+              io.println(cli.format_prune_json(
+                storage.PruneCounts(succeeded: 0, dead_letter: 0, events: 0),
+                dry_run,
+              ))
+            False ->
+              io.println(
+                "no retention configured: set [retention] succeeded_days / "
+                <> "dead_letter_days / events_days to values > 0 to prune",
+              )
+          }
         True -> {
           let store = require_store(storage_path)
           let now_ms = clock.now_ms()
           case dry_run {
             True ->
               case storage.call_prune_dry_run(store, now_ms, retention) {
-                Ok(counts) -> io.println(cli.format_prune(counts, True))
+                Ok(counts) -> io.println(prune_result_text(counts, True, json))
                 Error(error) ->
                   fail("failed to prune: " <> string.inspect(error))
               }
-            False ->
+            False -> {
               // 手動 prune も自動 prune と同じ有界バッチで実行し、
               // 1 トランザクションで長時間 write lock を保持しない。
+              let on_progress: fn(storage.PruneCounts) -> Nil = case progress {
+                True -> fn(counts) {
+                  io.println_error(cli.format_prune_progress(counts))
+                }
+                False -> fn(_counts) { Nil }
+              }
               case
-                prune_batch_loop(
+                prune_batch_loop_with_progress(
                   fn() {
                     storage.call_prune_batch(
                       store,
@@ -188,15 +205,28 @@ fn ops_prune(path: String, dry_run: Bool) -> Nil {
                     )
                   },
                   storage.PruneCounts(succeeded: 0, dead_letter: 0, events: 0),
+                  on_progress,
                 )
               {
-                Ok(totals) -> io.println(cli.format_prune(totals, False))
+                Ok(totals) -> io.println(prune_result_text(totals, False, json))
                 Error(#(partial, error)) ->
                   fail(prune_partial_failure_message(partial, error))
               }
+            }
           }
         }
       }
+  }
+}
+
+fn prune_result_text(
+  counts: storage.PruneCounts,
+  dry_run: Bool,
+  json: Bool,
+) -> String {
+  case json {
+    True -> cli.format_prune_json(counts, dry_run)
+    False -> cli.format_prune(counts, dry_run)
   }
 }
 
@@ -208,6 +238,17 @@ pub fn prune_batch_loop(
   fetch: fn() -> Result(storage.PruneBatchOutcome, sqlight.Error),
   totals: storage.PruneCounts,
 ) -> Result(storage.PruneCounts, #(storage.PruneCounts, sqlight.Error)) {
+  prune_batch_loop_with_progress(fetch, totals, fn(_counts) { Nil })
+}
+
+/// `prune_batch_loop` の進捗コールバック付き版。1 バッチ完了ごとに累計件数で
+/// 呼ぶ。storage エラー時はコミット済みの累計件数を返し、失敗バッチでは
+/// コールバックを呼ばない。
+pub fn prune_batch_loop_with_progress(
+  fetch: fn() -> Result(storage.PruneBatchOutcome, sqlight.Error),
+  totals: storage.PruneCounts,
+  on_progress: fn(storage.PruneCounts) -> Nil,
+) -> Result(storage.PruneCounts, #(storage.PruneCounts, sqlight.Error)) {
   case fetch() {
     Ok(batch) -> {
       let storage.PruneCounts(succeeded:, dead_letter:, events:) = batch.counts
@@ -217,8 +258,9 @@ pub fn prune_batch_loop(
           dead_letter: totals.dead_letter + dead_letter,
           events: totals.events + events,
         )
+      on_progress(accumulated)
       case batch.more {
-        True -> prune_batch_loop(fetch, accumulated)
+        True -> prune_batch_loop_with_progress(fetch, accumulated, on_progress)
         False -> Ok(accumulated)
       }
     }
