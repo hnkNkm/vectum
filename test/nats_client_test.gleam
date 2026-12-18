@@ -239,6 +239,70 @@ pub fn source_process_connects_subscribes_and_replies_pong_test() {
   server_stop(port)
 }
 
+pub fn ffi_rejects_broker_urls_config_rejects_test() {
+  let invalid_urls = [
+    "nats://secret-user:secret-pass@127.0.0.1:4222",
+    "nats://127.0.0.1:4222/path",
+    "nats://127.0.0.1:4222?x=1",
+    "nats://127.0.0.1:4222#frag",
+    "nats://",
+    "nats://127.0.0.1:4222 bad",
+  ]
+  list.each(invalid_urls, fn(bad) {
+    let result = nats_ffi.publish(bad, "", "", "", "out.events", "{}", 100)
+    assert result == Error(publish_error.Retryable("invalid broker url"))
+    assert nats_ffi.source_start(
+        bad,
+        "",
+        "",
+        "",
+        "events",
+        "",
+        1024,
+        process.self(),
+      )
+      == Error("invalid broker url")
+  })
+
+  assert nats_ffi.publish(
+      "nats://127.0.0.1:0",
+      "",
+      "",
+      "",
+      "out.events",
+      "{}",
+      100,
+    )
+    == Error(publish_error.Retryable("invalid broker port"))
+  assert nats_ffi.publish(
+      "nats://127.0.0.1:70000",
+      "",
+      "",
+      "",
+      "out.events",
+      "{}",
+      100,
+    )
+    == Error(publish_error.Retryable("invalid broker port"))
+  assert nats_ffi.publish(
+      "http://127.0.0.1:4222",
+      "",
+      "",
+      "",
+      "out.events",
+      "{}",
+      100,
+    )
+    == Error(publish_error.Retryable("unsupported broker scheme"))
+
+  // A single trailing slash is accepted (config allows path "" or "/").
+  let port = server_start()
+  let assert Ok(Nil) =
+    nats_ffi.publish(broker(port) <> "/", "", "", "", "out.events", "{}", 3000)
+  assert server_published(port) == [#("out.events", "{}")]
+  server_stop(port)
+}
+
 @external(erlang, "nats_ffi", "send_ping")
 fn server_send_ping(port: Int) -> Nil
 

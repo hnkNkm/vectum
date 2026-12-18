@@ -8,8 +8,10 @@
 import gleam/dynamic.{type Dynamic}
 import gleam/erlang/atom
 import gleam/erlang/process.{type Pid, type Selector}
+import gleam/int
 import gleam/option.{type Option, None, Some}
 import gleam/string
+import vectum/clock
 import vectum/config.{type Config, type Source, MqttSource, NatsSource}
 import vectum/config_store
 import vectum/ingest
@@ -32,6 +34,8 @@ pub type State {
     source: Source,
     socket: Option(Pid),
     max_bytes_sent: Int,
+    socket_start_failures: Int,
+    next_socket_start_ms: Int,
   )
 }
 
@@ -81,7 +85,14 @@ pub fn run(
     )
     |> process.select_specific_monitor(manager_monitor, fn(_) { ManagerDown })
   let state =
-    State(config:, source:, socket: None, max_bytes_sent: 0)
+    State(
+      config:,
+      source:,
+      socket: None,
+      max_bytes_sent: 0,
+      socket_start_failures: 0,
+      next_socket_start_ms: 0,
+    )
     |> start_socket(ops)
   loop(state, selector, ops)
 }
@@ -172,7 +183,7 @@ pub fn log_reconnecting(
     #("source", source_name),
     #("broker", broker),
     #("reason", reason),
-    #("backoff_ms", string.inspect(backoff_ms)),
+    #("backoff_ms", int.to_string(backoff_ms)),
   ])
 }
 
@@ -309,6 +320,18 @@ pub fn current_config(fallback: Config) -> Config {
   }
 }
 
+/// source_start 失敗後の再試行 delay(failures 回数目安、250..5000ms の capped backoff)。
+pub fn socket_start_retry_delay_ms(failures: Int) -> Int {
+  socket_start_retry_delay_loop(failures, 250)
+}
+
+fn socket_start_retry_delay_loop(failures: Int, delay: Int) -> Int {
+  case failures <= 1 || delay >= 5000 {
+    True -> int.min(delay, 5000)
+    False -> socket_start_retry_delay_loop(failures - 1, delay * 2)
+  }
+}
+
 fn start_socket(state: State, ops: Ops(event)) -> State {
   let live_config = current_config(state.config)
   let max_bytes = live_config.server.max_body_bytes
@@ -320,7 +343,13 @@ fn start_socket(state: State, ops: Ops(event)) -> State {
         #("broker", ops.broker_of(state.source)),
         ..ops.connecting_fields(state.source)
       ])
-      State(..state, socket: Some(pid), max_bytes_sent: max_bytes)
+      State(
+        ..state,
+        socket: Some(pid),
+        max_bytes_sent: max_bytes,
+        socket_start_failures: 0,
+        next_socket_start_ms: 0,
+      )
     }
     SocketFailed(reason) -> {
       log.error([
@@ -329,7 +358,14 @@ fn start_socket(state: State, ops: Ops(event)) -> State {
         #("broker", ops.broker_of(state.source)),
         #("reason", reason),
       ])
-      State(..state, socket: None)
+      let failures = state.socket_start_failures + 1
+      let delay = socket_start_retry_delay_ms(failures)
+      State(
+        ..state,
+        socket: None,
+        socket_start_failures: failures,
+        next_socket_start_ms: clock.now_ms() + delay,
+      )
     }
     SocketSkipped -> state
   }
@@ -345,7 +381,11 @@ fn tick(state: State, ops: Ops(event)) -> State {
     }
     False ->
       case state.socket {
-        None -> start_socket(state, ops)
+        None ->
+          case clock.now_ms() >= state.next_socket_start_ms {
+            True -> start_socket(state, ops)
+            False -> state
+          }
         Some(pid) ->
           case ops.socket_is_alive(pid) {
             False -> {

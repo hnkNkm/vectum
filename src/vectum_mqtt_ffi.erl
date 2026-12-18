@@ -65,7 +65,10 @@ source_start(Broker, Username, Password, ClientId, Topic, Qos, Keepalive,
     when is_binary(Broker), is_binary(Username), is_binary(Password),
          is_binary(ClientId), is_binary(Topic), is_integer(Qos),
          is_integer(Keepalive), is_integer(MaxBytes), is_pid(Owner) ->
-    case parse_broker(Broker) of
+    case vectum_transport_ffi:parse_broker(
+             Broker,
+             [{<<"mqtt">>, tcp, 1883}, {<<"mqtts">>, ssl, 8883}],
+             invalid) of
         {error, Reason} ->
             {error, Reason};
         {ok, Transport, Host, Port} ->
@@ -94,22 +97,14 @@ source_start(Broker, Username, Password, ClientId, Topic, Qos, Keepalive,
 source_start(_, _, _, _, _, _, _, _, _) ->
     {error, <<"invalid arguments">>}.
 
-source_close(Pid) when is_pid(Pid) ->
-    Pid ! stop,
-    nil;
-source_close(_) ->
-    nil.
+source_close(Pid) ->
+    vectum_transport_ffi:source_close(Pid).
 
-source_set_max_bytes(Pid, MaxBytes) when is_pid(Pid), is_integer(MaxBytes) ->
-    Pid ! {set_max_bytes, MaxBytes},
-    nil;
-source_set_max_bytes(_, _) ->
-    nil.
+source_set_max_bytes(Pid, MaxBytes) ->
+    vectum_transport_ffi:source_set_max_bytes(Pid, MaxBytes).
 
-source_is_alive(Pid) when is_pid(Pid) ->
-    erlang:is_process_alive(Pid);
-source_is_alive(_) ->
-    false.
+source_is_alive(Pid) ->
+    vectum_transport_ffi:source_is_alive(Pid).
 
 source_ack(Pid, Gen, PacketId)
     when is_pid(Pid), is_integer(Gen), is_integer(PacketId) ->
@@ -118,11 +113,8 @@ source_ack(Pid, Gen, PacketId)
 source_ack(_, _, _) ->
     nil.
 
-notify_worker(Pid, Command) when is_pid(Pid), is_binary(Command) ->
-    Pid ! {vectum_worker_cmd, Command},
-    nil;
-notify_worker(_, _) ->
-    nil.
+notify_worker(Pid, Command) ->
+    vectum_transport_ffi:notify_worker(Pid, Command).
 
 %% ------------------------------------------------------------------
 %% Source connection loop
@@ -134,11 +126,11 @@ source_loop(Cfg, Backoff) ->
         false ->
             exit(normal);
         true ->
-            case connect_broker(Cfg, ?CONNECT_TIMEOUT_MS) of
+            case vectum_transport_ffi:connect_broker(Cfg, ?CONNECT_TIMEOUT_MS) of
                 {error, Reason} ->
                     send_event(Owner, <<"disconnected">>, Reason,
                                <<>>, 0, 0, 0, 0, 0),
-                    reconnect_wait(Cfg, increase_backoff(Backoff), Reason);
+                    reconnect_wait(Cfg, vectum_transport_ffi:increase_backoff(Backoff, ?RECONNECT_MAX_MS), Reason);
                 {ok, Transport, Sock} ->
                     case source_handshake(Cfg, Transport, Sock) of
                         {ok, Rest} ->
@@ -154,7 +146,7 @@ source_loop(Cfg, Backoff) ->
                                 keepalive_ms => maps:get(keepalive, Cfg) * 1000,
                                 buf => Rest,
                                 discard => 0,
-                                last_sent => now_ms(),
+                                last_sent => vectum_transport_ffi:now_ms(),
                                 awaiting_ping => false,
                                 ping_sent_at => 0,
                                 gen => Gen,
@@ -171,30 +163,25 @@ source_loop(Cfg, Backoff) ->
                             case Result of
                                 {stop, _StopReason} ->
                                     _ = send_disconnect(Transport, Sock),
-                                    close_sock(Transport, Sock),
+                                    vectum_transport_ffi:close_sock(Transport, Sock),
                                     exit(normal);
                                 {disconnected, Reason2} ->
                                     _ = send_disconnect(Transport, Sock),
-                                    close_sock(Transport, Sock),
+                                    vectum_transport_ffi:close_sock(Transport, Sock),
                                     send_event(Owner, <<"disconnected">>, Reason2,
                                                <<>>, 0, 0, 0, 0, 0),
                                     reconnect_wait(Cfg, ?RECONNECT_MIN_MS, Reason2)
                             end;
                         {error, Reason} ->
-                            close_sock(Transport, Sock),
+                            vectum_transport_ffi:close_sock(Transport, Sock),
                             send_event(Owner, <<"error">>, Reason,
                                        <<>>, 0, 0, 0, 0, 0),
                             send_event(Owner, <<"disconnected">>, Reason,
                                        <<>>, 0, 0, 0, 0, 0),
-                            reconnect_wait(Cfg, increase_backoff(Backoff), Reason)
+                            reconnect_wait(Cfg, vectum_transport_ffi:increase_backoff(Backoff, ?RECONNECT_MAX_MS), Reason)
                     end
             end
     end.
-
-increase_backoff(Backoff) when Backoff >= ?RECONNECT_MAX_MS ->
-    ?RECONNECT_MAX_MS;
-increase_backoff(Backoff) ->
-    min(Backoff * 2, ?RECONNECT_MAX_MS).
 
 reconnect_wait(Cfg, Backoff, Reason) ->
     Owner = maps:get(owner, Cfg),
@@ -217,58 +204,10 @@ reconnect_wait(Cfg, Backoff, Reason) ->
 %% Connection / handshake
 %% ------------------------------------------------------------------
 
-connect_broker(Cfg, TimeoutMs) ->
-    Host = maps:get(host, Cfg),
-    Port = maps:get(port, Cfg),
-    case maps:get(transport, Cfg) of
-        tcp ->
-            Opts = [binary, {active, false}, {packet, raw}, {nodelay, true}],
-            case gen_tcp:connect(Host, Port, Opts, TimeoutMs) of
-                {ok, Sock} ->
-                    {ok, tcp, Sock};
-                {error, timeout} ->
-                    {error, <<"timeout">>};
-                {error, Reason} ->
-                    {error, iolist_to_binary([<<"connect: ">>, format_reason(Reason)])}
-            end;
-        ssl ->
-            connect_tls(Host, Port, TimeoutMs)
-    end.
-
-connect_tls(Host, Port, TimeoutMs) ->
-    case application:ensure_all_started(ssl) of
-        {ok, _} ->
-            HostList = unicode:characters_to_list(Host),
-            Cas = try public_key:cacerts_get() of
-                Certs when is_list(Certs) -> Certs;
-                _ -> []
-            catch _:_ -> []
-            end,
-            SniOpts = case inet:parse_address(HostList) of
-                {ok, _} -> [];
-                _ ->
-                    [{server_name_indication, HostList},
-                     {customize_hostname_check,
-                      [{match_fun, public_key:pkix_verify_hostname_match_fun(https)}]}]
-            end,
-            Opts = [binary, {active, false}, {packet, raw},
-                    {verify, verify_peer}, {cacerts, Cas}] ++ SniOpts,
-            case ssl:connect(HostList, Port, Opts, TimeoutMs) of
-                {ok, Sock} ->
-                    {ok, ssl, Sock};
-                {error, timeout} ->
-                    {error, <<"timeout">>};
-                {error, Reason} ->
-                    {error, iolist_to_binary([<<"connect: ">>, format_reason(Reason)])}
-            end;
-        {error, Reason} ->
-            {error, iolist_to_binary([<<"connect: ">>, format_reason(Reason)])}
-    end.
-
 source_handshake(Cfg, Transport, Sock) ->
-    Deadline = now_ms() + ?HANDSHAKE_TIMEOUT_MS,
+    Deadline = vectum_transport_ffi:now_ms() + ?HANDSHAKE_TIMEOUT_MS,
     Connect = encode_connect(Cfg),
-    case sock_send(Transport, Sock, Connect) of
+    case vectum_transport_ffi:sock_send(Transport, Sock, Connect) of
         ok ->
             case recv_frame(Transport, Sock, <<>>, Deadline,
                             ?HANDSHAKE_FRAME_LIMIT) of
@@ -279,7 +218,7 @@ source_handshake(Cfg, Transport, Sock) ->
                             Topic = maps:get(topic, Cfg),
                             Qos = maps:get(qos, Cfg),
                             Sub = encode_subscribe(PacketId, Topic, Qos),
-                            case sock_send(Transport, Sock, Sub) of
+                            case vectum_transport_ffi:sock_send(Transport, Sock, Sub) of
                                 ok ->
                                     case recv_frame(Transport, Sock, Rest,
                                                     Deadline,
@@ -294,7 +233,7 @@ source_handshake(Cfg, Transport, Sock) ->
                                     end;
                                 {error, Reason} ->
                                     {error, iolist_to_binary(
-                                        [<<"connect: ">>, format_reason(Reason)])}
+                                        [<<"connect: ">>, vectum_transport_ffi:format_reason(Reason)])}
                             end;
                         {error, Reason} ->
                             {error, Reason}
@@ -305,7 +244,7 @@ source_handshake(Cfg, Transport, Sock) ->
                     {error, Reason}
             end;
         {error, Reason} ->
-            {error, iolist_to_binary([<<"connect: ">>, format_reason(Reason)])}
+            {error, iolist_to_binary([<<"connect: ">>, vectum_transport_ffi:format_reason(Reason)])}
     end.
 
 parse_connack(Body) ->
@@ -375,12 +314,12 @@ recv_frame(Transport, Sock, Buf, Deadline, Limit) ->
     end.
 
 recv_more(Transport, Sock, Buf, Deadline, Limit) ->
-    Rem = Deadline - now_ms(),
+    Rem = Deadline - vectum_transport_ffi:now_ms(),
     case Rem =< 0 of
         true ->
             {error, <<"timeout">>};
         false ->
-            case sock_recv(Transport, Sock, 0, Rem) of
+            case vectum_transport_ffi:sock_recv(Transport, Sock, 0, Rem) of
                 {ok, Data} ->
                     recv_frame(Transport, Sock, <<Buf/binary, Data/binary>>,
                                Deadline, Limit);
@@ -390,7 +329,7 @@ recv_more(Transport, Sock, Buf, Deadline, Limit) ->
                     {error, <<"connect: connection closed">>};
                 {error, Reason} ->
                     {error, iolist_to_binary(
-                        [<<"connect: ">>, format_reason(Reason)])}
+                        [<<"connect: ">>, vectum_transport_ffi:format_reason(Reason)])}
             end
     end.
 
@@ -399,11 +338,11 @@ recv_more(Transport, Sock, Buf, Deadline, Limit) ->
 %% ------------------------------------------------------------------
 
 active_loop(St, Cfg) ->
-    case sock_setopts_state(St, [{active, once}]) of
+    case vectum_transport_ffi:sock_setopts_state(St, [{active, once}]) of
         ok ->
             active_receive(St, Cfg);
         {error, Reason} ->
-            {disconnected, format_reason(Reason)}
+            {disconnected, vectum_transport_ffi:format_reason(Reason)}
     end.
 
 active_receive(St, Cfg) ->
@@ -421,9 +360,9 @@ active_receive(St, Cfg) ->
         {ssl_closed, Sock} when Transport =:= ssl ->
             {disconnected, <<"connection closed">>};
         {tcp_error, Sock, Reason} when Transport =:= tcp ->
-            {disconnected, format_reason(Reason)};
+            {disconnected, vectum_transport_ffi:format_reason(Reason)};
         {ssl_error, Sock, Reason} when Transport =:= ssl ->
-            {disconnected, format_reason(Reason)};
+            {disconnected, vectum_transport_ffi:format_reason(Reason)};
         stop ->
             {stop, stop};
         {'DOWN', OwnerMon, process, Owner, _} ->
@@ -442,11 +381,11 @@ active_data(St, Cfg, Data) ->
     Owner = maps:get(owner, Cfg),
     case handle_data(St, Data) of
         {ok, St2} ->
-            case sock_setopts_state(St2, [{active, once}]) of
+            case vectum_transport_ffi:sock_setopts_state(St2, [{active, once}]) of
                 ok ->
                     active_receive(St2, Cfg);
                 {error, Reason} ->
-                    {disconnected, format_reason(Reason)}
+                    {disconnected, vectum_transport_ffi:format_reason(Reason)}
             end;
         {error, Reason} ->
             send_event(Owner, <<"error">>, Reason, <<>>, 0, 0, 0, 0, 0),
@@ -457,22 +396,22 @@ handle_ack(St, Cfg, Gen, PacketId) ->
     Pending = maps:get(pending, St),
     case maps:get(gen, St) =:= Gen andalso maps:is_key(PacketId, Pending) of
         true ->
-            case sock_send_state(St, puback_packet(PacketId)) of
+            case vectum_transport_ffi:sock_send_state(St, puback_packet(PacketId)) of
                 ok ->
                     St2 = St#{
                         pending => maps:remove(PacketId, Pending),
-                        last_sent => now_ms()
+                        last_sent => vectum_transport_ffi:now_ms()
                     },
                     active_receive(St2, Cfg);
                 {error, Reason} ->
-                    {disconnected, format_reason(Reason)}
+                    {disconnected, vectum_transport_ffi:format_reason(Reason)}
             end;
         false ->
             active_receive(St, Cfg)
     end.
 
 keepalive(St, Cfg) ->
-    Now = now_ms(),
+    Now = vectum_transport_ffi:now_ms(),
     KeepAlive = maps:get(keepalive_ms, St),
     Awaiting = maps:get(awaiting_ping, St),
     PingSentAt = maps:get(ping_sent_at, St),
@@ -485,7 +424,7 @@ keepalive(St, Cfg) ->
                 andalso (Now - maps:get(last_sent, St)) >= KeepAlive,
             case ShouldPing of
                 true ->
-                    case sock_send_state(St, <<16#C0, 0>>) of
+                    case vectum_transport_ffi:sock_send_state(St, <<16#C0, 0>>) of
                         ok ->
                             active_receive(St#{
                                 awaiting_ping => true,
@@ -493,7 +432,7 @@ keepalive(St, Cfg) ->
                                 last_sent => Now
                             }, Cfg);
                         {error, Reason} ->
-                            {disconnected, format_reason(Reason)}
+                            {disconnected, vectum_transport_ffi:format_reason(Reason)}
                     end;
                 false ->
                     active_receive(St, Cfg)
@@ -776,20 +715,15 @@ publish(Broker, Username, Password, ClientId, Topic, Payload, Qos, Retain,
 publish(_, _, _, _, _, _, _, _, _, _) ->
     {error, {retryable, <<"invalid arguments">>}}.
 
-publish_connect_error(<<"timeout">>) -> timeout;
-publish_connect_error(Reason) -> {retryable, Reason}.
-
-publish_sock_error(timeout) ->
-    timeout;
-publish_sock_error(Reason) ->
-    {retryable, iolist_to_binary([<<"connect: ">>, format_reason(Reason)])}.
-
 publish_frame_error(<<"timeout">>) -> timeout;
 publish_frame_error(Reason) -> {retryable, Reason}.
 
 publish_run(Broker, Username, Password, ClientId, Topic, Payload, Qos, Retain,
             Keepalive, TimeoutMs) ->
-    case parse_broker(Broker) of
+    case vectum_transport_ffi:parse_broker(
+             Broker,
+             [{<<"mqtt">>, tcp, 1883}, {<<"mqtts">>, ssl, 8883}],
+             invalid) of
         {error, Reason} ->
             {error, {retryable, Reason}};
         {ok, Transport, Host, Port} ->
@@ -804,29 +738,29 @@ publish_run(Broker, Username, Password, ClientId, Topic, Payload, Qos, Retain,
                 keepalive => Keepalive
             },
             Timeout = max(TimeoutMs, 1),
-            Deadline = now_ms() + Timeout,
-            case connect_broker(Cfg, Timeout) of
+            Deadline = vectum_transport_ffi:now_ms() + Timeout,
+            case vectum_transport_ffi:connect_broker(Cfg, Timeout) of
                 {error, Reason} ->
-                    {error, publish_connect_error(Reason)};
+                    {error, vectum_transport_ffi:publish_connect_error(Reason)};
                 {ok, Tr, Sock} ->
                     try
                         case publish_session(Cfg, Tr, Sock, Topic, Payload, Qos,
                                              Retain, Deadline) of
                             ok ->
-                                _ = sock_send(Tr, Sock, <<16#E0, 0>>),
+                                _ = vectum_transport_ffi:sock_send(Tr, Sock, <<16#E0, 0>>),
                                 {ok, nil};
                             {error, Error} ->
                                 {error, Error}
                         end
                     after
-                        close_sock(Tr, Sock)
+                        vectum_transport_ffi:close_sock(Tr, Sock)
                     end
             end
     end.
 
 publish_session(Cfg, Transport, Sock, Topic, Payload, Qos, Retain, Deadline) ->
     Connect = encode_connect(Cfg),
-    case sock_send(Transport, Sock, Connect) of
+    case vectum_transport_ffi:sock_send(Transport, Sock, Connect) of
         ok ->
             case recv_frame(Transport, Sock, <<>>, Deadline,
                             ?HANDSHAKE_FRAME_LIMIT) of
@@ -836,25 +770,26 @@ publish_session(Cfg, Transport, Sock, Topic, Payload, Qos, Retain, Deadline) ->
                             PacketId = case Qos > 0 of true -> 1; false -> 0 end,
                             Publish = encode_publish(Topic, Payload, Qos, Retain,
                                                      PacketId, false),
-                            case sock_send(Transport, Sock, Publish) of
+                            case vectum_transport_ffi:sock_send(Transport, Sock, Publish) of
                                 ok ->
                                     case Qos of
                                         0 ->
-                                            case sock_send(Transport, Sock,
-                                                           <<16#C0, 0>>) of
+                                            case vectum_transport_ffi:sock_send(
+                                                     Transport, Sock,
+                                                     <<16#C0, 0>>) of
                                                 ok ->
                                                     await_pingresp(Transport, Sock,
                                                                    Rest, Deadline);
                                                 {error, Reason} ->
                                                     {error,
-                                                     publish_sock_error(Reason)}
+                                                     vectum_transport_ffi:publish_sock_error(Reason)}
                                             end;
                                         _ ->
                                             await_puback(Transport, Sock, Rest,
                                                          Deadline, PacketId)
                                     end;
                                 {error, Reason} ->
-                                    {error, publish_sock_error(Reason)}
+                                    {error, vectum_transport_ffi:publish_sock_error(Reason)}
                             end;
                         {error, Error} ->
                             {error, Error}
@@ -865,7 +800,7 @@ publish_session(Cfg, Transport, Sock, Topic, Payload, Qos, Retain, Deadline) ->
                     {error, publish_frame_error(Reason)}
             end;
         {error, Reason} ->
-            {error, publish_sock_error(Reason)}
+            {error, vectum_transport_ffi:publish_sock_error(Reason)}
     end.
 
 await_pingresp(Transport, Sock, Buf, Deadline) ->
@@ -1025,87 +960,7 @@ bool_int(true) -> 1;
 bool_int(false) -> 0.
 
 send_disconnect(Transport, Sock) ->
-    sock_send(Transport, Sock, <<16#E0, 0>>).
-
-%% ------------------------------------------------------------------
-%% Broker parsing / socket helpers
-%% ------------------------------------------------------------------
-
-parse_broker(Broker) ->
-    try uri_string:parse(Broker) of
-        #{scheme := Scheme, host := Host} = Map
-            when is_binary(Host), Host =/= <<>> ->
-            Path = maps:get(path, Map, <<>>),
-            HasExtra = maps:is_key(userinfo, Map)
-                orelse maps:is_key(query, Map)
-                orelse maps:is_key(fragment, Map)
-                orelse (Path =/= <<>> andalso Path =/= <<"/">>),
-            case HasExtra of
-                true ->
-                    {error, <<"invalid broker url">>};
-                false ->
-                    SchemeLower = unicode:characters_to_binary(
-                        string:lowercase(Scheme)),
-                    DefaultPort = case SchemeLower of
-                        <<"mqtt">> -> 1883;
-                        <<"mqtts">> -> 8883;
-                        _ -> invalid
-                    end,
-                    Port = case maps:get(port, Map, DefaultPort) of
-                        P when is_integer(P), P >= 1, P =< 65535 -> P;
-                        _ -> invalid
-                    end,
-                    case {SchemeLower, Port} of
-                        {_, invalid} ->
-                            {error, <<"invalid broker port">>};
-                        {<<"mqtt">>, P1} ->
-                            {ok, tcp, unicode:characters_to_list(Host), P1};
-                        {<<"mqtts">>, P1} ->
-                            {ok, ssl, unicode:characters_to_list(Host), P1};
-                        _ ->
-                            {error, <<"unsupported broker scheme">>}
-                    end
-            end;
-        _ ->
-            {error, <<"invalid broker url">>}
-    catch _:_ ->
-        {error, <<"invalid broker url">>}
-    end.
-
-sock_send(Tr, Sock, Data) ->
-    case Tr of
-        tcp -> gen_tcp:send(Sock, Data);
-        ssl -> ssl:send(Sock, Data)
-    end.
-
-sock_recv(Tr, Sock, Length, Timeout) ->
-    case Tr of
-        tcp -> gen_tcp:recv(Sock, Length, Timeout);
-        ssl -> ssl:recv(Sock, Length, Timeout)
-    end.
-
-sock_setopts(Tr, Sock, Opts) ->
-    case Tr of
-        tcp -> inet:setopts(Sock, Opts);
-        ssl -> ssl:setopts(Sock, Opts)
-    end.
-
-sock_close(Tr, Sock) ->
-    _ = case Tr of
-        tcp -> gen_tcp:close(Sock);
-        ssl -> ssl:close(Sock)
-    end,
-    ok.
-
-close_sock(Tr, Sock) ->
-    _ = sock_close(Tr, Sock),
-    ok.
-
-sock_send_state(St, Data) ->
-    sock_send(maps:get(transport, St), maps:get(sock, St), Data).
-
-sock_setopts_state(St, Opts) ->
-    sock_setopts(maps:get(transport, St), maps:get(sock, St), Opts).
+    vectum_transport_ffi:sock_send(Transport, Sock, <<16#E0, 0>>).
 
 %% ------------------------------------------------------------------
 %% Utilities
@@ -1120,13 +975,3 @@ ensure_client_id(_Prefix, Id) when is_binary(Id), Id =/= <<>> ->
 ensure_client_id(Prefix, <<>>) ->
     Unique = integer_to_binary(erlang:unique_integer([positive, monotonic])),
     iolist_to_binary([Prefix, Unique]).
-
-format_reason(Reason) when is_atom(Reason) ->
-    atom_to_binary(Reason, utf8);
-format_reason(Reason) when is_binary(Reason) ->
-    Reason;
-format_reason(Reason) ->
-    iolist_to_binary(io_lib:format("~0p", [Reason])).
-
-now_ms() ->
-    erlang:monotonic_time(millisecond).
