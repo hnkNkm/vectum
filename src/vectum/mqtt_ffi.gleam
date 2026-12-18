@@ -26,6 +26,9 @@ pub fn source_close(pid: Pid) -> Nil
 @external(erlang, "vectum_mqtt_ffi", "source_set_max_bytes")
 pub fn source_set_max_bytes(pid: Pid, max_bytes: Int) -> Nil
 
+@external(erlang, "vectum_mqtt_ffi", "source_resume")
+pub fn source_resume(pid: Pid) -> Nil
+
 @external(erlang, "vectum_mqtt_ffi", "source_is_alive")
 pub fn source_is_alive(pid: Pid) -> Bool
 

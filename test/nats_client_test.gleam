@@ -29,6 +29,9 @@ fn server_stop(port: Int) -> Nil
 @external(erlang, "nats_ffi", "published")
 fn server_published(port: Int) -> List(#(String, String))
 
+@external(erlang, "nats_ffi", "publish")
+fn server_publish(port: Int, subject: String, payload: String) -> Nil
+
 @external(erlang, "nats_ffi", "connects")
 fn server_connects(port: Int) -> List(String)
 
@@ -311,6 +314,223 @@ fn server_active_connections(port: Int) -> Int
 
 @external(erlang, "nats_ffi", "pongs")
 fn server_pongs(port: Int) -> Int
+
+@external(erlang, "nats_ffi", "start_no_read")
+fn server_start_no_read() -> Int
+
+@external(erlang, "source_test_ffi", "queue_len")
+fn queue_len(pid: process.Pid) -> Int
+
+@external(erlang, "source_test_ffi", "port_count")
+fn port_count() -> Int
+
+@external(erlang, "source_test_ffi", "now_ms")
+fn now_ms() -> Int
+
+@external(erlang, "source_test_ffi", "range")
+fn int_range(from: Int, to: Int) -> List(Int)
+
+@external(erlang, "source_test_ffi", "repeat_binary")
+fn repeat_binary(chunk: String, times: Int) -> String
+
+@external(erlang, "source_test_ffi", "flush_nats_events")
+fn flush_nats_events() -> Nil
+
+@external(erlang, "source_test_ffi", "receive_nats_event")
+fn receive_nats_event(timeout_ms: Int) -> #(String, String, String, String, Int)
+
+@external(erlang, "vectum_transport_ffi", "source_high_watermark")
+fn high_watermark() -> Int
+
+@external(erlang, "vectum_transport_ffi", "source_low_watermark")
+fn low_watermark() -> Int
+
+pub fn source_backpressure_bounds_owner_mailbox_and_preserves_order_test() {
+  flush_nats_events()
+  let high = high_watermark()
+  let low = low_watermark()
+  assert high > low
+  assert high >= 100 && high <= 256
+  assert low >= 32 && low <= 64
+  let port = server_start()
+  let assert Ok(pid) =
+    nats_ffi.source_start(
+      broker(port),
+      "",
+      "",
+      "",
+      "events.>",
+      "",
+      1024,
+      process.self(),
+    )
+  assert wait_until(
+    fn() {
+      server_active_connections(port) == 1
+      && list.any(server_subscribes(port), fn(line) {
+        string.contains(line, "events.>")
+      })
+    },
+    3000,
+  )
+  let assert #("connected", _broker, _, _, _) = receive_nats_event(3000)
+  let total = 320
+  list.each(int_range(1, total), fn(n) {
+    server_publish(port, "events.burst", "m-" <> int.to_string(n))
+  })
+  assert wait_until(fn() { queue_len(process.self()) >= high }, 3000)
+  process.sleep(150)
+  let paused_len = queue_len(process.self())
+  assert paused_len == high
+
+  let #(max_seen, _count) =
+    list.fold(int_range(1, total), #(paused_len, 0), fn(acc, n) {
+      let assert #("message", subject, _reply, payload, size) =
+        receive_nats_event(3000)
+      let expected = "m-" <> int.to_string(n)
+      assert subject == "events.burst"
+      assert payload == expected
+      assert size == string.byte_size(expected)
+      nats_ffi.source_resume(pid)
+      let len = queue_len(process.self())
+      #(int.max(acc.0, len), acc.1 + 1)
+    })
+  assert max_seen <= high
+  process.sleep(100)
+  assert queue_len(process.self()) == 0
+
+  // The connection remains usable after the backlog is drained.
+  server_publish(port, "events.after", "after")
+  let assert #("message", subject2, _reply2, payload2, _size2) =
+    receive_nats_event(3000)
+  assert subject2 == "events.after"
+  assert payload2 == "after"
+  nats_ffi.source_resume(pid)
+  assert nats_ffi.source_is_alive(pid)
+  assert server_active_connections(port) == 1
+  nats_ffi.source_close(pid)
+  assert wait_until(fn() { server_active_connections(port) == 0 }, 2000)
+  server_stop(port)
+  flush_nats_events()
+}
+
+fn fill_paused_nats_owner(port: Int) -> Nil {
+  let high = high_watermark()
+  list.each(int_range(1, 220), fn(n) {
+    server_publish(port, "events.paused", "p-" <> int.to_string(n))
+  })
+  assert wait_until(fn() { queue_len(process.self()) >= high }, 3000)
+  process.sleep(100)
+  assert queue_len(process.self()) == high
+}
+
+pub fn source_close_while_paused_exits_without_waiting_for_backlog_test() {
+  flush_nats_events()
+  let port = server_start()
+  let assert Ok(pid) =
+    nats_ffi.source_start(
+      broker(port),
+      "",
+      "",
+      "",
+      "events.>",
+      "",
+      1024,
+      process.self(),
+    )
+  assert wait_until(fn() { server_active_connections(port) == 1 }, 3000)
+  let assert #("connected", _broker, _, _, _) = receive_nats_event(3000)
+  fill_paused_nats_owner(port)
+  assert queue_len(process.self()) > 0
+  nats_ffi.source_close(pid)
+  assert wait_until(
+    fn() {
+      !nats_ffi.source_is_alive(pid) && server_active_connections(port) == 0
+    },
+    1500,
+  )
+  flush_nats_events()
+  server_stop(port)
+}
+
+pub fn source_owner_death_while_paused_closes_connection_test() {
+  let high = high_watermark()
+  let port = server_start()
+  let ready = process.new_subject()
+  let owner =
+    process.spawn_unlinked(fn() {
+      let assert Ok(pid) =
+        nats_ffi.source_start(
+          broker(port),
+          "",
+          "",
+          "",
+          "events.>",
+          "",
+          1024,
+          process.self(),
+        )
+      process.send(ready, pid)
+      process.sleep(60_000)
+      Nil
+    })
+  let assert Ok(source_pid) = process.receive(ready, 3000)
+  assert wait_until(fn() { server_active_connections(port) == 1 }, 3000)
+  list.each(int_range(1, 220), fn(n) {
+    server_publish(port, "events.paused", "p-" <> int.to_string(n))
+  })
+  assert wait_until(fn() { queue_len(owner) >= high }, 3000)
+  process.sleep(100)
+  assert queue_len(owner) == high
+  process.kill(owner)
+  assert wait_until(
+    fn() {
+      !nats_ffi.source_is_alive(source_pid)
+      && server_active_connections(port) == 0
+    },
+    1500,
+  )
+  server_stop(port)
+}
+
+pub fn publish_send_timeout_is_bounded_when_broker_stops_reading_test() {
+  let port = server_start_no_read()
+  let payload = repeat_binary("0123456789", 800_000)
+  let ports_before = port_count()
+  let started = now_ms()
+  let result =
+    nats_ffi.publish(
+      broker(port),
+      "send-timeout-secret",
+      "",
+      "",
+      "out.events",
+      payload,
+      250,
+    )
+  let elapsed = now_ms() - started
+  server_stop(port)
+  assert result == Error(publish_error.Timeout)
+  assert elapsed >= 0 && elapsed < 2500
+  assert port_count() == ports_before
+}
+
+pub fn transport_tcp_send_timeout_is_bounded_test() {
+  let payload = repeat_binary("x", 8_000_000)
+  let #(send_timeout, send_timeout_close, _first, second, elapsed, closed) =
+    wait_tcp_send_timeout(150, payload)
+  assert send_timeout == 150
+  assert send_timeout_close
+  assert second == "timeout"
+  assert elapsed < 1500
+  assert closed
+}
+
+@external(erlang, "source_test_ffi", "wait_tcp_send_timeout")
+fn wait_tcp_send_timeout(
+  send_timeout_ms: Int,
+  payload: String,
+) -> #(Int, Bool, String, String, Int, Bool)
 
 fn wait_until(cond: fn() -> Bool, timeout_ms: Int) -> Bool {
   case cond() {

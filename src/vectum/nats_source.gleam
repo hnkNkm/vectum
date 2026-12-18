@@ -40,6 +40,7 @@ fn ops() -> source_worker.Ops(source_event.NatsEvent) {
     socket_is_alive: nats_ffi.source_is_alive,
     socket_set_max_bytes: nats_ffi.source_set_max_bytes,
     socket_close: nats_ffi.source_close,
+    resume: nats_ffi.source_resume,
     decode_event: source_event.decode_nats_event,
     handle_event: handle_event,
   )
