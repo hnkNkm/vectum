@@ -19,7 +19,8 @@ CREATE TABLE events (
   timestamp TEXT NOT NULL,
   received_at INTEGER NOT NULL,
   payload TEXT NOT NULL,
-  metadata TEXT NOT NULL
+  metadata TEXT NOT NULL,
+  envelope TEXT -- #108: Envelope JSON snapshot(NULL は legacy 行、従来経路で再構成)
 );
 
 CREATE TABLE deliveries (
@@ -45,21 +46,27 @@ CREATE TABLE deliveries (
 
 `list_events` / `list_deliveries` は指定されたフィルタ条件だけを述語に含む動的 SQL を組み立て、値はすべてプレースホルダにバインドする(値を埋め込まない)。フィルタ付きクエリは対応する索引の `SEARCH ... USING INDEX` を使い、無フィルタでも `received_at` / `updated_at` 索引で並び順を賄う。`DESC` 順・`LIMIT`・デコード/エラー挙動は従来どおり。
 
-`deliveries.payload` は Event Transformation(#35) の受理時 / replay 時に生成した送信 body の snapshot。元 Event は `events` に変換前のまま 1 行だけ保存し、配送先ごとに異なる変換結果を `deliveries.payload` に持たせる。NULL は transform なし(または移行前の既存行)を意味し、dispatcher が Event から Envelope を組み立てる。既存 DB には起動時の migrate が `ALTER TABLE deliveries ADD COLUMN payload TEXT` を 1 度だけ実行して後方互換で列を追加する。既存行の payload は NULL のままなので、従来どおり元 Event の Envelope が配送される。
+`deliveries.payload` は Event Transformation(#35) の受理時 / replay 時に生成した送信 body の snapshot。元 Event は `events` に変換前のまま 1 行だけ保存し、配送先ごとに異なる変換結果を `deliveries.payload` に持たせる。NULL は transform なし(または移行前の既存行)を意味し、dispatcher は新規 row では `events.envelope` の保存済み Envelope を読み、legacy row では元 Event から Envelope を組み立てる。既存 DB には起動時の migrate が `ALTER TABLE deliveries ADD COLUMN payload TEXT` を 1 度だけ実行して後方互換で列を追加する。既存行の payload は NULL のままなので、従来どおり元 Event の Envelope が配送される。
+
+`events.envelope` は Event ごとの Envelope JSON snapshot(#108)。nullable 列で、起動時の `ensure_event_envelope_column` が `pragma table_info(events)` を確認して列が無ければ `ALTER TABLE events ADD COLUMN envelope text` を冪等に実行する。既存行は NULL のままでバックフィルしない。新規受理(HTTP / NATS / MQTT / replay)は Event ごとに 1 回だけ Envelope JSON を保存し、`storage.get_event_body` は non-null の `envelope` をそのまま返す(payload/metadata を parse しない)。legacy row(`envelope IS NULL`)は従来どおり `get_event` + Envelope 再構成へフォールバックし、payload/metadata 破損は `EventCorrupt`、欠損は `EventNotFound`、障害は `EventUnavailable` になる。新規 row は保存済み snapshot が正で、payload/metadata が後から破損しても配送を継続する。Envelope 列は Event ごとに 1 つだけ保持し、retention prune で Event を削除すると解放される。ディスク使用量は増える(1KB Event のベンチマークで約 2.1x)。読み取り専用 CLI の SELECT は `envelope` 列を参照しないため、列追加前の DB でも動作する。
 
 ## トランザクション
 
 Event 受理と Delivery 作成は同一トランザクション。永続化完了後にのみ `202` を返す。SQLite 接続は Storage actor が直列化する。
 
+Storage には複数件をまとめて受理する `accept_many` / `call_accept_many` / `AcceptItem` / `AcceptMany` がある(#109)。空リストはトランザクションなしで `Ok([])`。destinations / payloads / delivery_ids の不整合は事前検証してその項目だけ item-level `Error(Misuse)` にし、正常項目は 1 つの `BEGIN IMMEDIATE..COMMIT` で Event / Delivery を挿入する(Envelope snapshot は Event ごとに 1 回だけ計算)。batch 実行が SQLite 制約エラー(unique / not null / foreign key など)になった場合は全体を rollback したうえで元の順序で 1 件ずつ再実行し、正常項目のみ commit する。制約以外のエラー(Busy / Io / Full / Interrupt / Misuse 等)は rollback して外側 `Error` を返し、その batch の commit は 0 件、接続は再利用可能な状態に戻る。
+
+Storage actor は単発 `Accept` を受けたとき、追加タイマーなしで mailbox 内の連続 `Accept` を最大 32 件まで非ブロッキングに取り込み、1 回の `accept_many` で処理して各 caller に位置対応で reply する(#109)。非 `Accept` メッセージに当たった場合は batch commit 後にそのメッセージを処理するため到着順を保つ。単発 accept は 1 件 batch として従来どおり 1 transaction で、追加レイテンシはない。制約エラーは caller ごとの item-level 結果、非制約エラーは外側 Error として待機中 caller 全員に返る。
+
 SQLite は WAL モードかつ `synchronous = full` で運用する。各コミットはディスクへの fsync 完了後にのみ応答へ進むため、`202` を返した時点で受理は電源断に対しても耐久(コミット後の停電・プロセス死亡でも失われない)。`succeeded` / `retry_scheduled` / `dead_letter` への遷移(配送結果の確定)も同じコミット経路で fsync される。
 
 Storage actor の初期化タイムアウトは 10 秒(大きな旧 DB の migrate / 索引作成向け)、呼び出しタイムアウトも 10 秒(`busy_timeout=5000ms` + 余裕)とする。書き込み・読み取り専用の両接続で `pragma busy_timeout = 5000` を設定する(#101)。
 
-Read-only 運用 CLI (`status` / `events show|list` / `deliveries show|list`) は SQLite を URI の `mode=ro` で開き、migrate せず SELECT のみ行う。接続時にも `pragma busy_timeout = 5000` を設定し、一覧クエリは上記の索引付き動的 SQL を使う(#101)。これらの SELECT は `deliveries.payload` 列を参照しないため、payload 列追加前の DB でもそのまま参照できる。表示される Event は元 Event(変換前)、Delivery の列構成も従来どおり。
+Read-only 運用 CLI (`status` / `events show|list` / `deliveries show|list`) は SQLite を URI の `mode=ro` で開き、migrate せず SELECT のみ行う。接続時にも `pragma busy_timeout = 5000` を設定し、一覧クエリは上記の索引付き動的 SQL を使う(#101)。これらの SELECT は `deliveries.payload` 列と `events.envelope` 列を参照しないため、payload / envelope 列追加前の DB でもそのまま参照できる。表示される Event は元 Event(変換前)、Delivery の列構成も従来どおり。
 
-Basic Replay(#32) も Event 受理と同じトランザクション境界を使う。`vectum events replay` は新しい Event と現行ルートで選択された pending Delivery を 1 トランザクションで挿入し、元 Event / Delivery には触れない。Event metadata は `replayed_from` を含む JSON として保存される。#35 の transform も現行ルートで再評価し、新しい Delivery の `payload` に変換後 Envelope JSON を保存する。変換失敗・destination 衝突時は書き込み前にエラー終了する。write コマンドなので migrate 済みの書き込み可能な接続を使う(`mode=ro` 接続では実行できない)。
+Basic Replay(#32) も Event 受理と同じトランザクション境界を使う。`vectum events replay` は新しい Event(および `events.envelope` snapshot)と現行ルートで選択された pending Delivery を 1 トランザクションで挿入し、元 Event / Delivery には触れない。Event metadata は `replayed_from` を含む JSON として保存される。#35 の transform も現行ルートで再評価し、新しい Delivery の `payload` に変換後 Envelope JSON を保存する。変換失敗・destination 衝突時は書き込み前にエラー終了する。write コマンドなので migrate 済みの書き込み可能な接続を使う(`mode=ro` 接続では実行できない)。
 
-Event の読み出しは `storage.EventReadError` (`EventNotFound` / `EventCorrupt(detail)` / `EventUnavailable(error)`) の型付き境界を通る。保存 payload/metadata の JSON 破損は `EventCorrupt` で、detail は固定の非漏洩メッセージ(`event payload is not valid JSON` / `event metadata is not a JSON object of strings`)になる。SQLite/actor 呼び出し障害は `EventUnavailable` で、欠損・破損・障害を区別して扱う。`events replay` は破損・欠損・障害をそれぞれ検出して書き込み前にエラー終了し、dispatcher は corrupt/unavailable を成功扱いせず通常の retry/dead-letter ポリシーに従う(#98)。
+Event の読み出し (`storage.get_event` / `call_get_event` / `events show` / replay の元 Event 読み出し)は `storage.EventReadError` (`EventNotFound` / `EventCorrupt(detail)` / `EventUnavailable(error)`) の型付き境界を通る。保存 payload/metadata の JSON 破損は `EventCorrupt` で、detail は固定の非漏洩メッセージ(`event payload is not valid JSON` / `event metadata is not a JSON object of strings`)になる。SQLite/actor 呼び出し障害は `EventUnavailable` で、欠損・破損・障害を区別して扱う。`events replay` は破損・欠損・障害をそれぞれ検出して書き込み前にエラー終了し、dispatcher の payload なし配送は corrupt/unavailable を成功扱いせず通常の retry/dead-letter ポリシーに従う(#98)。payload あり配送と新規 row の payload なし配送は保存済み snapshot を正とする(#108)。
 
 起動時は `delivering` を `pending` に戻し、クラッシュ直後の未完了配送を再開する。この全件復旧はプロセス起動時に一度だけ行う。actor 再起動時には復旧せず、実行中の滞留は reaper が拾う(即時二重送信を避けるため)。
 
@@ -79,8 +86,14 @@ terminal 状態の行は `[retention]` 設定に従って自動 / 手動で削�
 `pending` / `delivering` / `retry_scheduled` は削除しない。日数が未設定か
 0 の区分は無期限保持(既定、v0.1 の挙動と同じ)。負数は設定エラー。
 
-手動の `vectum prune` は 1 トランザクションで「Delivery → 孤児になった Event」の
-順に実行する(外部キー制約を壊さない)。途中で失敗すると全体がロールバックされる。
+手動の `vectum prune` も自動 prune と同じ 500 行の有界バッチ
+(`storage.prune_batch_size` / `storage.call_prune_batch`)を `more == false` まで
+ループし、各バッチで「Delivery → 孤児になった Event」の順に独立した
+トランザクションで削除する(#106)。外部キー制約を壊さない順序で、成功時の
+CLI 出力は従来どおり。途中で storage エラーが発生した場合は先行バッチの削除が
+コミット済みのまま残り、exit 1 とともに
+`failed to prune (partially deleted X deliveries and Y events): ...` を表示する
+(X は成功・dead_letter Delivery の合計、Y は Event。冪等なので再実行で残りを削除できる)。
 `--dry-run` は `BEGIN DEFERRED` の読み取りトランザクションで `SELECT COUNT(*)` のみを
 実行し、DELETE も rollback も write lock も取らない(#101)。protected status と
 `events_days=0` の意味を含め live prune と同じ件数を返すが、読み取りスナップショット

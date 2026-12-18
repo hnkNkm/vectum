@@ -107,8 +107,12 @@ prune し、以降 1 時間に最大 1 回、次のルールで削除する。
 別プロセスが有界バッチ(各区分最大 500 行/トランザクション)に分割して
 実行するため、dispatcher の tick や受付・claim を長時間ブロックしない。
 各バッチは「Delivery → 孤児 Event」の順で、失敗時はそのバッチが
-ロールバックされる。手動の `vectum prune` は従来どおり全体を 1
-トランザクションで削除する。
+ロールバックされる。手動の `vectum prune` も同じ 500 行バッチを順次実行し
+(各バッチ独立トランザクション、#106)、成功時の出力は従来どおり。途中で
+storage エラーが起きた場合は先行バッチの削除がコミット済みのまま残り、
+exit 1 とともに `failed to prune (partially deleted X deliveries and Y events): ...`
+(X は成功・dead_letter Delivery の合計、Y は Event)を表示する。冪等なので
+再実行で残りを削除できる。
 
 自動 prune ワーカーは登録名による単一実行で保護され、dispatcher が再起動しても
 実行中の prune と重複しない(旧ワーカーは継続し、新規起動はスキップされる)。
@@ -148,6 +152,66 @@ events_days = 30
 保持期間の意味論は [persistence.md](./persistence.md)、設定の詳細は
 [configuration.md](./configuration.md)。
 
+## 滞留 delivering の再開 (reaper) (#106)
+
+dispatcher は 10 秒間隔で滞留した `delivering` を `pending` に戻す。判定は
+宛先ごとの実効タイムアウト(個別 `timeout_ms`、無ければ `[delivery].timeout_ms`)に
+対して `now - updated_at >= max(2 * 実効タイムアウト, 10_000)`。config に無い
+宛先(hot reload で削除済みなど)は `stale_after_ms(config)`(全宛先の実効
+タイムアウト最大値×2、最低 10 秒)をフォールバックとして使う。config は tick ごとに
+live snapshot を読むため、Destination の timeout 変更は次の reaper から反映される。
+reaper 間隔・shutdown 中の抑止・claim token fencing は従来どおり。再開件数は
+`deliveries_reaped_total` と `delivery_reaped` ログ(`count` / `cutoff_ms`)で観測できる。
+`cutoff_ms` はフォールバック閾値の cutoff で、通常の宛先はそれぞれの閾値で判定される。
+
+## 受理バッチと group commit (#109)
+
+- NATS / MQTT Source worker は受信メッセージを最大 32 件 / 4 MiB / 2 ms の batch に
+  まとめ、`storage.call_accept_many` で 1 トランザクション永続化する。1 件目は上限を
+  超えても受理して直後に flush し、control event(connected / disconnected / error /
+  oversize / invalid 等)は pending を flush してから処理して順序を保つ。単発 NATS
+  メッセージの永続化は最大 2 ms 遅延し得る(burst では 32 件/4 MiB で償却)。
+- normalize・拒否・ログ・metrics は項目ごとに従来どおり 1 回ずつ処理する。SQLite の
+  制約エラーが起きた batch のみ rollback 後に元の順序で 1 件ずつ再実行して正常項目を
+  commit する(異常系のみ fsync 回数が増える)。非制約エラーは batch 全体を rollback し、
+  外側エラーとして全項目を拒否する(commit 0 件、接続は再利用可能)。
+- Stop / ManagerDown / shutdown では未 flush の pending batch を永続化も ACK もせず
+  破棄する(shutdown 時は項目ごとに `*_message_dropped` を記録)。at-least-once 上、
+  MQTT QoS 1 は broker が再配信するが、NATS は停止時に最大 2 ms 分の pending が
+  失われ得る。in-flight commit は shutdown の drain が待ち、MQTT は commit 完了後も
+  shutdown 中は ACK を抑制する。
+- HTTP の単発 `Accept` は Storage actor が追加タイマーなしで mailbox 内の連続
+  `Accept` を最大 32 件まで取り込み、1 回の `accept_many` にまとめる。単発 request の
+  追加レイテンシはなく、非 `Accept` メッセージの到着順も保たれる。`202` は従来どおり
+  durable commit 後、shutdown 中は `503`。
+- MQTT Source の QoS 1 ACK は、正規化拒否では拒否直後、commit 成功項目は commit 後、
+  制約で隔離された一部失敗は成功項目のみ、外側 batch 障害・panic・shutdown は ACK なし、
+  QoS 0 は ACK なし。接続 generation / packet id guard は維持される。
+
+## ログ設定と非同期ログ (#110)
+
+```toml
+[log]
+level = "info"      # debug | info | warn | error(既定 info)
+async = false       # 既定 false(同期出力)
+queue_limit = 1024  # 1..65536(既定 1024)
+```
+
+- 既定は従来どおり同期・`info` で、JSON 1 行の書式(キー順 `level`, `time`, fields、
+  値はすべて文字列、呼び出し時 RFC3339 時刻)は変わらない。レベルフィルタは
+  呼び出し側で時刻取得・JSON 生成より前に行う。
+- `async = true` では supervised logger worker(常時起動、RootSupervisor の最初の子)へ送る。
+  キューは atomics で `queue_limit` まで予約し、満杯時はブロックせず drop-new として
+  ドロップ数を加算する。次のレコードまたは flush 時に `log_dropped`(warn、`count`)を
+  1 行出力する。
+- logger が未登録または死亡中の間(再起動ギャップ)は呼び出し側が同期出力へ
+  フォールバックする。logger のクラッシュ時は旧メールボックス内のバッファ済みレコードが
+  失われ、新 worker 起動時にキュー/ドロップカウンタがリセットされる。
+- shutdown は drain 後に `shutdown_complete` を記録し、残り猶予の範囲
+  (`min(remaining_ms, 2000)`)で非同期ログを flush してから halt する。
+- SIGHUP hot reload で `[log]` を変更できる。成功時は config publish 後に適用してから
+  `config_reloaded` を記録し、失敗・immutable 拒否時は旧設定を維持する。
+
 ## 設定の Hot Reload (#40)
 
 サーバーを再起動せずに設定を反映するには、起動中の vectum プロセスへ
@@ -167,12 +231,18 @@ docker kill --signal=HUP <container>
   `server.port` / `storage.path`)の変更では旧設定を維持して処理を継続し、
   `config_reload_failed` ログを出す。
 - 成功時は `config_reloaded` ログが出る。どちらも構造化 JSON の stdout ログで
-  確認できる。secret の値はログに出ない。
+  確認できる。secret の値はログに出ない。`[log]` 設定は publish 後に適用されてから
+  `config_reloaded` が記録され、失敗時は旧 log 設定を維持する(#110)。
 - 失敗してもプロセスは旧設定で動き続ける。設定ファイルを修正して再度 SIGHUP を
   送る。immutable 設定を変更する場合だけプロセスを再起動する。
 - reload 中も既存 Event / Delivery は維持される。削除した Destination を参照する
   pending Delivery は `unknown destination` として retry ののち dead-letter に
   なる。destination を戻してから `vectum dead retry <delivery-id>` で再配送できる。
+- NATS / MQTT Destination の永続 session は DestinationManager が 200ms 間隔で
+  live config と照合する。subject / topic / QoS / retain / timeout の変更は再接続せず
+  次の request から反映し、broker / auth / MQTT client_id / keepalive の変更は新しい
+  session を起動して旧 session を retire する(受付済み in-flight は deadline まで完了、
+  新規 request は retryable)。詳細は [delivery.md](./delivery.md#永続接続-session-の管理-107)。
 - 変更可能な項目と既存 Delivery の意味論は
   [configuration.md](./configuration.md#configuration-hot-reload-40) を参照。
 - reloader は RootSupervisor 配下の supervised actor として起動され、自身の
@@ -191,16 +261,17 @@ docker kill --signal=HUP <container>
 SIGTERM / SIGINT を受けると次の順で停止する。
 
 1. 受付停止フラグを立てる。`POST /events` と `GET /ready` は `503` を返し、LB による drain が可能
-2. dispatcher は新しい Delivery の claim と reaper を止める(実行中の自動 prune はバッチ境界で中断する)
-3. 実行中の配送ワーカーと spawn 予約 (`pending_spawns`)、非同期タスク (`active_tasks`。自動 prune ワーカー等)、in-flight POST 受付の完了を待つ。猶予は既定 10 秒(`VECTUM_SHUTDOWN_GRACE_MS` で変更可)
-4. 猶予を過ぎたら強制終了する。未完了 Delivery は次回起動時の復旧で再開される
+2. dispatcher は新しい Delivery の claim と reaper を止める(実行中の自動 prune はバッチ境界で中断する)。NATS / MQTT Source worker は新規受信を停止し、未 flush の source batch は永続化・ACK せず破棄する
+3. 実行中の配送ワーカーと spawn 予約 (`pending_spawns`)、非同期タスク (`active_tasks`。自動 prune ワーカー等)、in-flight POST 受付の完了を待つ。猶予は既定 10 秒(`VECTUM_SHUTDOWN_GRACE_MS` で変更可)。永続 destination session はこの間も開いたままで、drain 中ワーカーの配送を継続する
+4. drain 完了後の post-drain hook で NATS / MQTT destination session(active + retiring)を残り猶予内に stop し、猶予超過分は kill する。未完了 Delivery は次回起動時の復旧で再開される
+5. `shutdown_complete` を記録し、残り猶予の範囲(`min(remaining_ms, 2000)`)で非同期ログを flush してから `halt(0)` する
 
 `shutdown_started` ログには `grace_ms` / `active_workers` / `pending_spawns` /
 `active_accepts` / `active_tasks` を記録する。
 
 in-flight の `POST /events` は受付時に数えられ、猶予内なら `call_accept` の commit まで待つ。猶予を過ぎた受付は中断され、書きかけの更新はジャーナルによりロールバックされ、次回起動時の復旧で再開される。
 
-listen socket の明示 close はせず 503 応答で drain し、最後は `halt(0)` で即終了する。mailbox の drain や SQLite 接続の明示 close はしない。
+listen socket の明示 close はせず 503 応答で drain し、`shutdown_complete` とログ flush 後に `halt(0)` で即終了する。SQLite 接続の明示 close はしない。
 
 ### ヘルスチェックの使い分け
 
@@ -237,18 +308,32 @@ LB や orchestrator は `/ready` を drain・再起動判定に使い、`/health
   broker からの切断通知や PING/PONG 応答の処理は低水位到達まで遅延し得る
 - ソース接続の TCP/TLS には `send_timeout`(既定 5000ms)+ `send_timeout_close` を設定し、
   送信タイムアウト時は abortive close で接続を畳む(#103)
+- 受信メッセージは source worker が最大 32 件 / 4 MiB / 2 ms にまとめて 1 トランザクションで
+  永続化する(#109)。Stop / ManagerDown / shutdown 時は未 flush の pending を永続化せず
+  破棄し、shutdown 時は `nats_message_dropped` を記録する。NATS には ACK/再配信がないため、
+  停止時に最大 2 ms 分の pending が失われ得る
 - broker 障害や NATS worker の kill は HTTP Ingress / Dispatcher / Storage を止めない。
   NatsManager が worker を再起動し、`/health`・`/ready`・`/metrics` と HTTP POST は
   通常どおり応答する。NATS 接続状態は `/ready` には含めない(readiness は受付・DB のみ)
+- NATS destination は接続 identity(`broker` / credentials のハッシュ key)ごとの永続
+  session で配送する(#107)。最大 256 pending を多重化し、500ms〜5000ms の capped
+  backoff で再接続する。認証・権限エラーや server `max_payload` 超過は permanent、
+  それ以外の `-ERR`・timeout・切断は retryable。session は DestinationManager 配下で
+  管理され、詳細は [delivery.md](./delivery.md#永続接続-session-の管理-107) を参照
 - SIGHUP hot reload で NATS source を追加・削除・broker/subject/credentials 変更すると、
-  NatsManager が 200ms 間隔の照合で worker を停止/再起動する。NATS destination の変更は
-  次の dispatch 試行から適用される。broker に到達できない状態でも reload は成功し、
-  再接続は worker が継続する
+  NatsManager が 200ms 間隔の照合で worker を停止/再起動する。NATS destination は
+  subject / timeout 変更では再接続せず、broker / credentials 変更では新しい session を
+  起動して旧 session を retire する(受付済み in-flight は deadline まで完了、新規は
+  retryable)。broker に到達できない状態でも reload は成功し、再接続は session / worker が
+  継続する
 - SIGTERM / SIGINT では shutdown フラグを立てて新規 NATS メッセージを受理せず、manager
-  が worker に停止を通知して接続を閉じる。猶予超過時はプロセス終了とともに切断される
+  が worker に停止を通知して接続を閉じる。destination session は drain 完了後の post-drain
+  hook で残り猶予内に閉じる。猶予超過時はプロセス終了とともに切断される
 - 観測: `nats_worker_*` / `nats_connecting` / `nats_connected` / `nats_disconnected` /
   `nats_reconnecting` / `nats_error` / `nats_message_rejected` / `nats_message_dropped` /
-  `nats_publish_failed` ログと、共通の `events_received_total` /
+  `nats_publish_failed` / `destination_session_started` / `destination_session_stopped` /
+  `destination_session_exited` / `destination_session_restarting` /
+  `destination_session_start_failed` ログと、共通の `events_received_total` /
   `events_rejected_total` / Delivery メトリクスを使う
 - Core NATS に対応し、JetStream は使用しない。broker 側の永続化・Ack・consumer group・
   offset 管理はなく、配送保証は Vectum の SQLite 永続化 + 再試行による at-least-once
@@ -264,9 +349,10 @@ LB や orchestrator は `/ready` を drain・再起動判定に使い、`/health
 `examples/mqtt.toml`、スキーマは [configuration.md](./configuration.md)、配送意味論は
 [delivery.md](./delivery.md) を参照。
 
-- 対象は MQTT 3.1.1 の QoS 0/1 と `mqtt://` / `mqtts://`。MQTT 5、QoS 2、persistent
-  session、Will は使わない。QoS 2 は設定エラー、購読後に QoS 2 / 予約 QoS 3 PUBLISH を
-  受けた場合はプロトコルエラーとして切断・再接続する
+- 対象は MQTT 3.1.1 の QoS 0/1 と `mqtt://` / `mqtts://`。MQTT 5、QoS 2、Will、
+  MQTT プロトコルとしての persistent session (clean session=false) は使わない(Vectum
+  側の宛先永続接続 session はこれと別物)。QoS 2 は設定エラー、購読後に QoS 2 / 予約
+  QoS 3 PUBLISH を受けた場合はプロトコルエラーとして切断・再接続する
 - 認証は `username` + `password` / `password_env` を環境変数から渡す。broker URL に
   credentials を埋め込む設定は拒否される。秘密値はログ・エラー・`last_error` に出力されない
 - MQTT source は broker 障害・切断時に capped backoff (500ms〜5000ms) で自動再接続し、
@@ -285,34 +371,51 @@ LB や orchestrator は `/ready` を drain・再起動判定に使い、`/health
   停止中は outstanding PINGREQ のタイムアウトを抑止し、必要な PINGREQ は送り続ける
 - ソース接続の TCP/TLS には `send_timeout`(既定 5000ms)+ `send_timeout_close` を設定し、
   送信タイムアウト時は abortive close で接続を畳む(#103)
+- 受信メッセージは source worker が最大 32 件 / 4 MiB / 2 ms にまとめて 1 トランザクションで
+  永続化する(#109)。Stop / ManagerDown / shutdown 時は未 flush の pending を永続化せず
+  破棄し、shutdown 時は `mqtt_message_dropped` を記録する(QoS 1 は ACK しないので broker
+  が再配信する)
 - broker 障害や MQTT worker の kill は HTTP Ingress / Dispatcher / Storage / NATS Adapter を
   止めない。MqttManager が worker を再起動し、`/health`・`/ready`・`/metrics` と HTTP POST は
   通常どおり応答する。MQTT 接続状態は `/ready` には含めない(readiness は受付・DB のみ)
+- MQTT destination は接続 identity(`broker` / credentials / client_id / keepalive のハッシュ
+  key)ごとの永続 session で配送する(#107)。最大 256 pending を多重化し、500ms〜5000ms の
+  capped backoff で再接続する。client_id 未指定時は session ごとに 1 回 `vectum-dst-*` を
+  生成して再接続でも維持する。QoS 1 は PUBACK、QoS 0 は PINGREQ/PINGRESP を確認し、
+  `CONNACK` の認証・権限エラー(4/5)は permanent、その他は retryable。session は
+  DestinationManager 配下で管理され、詳細は [delivery.md](./delivery.md#永続接続-session-の管理-107)
+  を参照
 - SIGHUP hot reload で MQTT source を追加・削除・broker/topic/qos/credentials 変更すると、
-  MqttManager が 200ms 間隔の照合で worker を停止/再起動する。MQTT destination の変更は
-  次の dispatch 試行から適用される。broker に到達できない状態でも reload は成功し、
-  再接続は worker が継続する
+  MqttManager が 200ms 間隔の照合で worker を停止/再起動する。MQTT destination は
+  topic / qos / retain / timeout 変更では再接続せず、broker / credentials / client_id /
+  keepalive 変更では新しい session を起動して旧 session を retire する(受付済み in-flight は
+  deadline まで完了、新規は retryable)。broker に到達できない状態でも reload は成功し、
+  再接続は session / worker が継続する
 - SIGTERM / SIGINT では shutdown フラグを立てて新規 MQTT メッセージを受理せず
-  (QoS 1 は ack しない)、manager が worker に停止を通知して接続を閉じる。猶予超過時は
-  プロセス終了とともに切断される
+  (QoS 1 は ack しない)、manager が worker に停止を通知して接続を閉じる。destination
+  session は drain 完了後の post-drain hook で残り猶予内に閉じる。猶予超過時はプロセス
+  終了とともに切断される
 - QoS 1 source メッセージの PUBACK は永続化成功、または invalid JSON / missing type /
-  no route / transform 失敗 / oversize の恒久的な拒否の確定後に返す。shutdown 破棄、
-  storage 障害、panic 時は ack しない。QoS 0 は ack しない
+  no route / transform 失敗 / oversize の恒久的な拒否の確定後に返す。batch では
+  正規化拒否は即時 ACK、commit 成功項目は commit 後に ACK、制約エラーで隔離された一部
+  失敗は成功項目のみ ACK(失敗項目は再配信)、外側 storage 障害・panic・shutdown 時は
+  ACK しない。QoS 0 は ack しない
 - payload 上限は `[server].max_body_bytes`。上限超過の PUBLISH は payload をバッファせず
   読み捨てて拒否し、adapter は生き続ける。上限を超える remaining length の非 PUBLISH
   フレームはプロトコルエラーとして切断・再接続する
-- Destination は 1 試行ごとに接続し、QoS 1 は PUBACK、QoS 0 は PINGREQ/PINGRESP を確認して
-  切断する。connect / timeout / protocol error は retry、CONNACK の認証・権限エラー
-  (return code 4/5) は即 dead-letter。`retain` は PUBLISH フラグへ反映するが、retained
-  message の保存・配信・削除は broker の仕様に従う
+- `retain` は PUBLISH フラグへ反映するが、retained message の保存・配信・削除は broker の
+  仕様に従う
 - MQTT 3.1.1 の clean session で接続するため、切断中のメッセージを broker が保持することは
   前提にしない。Vectum の配信保証は SQLite 永続化 + 再試行による at-least-once で、
   QoS 1 の timeout / retry による重複は Consumer が Envelope ID で冪等処理する。
   QoS 0 destination は broker 層で at-most-once。broker 側の永続化は前提にしない
 - 観測: `mqtt_worker_*` / `mqtt_connected` / `mqtt_disconnected` / `mqtt_reconnecting` /
-  `mqtt_error` / `mqtt_message_rejected` / `mqtt_message_dropped` / `mqtt_publish_failed`
-  ログと、共通の `events_received_total` / `events_rejected_total` / Delivery メトリクスを
-  使う。再接続待ちは最大 5 秒の backoff のため、障害中もログは最大でも約 5 秒間隔に抑えられる
+  `mqtt_error` / `mqtt_message_rejected` / `mqtt_message_dropped` / `mqtt_publish_failed` /
+  `destination_session_started` / `destination_session_stopped` /
+  `destination_session_exited` / `destination_session_restarting` /
+  `destination_session_start_failed` ログと、共通の `events_received_total` /
+  `events_rejected_total` / Delivery メトリクスを使う。再接続待ちは最大 5 秒の backoff のため、
+  障害中もログは最大でも約 5 秒間隔に抑えられる
 - `mqtts://` はシステム CA での `verify_peer` + ホスト名検証を行う。テスト用 TLS 終端
   プロキシとテスト CA の一時注入により、信頼できない証明書拒否・trusted CA 正常系・
   ホスト名不一致拒否を自動テストで検証している(外部 broker 不要、本番検証設定は変更なし)
@@ -331,5 +434,5 @@ LB や orchestrator は `/ready` を drain・再起動判定に使い、`/health
 
 NATS Adapter は Core NATS の pub/sub を接続するだけで、JetStream の永続化・Ack・
 consumer group・offset 管理・範囲 replay は提供しない。MQTT Adapter も MQTT 3.1.1 の
-pub/sub を接続するだけで、Broker の代替や retained message 管理、persistent session、
-QoS 2 は提供しない。
+pub/sub を接続するだけで、Broker の代替や retained message 管理、MQTT プロトコルとしての
+persistent session (clean session=false)、QoS 2 は提供しない。

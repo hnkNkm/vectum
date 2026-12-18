@@ -23,6 +23,11 @@
 - Configuration Hot Reload(SIGHUP、#40)
 - NATS Source / Destination Adapter(Core NATS、#34)
 - MQTT Source / Destination Adapter(MQTT 3.1.1 QoS 0/1、#33)
+- 永続 NATS / MQTT destination 接続セッション(接続 identity ごとの多重化、再接続、retire、hot reload/shutdown 連携、#107)
+- Event Envelope snapshot の永続化と配送時再利用(`events.envelope`、#108)
+- 手動 `vectum prune` の 500 行バッチ化と宛先別 reaper 閾値(#106)
+- accept / source batching group commit(HTTP Storage actor coalescing、NATS / MQTT source batch、#109)
+- ログレベル設定と非同期ロギング(`[log]`、bounded queue、logger worker、#110)
 - Metrics
 
 充足の細部は [spec-compliance.md](./spec-compliance.md)。
@@ -30,7 +35,7 @@
 ## v0.2 候補
 
 - より詳しい CLI 参照
-- MQTT Adapter の拡張候補(MQTT 5 / QoS 2 / persistent session / Will)は未実装
+- MQTT Adapter の拡張候補(MQTT 5 / QoS 2 / MQTT プロトコルとしての persistent session (clean session=false) / Will)は未実装
 
 ## v0.3 候補
 
@@ -55,15 +60,15 @@
 
 ## NATS Adapter (#34)
 
-Core NATS Source / Destination Adapter を #34 で実装済み。NATS Server の代替ではなく、外部 NATS と Event Core を接続する Adapter。認証は token / user+password を環境変数参照で設定でき、TLS (`tls://`) はシステム CA で検証する(テスト用 TLS 終端プロキシ + テスト CA 一時注入による検証テストあり)。source は再接続・再購読・capped backoff、設定 hot reload による worker の再構成、RootSupervisor からの障害隔離に対応する。destination は 1 試行ごとに connect → CONNECT → PUB → PING/PONG 確認で配送し、retry / dead-letter は既存ポリシーを使う。
+Core NATS Source / Destination Adapter を #34 で実装済み。NATS Server の代替ではなく、外部 NATS と Event Core を接続する Adapter。認証は token / user+password を環境変数参照で設定でき、TLS (`tls://`) はシステム CA で検証する(テスト用 TLS 終端プロキシ + テスト CA 一時注入による検証テストあり)。source は再接続・再購読・capped backoff、source batch 永続化(#109)、設定 hot reload による worker の再構成、RootSupervisor からの障害隔離に対応する。destination は接続 identity ごとの永続 session(#107)で多重化し、PUB+PING FIFO barrier、keepalive、500..5000ms capped backoff、retry / dead-letter は既存ポリシーを使う。one-shot API はテスト・互換用に残る。
 
 対象は Core NATS のみで、JetStream(永続化 / Ack / consumer group)、NATS cluster failover、stream 範囲 replay は対象外。耐久性が必要な場合は外部 NATS 側の JetStream や別 Broker を組み合わせる。詳細は [configuration.md](./configuration.md) / [delivery.md](./delivery.md) / [ingress.md](./ingress.md) / [decisions.md](./decisions.md)。
 
 ## MQTT Adapter (#33)
 
-MQTT 3.1.1 Source / Destination Adapter を #33 で実装済み。Vectum 自体は MQTT Broker を実装せず、Mosquitto / EMQX 等の外部 Broker へ接続する Adapter。Source は topic filter (`+` / 最終 `#`) を購読し、JSON payload を HTTP / NATS と同じ Event Core へ正規化する。metadata に `mqtt.topic` / `mqtt.qos` / `mqtt.retain` を記録し、QoS 0/1、再接続・再購読、keepalive、設定 hot reload による worker 再構成、RootSupervisor からの障害隔離に対応する。Destination は 1 試行ごとに connect → CONNECT/CONNACK → PUBLISH → QoS 1 は PUBACK、QoS 0 は PINGREQ/PINGRESP 確認で配送し、`retain` を反映する。認証は `username` + `password` / `password_env`、`mqtt://` と `mqtts://`(システム CA 検証)に対応する。
+MQTT 3.1.1 Source / Destination Adapter を #33 で実装済み。Vectum 自体は MQTT Broker を実装せず、Mosquitto / EMQX 等の外部 Broker へ接続する Adapter。Source は topic filter (`+` / 最終 `#`) を購読し、JSON payload を HTTP / NATS と同じ Event Core へ正規化する。metadata に `mqtt.topic` / `mqtt.qos` / `mqtt.retain` を記録し、QoS 0/1、再接続・再購読、keepalive、source batch 永続化(#109)、設定 hot reload による worker 再構成、RootSupervisor からの障害隔離に対応する。Destination は接続 identity ごとの永続 session(#107)で多重化し、clean session、QoS 1 は一意 packet id/PUBACK、QoS 0 は PINGREQ/PINGRESP barrier、keepalive、500..5000ms capped backoff、`retain` を反映する。one-shot API はテスト・互換用に残る。認証は `username` + `password` / `password_env`、`mqtt://` と `mqtts://`(システム CA 検証)に対応する。
 
-対象は MQTT 3.1.1 の QoS 0/1 のみで、MQTT 5、QoS 2、persistent session、Will、Broker 側の永続化・Ack 保証は対象外。`mqtts://` はシステム CA 検証で、テスト用 TLS 終端プロキシとテスト CA 一時注入により信頼できない証明書拒否・trusted CA 正常系・ホスト名不一致拒否を自動テストしている(本番検証設定は変更なし)。耐久性が必要な場合は外部 Broker の永続化機能等を併用する。詳細は [configuration.md](./configuration.md) / [delivery.md](./delivery.md) / [ingress.md](./ingress.md) / [decisions.md](./decisions.md)。
+対象は MQTT 3.1.1 の QoS 0/1 のみで、MQTT 5、QoS 2、MQTT プロトコルとしての persistent session (clean session=false)、Will、Broker 側の永続化・Ack 保証は対象外(Vectum 側の宛先永続接続 session は #107 で実装済み)。`mqtts://` はシステム CA 検証で、テスト用 TLS 終端プロキシとテスト CA 一時注入により信頼できない証明書拒否・trusted CA 正常系・ホスト名不一致拒否を自動テストしている(本番検証設定は変更なし)。耐久性が必要な場合は外部 Broker の永続化機能等を併用する。詳細は [configuration.md](./configuration.md) / [delivery.md](./delivery.md) / [ingress.md](./ingress.md) / [decisions.md](./decisions.md)。
 
 ## その他の将来候補（未実装）
 
@@ -79,4 +84,4 @@ MQTT 3.1.1 Source / Destination Adapter を #33 で実装済み。Vectum 自体�
 - クラスタ
 - exactly-once
 - NATS JetStream
-- MQTT 5 / QoS 2 / persistent session / Will
+- MQTT 5 / QoS 2 / MQTT プロトコルとしての persistent session (clean session=false) / Will

@@ -34,7 +34,7 @@ Authorization: Bearer <token>
 
 HMAC と Bearer は併用できる。両方設定した Source は**両方の検証に合格しないと受理しない（AND）**。Destination は両方設定していれば署名ヘッダと Authorization の両方を送る（`hmac_header` が Authorization の場合は設定エラー）。
 
-token は構造化ログ・Event Metadata・エラー文言・`last_error` に一切載せない。受信 Metadata は `Authorization` ヘッダを設定の有無にかかわらず常に除外する。
+token は構造化ログ・Event Metadata・エラー文言・`last_error` に一切載せない。受信 Metadata は `Authorization` ヘッダを設定の有無にかかわらず常に除外する。非同期ログ(#110)も同じフィールドを出力し、`log_dropped` は件数のみ、`destination_session_*` はハッシュ key のみを含む。ログ設定・キューの変更で secret が追加されることはない。
 
 ## TLS
 
@@ -73,6 +73,18 @@ NATS / MQTT の TCP / TLS 接続は `{send_timeout, ...}` と `{send_timeout_clo
 限り、`linger {true, 0}` + 短い `send_timeout` で abortive close して未送信バッファ待ちによる
 close ハングを避ける(成功時の close は従来どおり graceful)。Source 接続の既定送信タイムアウトは 5000ms。
 
+NATS / MQTT Destination は production では接続 identity ごとの永続 session で配送する(#107)。
+identity key は `protocol + broker URL + credentials`(+ MQTT の client_id 指定有無/値と keepalive)を
+SHA-256 でハッシュ化した不透明値で、`persistent_term` の session map の key や
+`destination_session_*` ログの `key` フィールドに使う。credentials の生値は key・ログ・診断へ
+出力しない。session は同じ identity の複数 request を多重化し(最大 256 pending)、
+`subject` / `topic` / QoS / retain / timeout は per-request として key に含めない。
+`destination_session_started` / `destination_session_stopped` / `destination_session_exited` /
+`destination_session_restarting` / `destination_session_start_failed` は `protocol` / `broker` /
+`key` と理由・失敗回数・delay のみを記録する。publish 失敗ログ(`nats_publish_failed` /
+`mqtt_publish_failed`)の名前・フィールド・文言は従来どおりで credentials を含まない。
+TLS 検証(`verify_peer` + システム CA + ホスト名検証)は session の再接続でも同じ設定を使う。
+
 ## NATS 認証情報 (#34)
 
 NATS Adapter の認証は `token` / `token_env`、または `username` + `password` /
@@ -85,7 +97,9 @@ Bearer は使えない(設定エラー)。NATS Destination にも HMAC / Bearer 
 NATS Source の受信 payload 上限は `[server].max_body_bytes` と server の `max_payload`
 の小さい方。超過メッセージは payload を読み捨てて拒否し(`413`)、接続は維持する。
 NATS 接続プロセスは server の `max_payload` と `max_body_bytes` を超える `MSG` を
-バッファせず破棄する。
+バッファせず破棄する。NATS Destination の永続 session では、認証・権限違反の `-ERR` を受け取ると
+failed_permanent 状態になり、設定/key の変更または session 再作成まで新規 request を permanent
+として拒否する(`max_payload` 超過は従来どおり permanent)。
 
 ## MQTT 認証情報 (#33)
 
@@ -99,9 +113,14 @@ MQTT `CONNECT` の username/password にのみ載せる。Source 側で HTTP の
 MQTT Source の受信 payload 上限は `[server].max_body_bytes`。接続プロセスは上限を超える
 PUBLISH フレームの payload をバッファせず読み捨てて拒否し(`413`)、接続は維持する。
 QoS 1 の PUBACK は永続化成功または恒久的な拒否の確定後にのみ返し、shutdown / storage
-障害 / panic 時は返さない。受信した QoS 2 / 予約 QoS 3 の PUBLISH はプロトコルエラーとして
+障害 / panic 時は返さない。batch 永続化では正規化拒否は即時 ACK、commit 成功項目は
+commit 後に ACK、制約隔離された一部失敗は成功項目のみ ACK、外側障害・panic・shutdown は
+ACK しない(#109)。受信した QoS 2 / 予約 QoS 3 の PUBLISH はプロトコルエラーとして
 切断する。上限を超える remaining length の非 PUBLISH フレームも `protocol: frame too large`
-として拒否・再接続する。
+として拒否・再接続する。MQTT Destination の永続 session では CONNACK 4/5(認証・権限)を
+受けると failed_permanent 状態になり、設定/key の変更または session 再作成まで新規 request
+を permanent として拒否する。client_id 未指定時は session ごとに 1 回 `vectum-dst-*` を生成し、
+再接続でも同じ ID を使う。
 
 ## Payload 上限
 

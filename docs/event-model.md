@@ -54,10 +54,20 @@ Route ごとに宣言的な変換を設定できる。任意コードやスク�
 - **対象**: Event `data`(JSON Object)の field 操作と、Envelope `type` の差し替え
 - **対象外**: Envelope `id` / `source` / `time` / `metadata` は変更しない。Metadata は受信ヘッダ由来の値をそのまま保持する
 - **タイミング**: 受理時(および `vectum events replay` 時)に Routing Core の純関数として適用する。Transport Adapter には依存しない。ルートのフィルタ評価は変換前の Event に対して行う
-- **保持**: SQLite の `events` には元の Event をそのまま保存し、変換後の送信 Envelope JSON は Delivery ごとに `deliveries.payload` へ snapshot として保存する。`deliveries.payload` が NULL の Delivery は元 Event から Envelope を組み立てる(変換なし / 変換結果が元 Envelope と同一 / 旧行)
+- **保持**: SQLite の `events` には元の Event をそのまま保存し、変換後の送信 Envelope JSON は Delivery ごとに `deliveries.payload` へ snapshot として保存する。`deliveries.payload` が NULL の Delivery は、新規 Event では保存済み `events.envelope` をそのまま使い、legacy 行(`events.envelope IS NULL`)では元 Event から Envelope を組み立てる(変換なし / 変換結果が元 Envelope と同一 / 旧行)
 - **操作順**: `select` → `drop` → `rename` → `map` → `set` → `type`。詳細は [routing.md](./routing.md#event-transformation-35)
 - **path**: object の dotted path(空でない segment を `.` で連結)。配列添字は扱わない。`data` が object でない場合、field 操作を設定していると変換失敗になる(`type` のみの変換は配列などでも適用可能)
 - **欠損と null**: 参照元 path が存在しない `rename` / `map` は何も書かずにスキップする。値が `Null` の場合は存在する値として移動・コピーする
 - **衝突と型**: `rename` / `map` の書き込み先が既に存在する場合は上書きせず衝突エラー。書き込み先の途中が object でない場合もエラー。`set` は既存値を上書きする
 - **失敗時**: 設定検証で検出できる不正(未知キー・不正 path・競合・型不正)は起動時 / `validate` で失敗する。実行時の変換失敗や同一 destination への異なる変換結果の衝突は、Event を永続化する前に `422` で拒否し、`event_rejected` ログと `events_rejected_total` で観測できる。変換失敗は dead letter や retry にはしない
 - **replay**: `events replay` は現行ルートの変換を再評価し、新しい Event と変換後 payload の Delivery を作る。変換失敗・destination 衝突時は何も書き込まずエラー終了する
+
+
+## Envelope Snapshot の永続化 (#108)
+
+- `events` に nullable な `envelope` 列を追加する。起動時の migrate が `ensure_event_envelope_column` で既存 DB へ冪等に `ALTER TABLE events ADD COLUMN envelope text` を実行する。既存行は NULL のままバックフィルしない。
+- 新規受理(HTTP / NATS / MQTT / replay)では Event ごとに 1 回だけ Envelope JSON を生成し、`events.envelope` に保存する。Delivery ごとには保存しない。
+- `storage.get_event_body` / `call_get_event_body` は配送用の Envelope 本文を返す。`envelope` が non-null なら保存済み文字列をそのまま返し、payload/metadata を parse しない。legacy 行(`envelope IS NULL`)は従来どおり `get_event` + Envelope 再構成を使い、payload/metadata 破損時は `EventCorrupt(detail)` を返す。行欠損は `EventNotFound`、SQLite/actor 障害は `EventUnavailable`。
+- `deliveries.payload` がある配送は自己完結した snapshot を使うため、Event row の読み出し・解析を一切行わず、Event row が欠損・破損していても配送できる。`deliveries.payload` が NULL の配送は `get_event_body` を使う。
+- 新規 row では保存済み Envelope snapshot が配送の正となる。payload/metadata 列が後から破損しても保存済み Envelope で配送を継続する。保存済み Envelope が非 JSON の場合はその文字列をそのまま送り、列の型として decode できない場合は `EventUnavailable` として retry 対象にする(成功扱いにしない)。
+- ディスク使用量は Event ごとに約 1 つの Envelope JSON 分増える(1KB Event のベンチマークで DB サイズ約 2.1x、accept 中央値 +6.5%、dispatch は約 2.3x 高速)。

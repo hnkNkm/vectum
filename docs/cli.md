@@ -156,7 +156,7 @@ d-4	evt-3	audit	retry_scheduled	3	1770000100000	1770000090000	1770000000000	1770
 - `events list` / `events show` が表示するのは SQLite に保存された元 Event(変換前の `data` / `type`)。変換後の payload は `deliveries.payload` に保存されるが、既存の読み取り専用 CLI の出力列・挙動は変えない
 - `events replay` は現行 `[routes.transform]` も再評価し、新しい Delivery の payload snapshot を作る。変換失敗・destination 衝突時は何も書き込まず exit 1
 - `deliveries show` / `dead` 系 / `prune` の出力形式は従来どおり。`dead retry` は保存済み payload snapshot をそのまま再送する
-- read-only コマンドは `deliveries.payload` 列を SELECT しないため、payload 列追加前の DB でも migrate せず参照できる
+- read-only コマンドは `deliveries.payload` 列と `events.envelope` 列を SELECT しないため、payload / envelope 列追加前の DB でも migrate せず参照できる
 
 ## events replay (#32)
 
@@ -208,9 +208,14 @@ DELETE も write lock も取らない(#101)。そのためサーバー稼働中�
 基づき、protected status(`pending` / `delivering` / `retry_scheduled`)や
 `events_days = 0` の扱いを含め live prune と同じ判定になるが、並行書き込み中は
 実行時点が異なるため live prune の結果とずれ得る。`pending` / `delivering` /
-`retry_scheduled` は決して削除しない。live 削除は 1 トランザクションで
-「Delivery → 孤児になった Event」の順に実行される(自動 prune は
-dispatcher が有界バッチに分割して実行する)。
+`retry_scheduled` は決して削除しない。live 削除は自動 prune と同じ 500 行の
+有界バッチ(`storage.prune_batch_size`)を `more == false` までループし、各バッチで
+「Delivery → 孤児になった Event」の順に独立したトランザクションで実行する(#106)。
+成功時の出力形式と件数は従来どおり。途中で storage エラーが発生した場合は、
+先行バッチでコミット済みの削除が残り、exit 1 とともに
+`failed to prune (partially deleted X deliveries and Y events): ...`
+(X は成功・dead_letter Delivery の合計、Y は Event)を表示する。冪等なので
+再実行で残りを削除できる。
 
 HMAC secret は不要。`[storage] path` と `[retention]` だけを読み、
 sources / destinations の検証エラーがあっても実行できる。

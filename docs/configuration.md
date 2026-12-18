@@ -46,11 +46,16 @@
   成功し、worker が capped backoff で再接続を続ける。
 - `[[destinations]]` 全体(HTTP の URL、NATS の broker / subject、MQTT の broker /
   topic / qos / retain / client_id / keepalive、`timeout_ms`、credentials、
-  HMAC / Bearer)。
+  HMAC / Bearer)。NATS / MQTT Destination の永続 session は DestinationManager が
+  200ms 間隔で照合し、subject / topic / QoS / retain / timeout の変更は再接続せず
+  次の request から反映する。broker / auth / MQTT client_id / keepalive の変更は
+  新しい session を起動して旧 session を retire する(#107)。
 - `[[routes]]` 全体(filters / condition / `[routes.transform]` を含む)。
 - `[delivery]` 全体(`max_attempts` / backoff / `timeout_ms` / `jitter` /
   `concurrency`)。
 - `[retention]` 全体。
+- `[log]` 全体(`level` / `async` / `queue_limit`)。publish 後に適用してから
+  `config_reloaded` を記録し、失敗・immutable 拒否時は旧 log 設定を維持する(#110)。
 - `[server].max_body_bytes`。
 - 未知キーの warning(再計算される)。
 
@@ -75,7 +80,10 @@
   qos・retain / `timeout_ms` / credentials / HMAC / Bearer)は、reload 後の tick で
   新たに dispatch される試行から適用する。reload 時点で実行中の worker はその試行では
   同じ snapshot のまま完了する。NATS / MQTT destination も既存の pending/retry
-  Delivery の payload snapshot は維持し、新しい接続先へ再送する。
+  Delivery の payload snapshot は維持し、新しい接続先へ再送する。永続 session は
+  接続 identity 単位で管理されるため、broker / credentials / client_id / keepalive が
+  変わると新 session へ切り替わり、旧 session は in-flight の完了を deadline まで
+  待って retire される(新規 request は retryable)。
 - Destination を削除しても、それを参照する既存 Delivery は消えない。
   dispatcher は既存の内部エラーと同じく `unknown destination <name>` として
   retry ポリシー(`max_attempts` / backoff / jitter)を適用し、上限到達で
@@ -84,8 +92,10 @@
   `concurrency` は reload 後の空き枠計算に反映される(実行中 worker は完了を待つ)。
 - `[retention]` の変更は次の prune schedule から適用する。実行中の prune は
   開始時の retention 設定を使う。
-- reaper の stale 判定閾値(timeout 最大値 ×2)は次の reaper チェックから
-  新しい Destination 設定を反映する。
+- reaper の stale 判定閾値は宛先ごとの `max(実効 timeout ×2, 10 秒)` で、次の
+  reaper チェックから新しい Destination 設定を反映する。削除済み・未知の宛先は
+  `stale_after_ms(config)`(現行 Destination の実効 timeout 最大値×2、最低 10 秒)を
+  フォールバックに使う(#106)。
 - `vectum events replay` は別プロセスで毎回設定ファイルを読むため、その時点の
   route / transform を使う(サーバーの live snapshot とは独立)。
 - SIGHUP は supervised reloader で直列化される。shutdown 開始後の SIGHUP は無視される。
@@ -105,6 +115,9 @@
 | `[delivery]` | `jitter` | `true` | equal jitter の有効化 |
 | `[delivery]` | `concurrency` | `8` | 同時実行する配送ワーカー数の上限 |
 | `[retention]` | `succeeded_days` / `dead_letter_days` / `events_days` | `0` | 保持日数(0 は無期限保持) |
+| `[log]` | `level` | `"info"` | ログレベル(`debug` / `info` / `warn` / `error`、小文字完全一致) |
+| `[log]` | `async` | `false` | `true` で有界キュー + supervised logger worker による非同期出力 |
+| `[log]` | `queue_limit` | `1024` | 非同期キューの上限(1〜65536) |
 
 `delivery` の timeout / retry / concurrency は正の整数、`jitter` は bool で、
 `initial_backoff_ms <= max_backoff_ms` を満たす必要がある。
@@ -113,7 +126,7 @@
 `X-Vectum-Signature`。Destination の `timeout_ms` は省略時 `[delivery].timeout_ms`。
 NATS / MQTT の既定値は各 Adapter の節を参照。
 
-HTTP Destination は inets httpc の既定プロファイルで keep-alive を有効化する(#101)。初回のみ `{ipfamily, inet6fb4}` と `{max_sessions, 16}` を設定し、per-request の `socket_opts` は渡さない。サーバが `Connection: close` を返す場合はリクエストごとに新規接続になる。NATS / MQTT Source のバックプレッシャー watermark(high=128 / low=64)は固定値で設定キーではない。TCP/TLS の送信タイムアウトは Source 接続が既定 5000ms、Destination は `timeout_ms` の残り予算で制御される(#103)。
+HTTP Destination は inets httpc の既定プロファイルで keep-alive を有効化する(#101)。初回のみ `{ipfamily, inet6fb4}` と `{max_sessions, 16}` を設定し、per-request の `socket_opts` は渡さない。サーバが `Connection: close` を返す場合はリクエストごとに新規接続になる。NATS / MQTT Source のバックプレッシャー watermark(high=128 / low=64)は固定値で設定キーではない。TCP/TLS の送信タイムアウトは Source 接続が既定 5000ms、Destination は `timeout_ms` の残り予算で制御される(#103)。Source batching(最大 32 件 / 4 MiB / 2 ms)、HTTP Storage actor coalescing(最大 32 件)、NATS / MQTT 永続 session の最大 pending 256・再接続 backoff 500ms〜5000ms・retire grace 上限 30 秒も固定値で設定キーはない(#107,#109)。
 
 ## 全体例
 
@@ -198,7 +211,28 @@ filters = [
 group ノードは `op`(`all` / `any`)と `filters`(leaf または group の配列)を持つ。
 構文・制約(ネスト最大 4 段、空 group 禁止など)の詳細は [routing.md](./routing.md)。
 
-ログは常に構造化 JSON を標準出力へ出す。`[log]` セクションは未実装(指定すると未知キー warning になる)。
+## ログ (#110)
+
+```toml
+[log]
+level = "info"      # debug | info | warn | error(既定 info)
+async = false       # 既定 false(同期出力)
+queue_limit = 1024  # 1..65536(既定 1024)
+```
+
+ログは構造化 JSON 1 行を標準出力へ出す。`[log]` は省略可能で、既定は同期・`info`・
+`queue_limit = 1024`。`level` は `debug` / `info` / `warn` / `error` の小文字完全一致のみ
+(`DEBUG` などは設定エラー)。レベルフィルタは呼び出し側で時刻取得・JSON 生成より前に
+適用する。同期モードの出力形式・キー順・時刻は従来どおり。
+
+`async = true` では supervised logger worker へ送り、atomics の予約で `queue_limit` を
+厳守する。満杯時はブロックせず drop-new とし、ドロップ件数は次のレコードまたは flush 時に
+`log_dropped`(warn、`count`)として出力する。logger が未登録・死亡中の間は同期出力へ
+フォールバックする。logger のクラッシュ時は旧メールボックス内のレコードが失われ、新
+worker 起動時にキュー/ドロップカウンタがリセットされる。shutdown は `shutdown_complete`
+の後、残り猶予の範囲(`min(remaining_ms, 2000)`)で flush する。`[log]` は hot reload
+可能で、部分ローダー(`load_replay` / `load_retention` / `load_storage_path`)は解釈しない。
+詳細は [observability.md](./observability.md)。
 
 ## Event Transformation (`[routes.transform]`)
 
@@ -283,8 +317,8 @@ password_env = "NATS_PASSWORD"
 | `type` | `"nats"` |
 | `broker` | Source と同じ URL 規則 |
 | `subject` | publish 先。**concrete subject のみ**(`*` / `>` 禁止)。空 token・空白/制御文字も不可 |
-| `timeout_ms` | 任意。publish の接続〜PING/PONG 確認までのタイムアウト。未指定は `[delivery].timeout_ms` |
-| credentials | Source と同じ `token` / `token_env` / `username` + `password` / `password_env` 規則 |
+| `timeout_ms` | 任意。production の永続 session では各 publish の deadline(PONG 確認まで)。未指定は `[delivery].timeout_ms` |
+| credentials | Source と同じ `token` / `token_env` / `username` + `password` / `password_env` 規則。接続 identity の SHA-256 key に含まれ、値自体は key・ログに出ない(#107) |
 
 NATS destination では HTTP 専用の `url` / `hmac_*` / `auth_bearer*` は設定エラーになる
 (NATS へ HMAC / Bearer は付与しない。認証は NATS の CONNECT で行う)。TLS (`tls://`) は
@@ -294,7 +328,8 @@ NATS destination では HTTP 専用の `url` / `hmac_*` / `auth_bearer*` は設�
 
 MQTT Adapter は **MQTT 3.1.1** の QoS 0/1 を対象とし、外部 Broker (Mosquitto / EMQX 等)
 へ接続する Adapter であり、Vectum 自体は Broker を実装しない。MQTT 5、QoS 2、
-persistent session、Will は対象外。例は `examples/mqtt.toml`。
+MQTT プロトコルとしての persistent session (clean session=false)、Will は対象外
+(Vectum 側の宛先永続接続 session は #107 で実装済み)。例は `examples/mqtt.toml`。
 
 ### MQTT Source
 
@@ -352,9 +387,9 @@ password_env = "MQTT_PASSWORD"
 | `topic` | publish 先。**concrete topic のみ**(`+` / `#` 禁止)。空・control/whitespace・混在 wildcard は不可。最大 65535 bytes |
 | `qos` | 任意。`0`(既定)または `1`。`2` は設定エラー |
 | `retain` | 任意 bool(既定 `false`)。PUBLISH の retain フラグへ反映。retained message の保存・配信は Broker の挙動に従う |
-| `client_id` | 任意。未指定時は publish ごとに一意な `vectum-dst-*` を生成。clean session |
-| `keepalive` | 任意。秒 (1〜65535、既定 60)。CONNECT に設定する |
-| `timeout_ms` | 任意。接続〜PUBACK(QoS 1)/PINGRESP(QoS 0) 確認までのタイムアウト。未指定は `[delivery].timeout_ms` |
+| `client_id` | 任意。未指定時は永続 session ごとに 1 回一意な `vectum-dst-*` を生成し、再接続でも維持する。clean session(#107) |
+| `keepalive` | 任意。秒 (1〜65535、既定 60)。CONNECT と keepalive PINGREQ に使う |
+| `timeout_ms` | 任意。各 publish の deadline(PUBACK(QoS 1) / PINGRESP(QoS 0) 確認まで)。未指定は `[delivery].timeout_ms` |
 | credentials | Source と同じ `username` + `password` / `password_env` 規則 |
 
 MQTT destination では HTTP 専用の `url` / `hmac_*` / `auth_bearer*` と、NATS 専用の
@@ -416,6 +451,7 @@ auth_bearer_env = "NOTIFY_API_TOKEN"
 - NATS / MQTT credentials の併設・欠落・空値がなく、`*_env` が指す環境変数が存在すること(値はエラー・ログに出さない)
 - `server.port` が 1〜65535、`server.max_body_bytes` が 1 以上、delivery の timeout / retry / concurrency が正の値で、`initial_backoff_ms <= max_backoff_ms` であること
 - `[retention]` の値が 0 以上の整数であること(負数はエラー)
+- `[log].level` が `debug` / `info` / `warn` / `error` の小文字完全一致、`[log].async` が bool、`[log].queue_limit` が 1〜65536 の整数であること(既定は `info` / `false` / `1024`)
 - `hmac_secret` / `hmac_secret_env` の併設、空・空白のみの値、`hmac_secret_env` が指す環境変数の欠落は設定エラー（validate / run 時）
 - `hmac_header` が空・空白でないこと（Source / Destination とも）
 - `auth_bearer` / `auth_bearer_env` の併設、空・空白のみの値、`auth_bearer_env` が指す環境変数の欠落は設定エラー（`hmac_secret` と同じ規則）。値が RFC 6750 `b64token` に反する（空白・タブ・CR/LF・制御文字など）場合も設定エラー
@@ -426,7 +462,7 @@ auth_bearer_env = "NOTIFY_API_TOKEN"
 
 検証に失敗すると起動しない。SIGHUP による hot reload でも同じ検証を実行し、
 エラー時は旧設定を維持して `config_reload_failed` ログを出す。一方、未知のトップレベルセクション/キー
-(例: `[log]`, `[servr]`) や既知セクション内の未知キーは、`warning:` として
+(例: `[servr]`) や既知セクション内の未知キーは、`warning:` として
 stderr へ出力するだけで失敗させない (validate / run の続行)。
 ただし `[routes.transform]` 内の未知キーは例外で、変換の誤設定を黙って無視しないよう
 設定エラーとして扱う。
