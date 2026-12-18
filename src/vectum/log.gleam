@@ -34,6 +34,16 @@ fn record_drop() -> Nil
 @external(erlang, "vectum_log_ffi", "take_dropped")
 fn take_dropped() -> Int
 
+@external(erlang, "vectum_log_ffi", "queue_count")
+fn queue_count() -> Int
+
+@external(erlang, "vectum_log_ffi", "dropped_count")
+fn dropped_count() -> Int
+
+/// 同期書き出し/configure が旧非同期キューを待つ上限。logger が停止・
+/// suspend されていてもここで打ち切り、呼び出し側をブロックし続けない。
+const sync_drain_timeout_ms = 200
+
 @external(erlang, "vectum_log_ffi", "worker_get")
 fn worker_get() -> Result(
   #(process.Subject(log_worker.Message), process.Pid),
@@ -49,7 +59,18 @@ pub fn clear_worker() -> Nil
 
 /// `[log]` 設定を適用する。ホットリロードからも呼ばれる。
 /// 既存の予約カウンタは維持する(処理中のレコードの解放と整合させるため)。
+/// async→sync の切替時は、旧 async キューを先に排水して新規同期レコードが
+/// 追い越さないようにする(worker が停止/suspend 中なら上限時間で打ち切り、
+/// 後続の同期書き出し・flush が順序を保って排水する)。
 pub fn configure(config: LogConfig) -> Nil {
+  let #(_, was_async, _) = config_get()
+  case was_async && !config.async {
+    True -> {
+      let _ = drain_sync_backlog(sync_drain_timeout_ms)
+      Nil
+    }
+    False -> Nil
+  }
   configure_external(level_rank(config.level), config.async, config.queue_limit)
 }
 
@@ -123,20 +144,56 @@ fn emit_async(
 }
 
 fn write_sync(level: LogLevel, fields: List(#(String, String))) -> Nil {
-  log_worker.write_line(level_name(level), clock.now_rfc3339(), fields)
+  let time = clock.now_rfc3339()
+  case queue_count() > 0 {
+    False -> {
+      emit_pending_drops()
+      log_worker.write_line(level_name(level), time, fields)
+    }
+    True ->
+      case drain_sync_backlog(sync_drain_timeout_ms) {
+        True -> log_worker.write_line(level_name(level), time, fields)
+        False ->
+          case live_worker() {
+            Ok(#(subject, _pid)) ->
+              enqueue_sync_record(subject, level, time, fields)
+            Error(_) -> log_worker.write_line(level_name(level), time, fields)
+          }
+      }
+  }
+}
+
+/// Old async records are already queued in the logger worker mailbox. If the
+/// worker cannot drain within timeout_ms (e.g. suspended), enqueue the new
+/// synchronous record behind them through the same worker so it cannot
+/// overtake the backlog; flush then drains everything in FIFO order.
+fn enqueue_sync_record(
+  subject: process.Subject(log_worker.Message),
+  level: LogLevel,
+  time: String,
+  fields: List(#(String, String)),
+) -> Nil {
+  let _ = try_reserve(2_147_483_647)
+  let dropped = take_dropped()
+  process.send(
+    subject,
+    log_worker.Record(level: level_name(level), time:, fields:, dropped:),
+  )
+  Nil
 }
 
 fn write_fallback(level: LogLevel, fields: List(#(String, String))) -> Nil {
   write_sync(level, fields)
 }
 
-/// 非同期ログをフラッシュする。同期モードでは何もせず True。
-/// 非同期モードでは Flush 要求を送り、呼出プロセスがそれ以前に送った
-/// レコードの処理完了を timeout_ms まで待つ。logger 不在/死亡/タイムアウトは
-/// 未出力のドロップ集計を同期出力して False を返す(ブロックは timeout 以内)。
+/// 非同期ログをフラッシュする。非同期モードでは Flush 要求を送り、呼出
+/// プロセスがそれ以前に送ったレコードの処理完了を timeout_ms まで待つ。
+/// 同期モードでも旧非同期キューが残っていれば worker が生きている限り
+/// Flush で排水する。保留が無い/worker 不要のときは追加依存なしで True。
+/// logger 不在/死亡/タイムアウトは未出力のドロップ集計を同期出力して
+/// False を返す(非同期モードではブロックは timeout 以内)。
 pub fn flush(timeout_ms: Int) -> Bool {
   case config_get() {
-    #(_, False, _) -> True
     #(_, True, _) ->
       case worker_get() {
         Error(_) -> flush_unavailable()
@@ -145,6 +202,55 @@ pub fn flush(timeout_ms: Int) -> Bool {
             False -> flush_unavailable()
             True -> flush_worker(subject, pid, timeout_ms)
           }
+      }
+    #(_, False, _) -> flush_sync(timeout_ms)
+  }
+}
+
+fn flush_sync(timeout_ms: Int) -> Bool {
+  case queue_count() > 0 {
+    False -> {
+      emit_pending_drops()
+      True
+    }
+    True ->
+      case live_worker() {
+        Error(_) -> {
+          emit_pending_drops()
+          False
+        }
+        Ok(#(subject, pid)) -> flush_worker(subject, pid, timeout_ms)
+      }
+  }
+}
+
+/// Drain any old async reservations via the worker if it is alive. Emits
+/// pending drop summaries itself when the worker is missing/dead so callers
+/// do not lose that accounting. Never blocks longer than timeout_ms.
+fn drain_sync_backlog(timeout_ms: Int) -> Bool {
+  case queue_count() > 0 || dropped_count() > 0 {
+    False -> True
+    True ->
+      case live_worker() {
+        Error(_) -> {
+          emit_pending_drops()
+          queue_count() == 0
+        }
+        Ok(#(subject, pid)) -> flush_worker(subject, pid, timeout_ms)
+      }
+  }
+}
+
+fn live_worker() -> Result(
+  #(process.Subject(log_worker.Message), process.Pid),
+  Nil,
+) {
+  case worker_get() {
+    Error(_) -> Error(Nil)
+    Ok(#(subject, pid)) ->
+      case worker_alive(pid) {
+        True -> Ok(#(subject, pid))
+        False -> Error(Nil)
       }
   }
 }

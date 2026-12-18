@@ -477,7 +477,8 @@ active_data(St, Cfg, Data) ->
 
 resume_from_pause(St, Cfg) ->
     Owner = maps:get(owner, Cfg),
-    case handle_data(St, <<>>) of
+    St1 = resume_keepalive(St),
+    case handle_data(St1, <<>>) of
         {ok, St2} ->
             arm_or_pause(St2, Cfg);
         {paused, St2} ->
@@ -485,6 +486,17 @@ resume_from_pause(St, Cfg) ->
         {error, Reason} ->
             send_event(Owner, <<"error">>, Reason, <<>>, 0, 0, 0, 0, 0),
             {disconnected, Reason}
+    end.
+
+%% Paused mode intentionally suppresses PINGRESP timeouts because socket
+%% reads are stopped. On resume, give the outstanding PINGREQ a fresh timeout
+%% window from now so an old paused ping cannot trigger an immediate spurious
+%% disconnect before queued PINGRESP frames are read; if no PINGRESP arrives,
+%% active keepalive still enforces the PongTimeout from this point.
+resume_keepalive(St) ->
+    case maps:get(awaiting_ping, St) of
+        true -> St#{ping_sent_at => vectum_transport_ffi:now_ms()};
+        false -> St
     end.
 
 handle_ack(St, Gen, PacketId) ->
@@ -536,8 +548,10 @@ keepalive(St, Cfg) ->
 paused_keepalive(St, Cfg) ->
     Now = vectum_transport_ffi:now_ms(),
     KeepAlive = maps:get(keepalive_ms, St),
-    Awaiting = maps:get(awaiting_ping, St),
-    ShouldPing = (not Awaiting) andalso KeepAlive > 0
+    %% Keep sending PINGREQ on every keepalive interval while paused, even
+    %% if an earlier PINGRESP is still unread in the socket buffer. PONG
+    %% timeout enforcement stays suppressed until resume.
+    ShouldPing = KeepAlive > 0
         andalso (Now - maps:get(last_sent, St)) >= KeepAlive,
     case ShouldPing of
         true ->
