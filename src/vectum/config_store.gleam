@@ -25,6 +25,7 @@ import vectum/registry
 
 pub type ReloadMessage {
   Reload
+  ReloadWithAck(reply: Subject(Nil))
 }
 
 pub type ReloadError {
@@ -87,6 +88,11 @@ fn handle_reloader(
       let _ = reload(state.path)
       actor.continue(state)
     }
+    ReloadWithAck(reply) -> {
+      let _ = reload(state.path)
+      process.send(reply, Nil)
+      actor.continue(state)
+    }
   }
 }
 
@@ -98,25 +104,74 @@ pub fn reloader_pid() -> Result(Pid, Nil) {
   }
 }
 
+/// reloader への ack 待ち上限。SIGHUP ハンドラを長時間ブロックしない。
+const reload_ack_timeout_ms = 1000
+
+/// reloader が ack 前に落ちたとき、Supervisor による再登録を待つ短い猶予。
+const reload_retry_delay_ms = 50
+
+type ReloadAttemptOutcome {
+  ReloadAcknowledged
+  ReloaderExited
+  ReloadAckTimedOut
+  ReloaderMissing
+}
+
 /// SIGHUP handler などから、登録済み reloader へ reload を依頼する。
 /// reloader が未登録または死亡している場合は `config_reload_failed`
 /// (`reason = "reloader_unavailable"`) を記録して Error を返し、旧設定を維持する。
 /// reloader は Supervisor によって再起動され、再登録後に再び利用可能になる。
+///
+/// 依頼は reloader の処理完了 ack を監視付きで待つ。生存確認後に reloader が
+/// 落ちても、送信が黙って失われることはなく DOWN として検出できる。
+/// ack 前に落ちた場合は一度だけ現在登録されている reloader へ再試行し、
+/// それでも完了しなければ `reloader_unavailable` として記録する。
 pub fn request_reload_live() -> Result(Nil, ReloadRequestError) {
+  case send_reload_request() {
+    ReloadAcknowledged -> Ok(Nil)
+    ReloaderExited -> {
+      process.sleep(reload_retry_delay_ms)
+      case send_reload_request() {
+        ReloadAcknowledged -> Ok(Nil)
+        _ -> reloader_unavailable()
+      }
+    }
+    ReloadAckTimedOut | ReloaderMissing -> reloader_unavailable()
+  }
+}
+
+fn send_reload_request() -> ReloadAttemptOutcome {
   case reloader_get() {
+    Error(_) -> ReloaderMissing
     Ok(#(reloader, pid)) ->
       case process.subject_owner(reloader) {
         Ok(owner) ->
           case owner == pid && process.is_alive(pid) {
-            True -> {
-              process.send(reloader, Reload)
-              Ok(Nil)
-            }
-            False -> reloader_unavailable()
+            True -> await_reload_ack(reloader, pid)
+            False -> ReloaderMissing
           }
-        Error(_) -> reloader_unavailable()
+        Error(_) -> ReloaderMissing
       }
-    Error(_) -> reloader_unavailable()
+  }
+}
+
+fn await_reload_ack(
+  reloader: Subject(ReloadMessage),
+  pid: Pid,
+) -> ReloadAttemptOutcome {
+  let reply = process.new_subject()
+  // 生存確認と送信の間に reloader が死んでも、monitor の DOWN で検出する。
+  let monitor = process.monitor(pid)
+  process.send(reloader, ReloadWithAck(reply))
+  let selector =
+    process.new_selector()
+    |> process.select_map(reply, fn(_) { ReloadAcknowledged })
+    |> process.select_specific_monitor(monitor, fn(_) { ReloaderExited })
+  let outcome = process.selector_receive(selector, reload_ack_timeout_ms)
+  process.demonitor_process(monitor)
+  case outcome {
+    Ok(outcome) -> outcome
+    Error(_) -> ReloadAckTimedOut
   }
 }
 
