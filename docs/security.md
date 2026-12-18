@@ -15,7 +15,7 @@ Source 検証は `sha256=<hex>` のほか bare hex digest も受理する。Dest
 | Source | `X-Hub-Signature-256` |
 | Destination | `X-Vectum-Signature` |
 
-`hmac_header` で変更できる。受信時の Metadata からは HMAC ヘッダ、`Authorization`、`Cookie` を除外する。
+`hmac_header` で変更できる。`hmac_header` と Source の `type_from_header` は RFC 7230 の HTTP header field-name (`tchar`: ALPHA / DIGIT / `!#$%&'*+-.^_`|~`) のみ許可し、空・空白・colon・制御文字・非 ASCII を含む値は設定エラー(エラー文言に秘密値は含めない)。受信時の Metadata からは HMAC ヘッダ、`Authorization`、`Cookie` を除外する。
 
 ## Bearer Token
 
@@ -30,19 +30,20 @@ Authorization: Bearer <token>
 | 用途 | 挙動 |
 | --- | --- |
 | Source | `Authorization` の scheme を大小文字非依存で解釈し、scheme と token の区切りは RFC 7235 の `1*SP`（1 つ以上の半角スペース）を許容する（タブは拒否）。token は SHA-256 ダイジェスト同士を `crypto.secure_compare` で定数時間比較する。`secure_compare` は長さ不一致で即 false になるため、生トークンではなく固定長ダイジェストを比較して長さの漏洩を避ける。欠落・不一致は `401` で拒否 |
-| Destination | 設定されていれば配送リクエストに常に `Authorization: Bearer <token>` を付与する。`hmac_header` を `Authorization`（大小文字無視）にしたまま Bearer を併用すると Authorization が重複するため設定エラー |
+| Destination | 設定されていれば配送リクエストに常に `Authorization: Bearer <token>` を付与する。HMAC と Bearer の両方が有効な場合に `hmac_header` を `Authorization`（大小文字無視）にすると Authorization が重複するため設定エラー。片方のみ有効なら `hmac_header = "Authorization"` を許可 |
 
-HMAC と Bearer は併用できる。両方設定した Source は**両方の検証に合格しないと受理しない（AND）**。Destination は両方設定していれば署名ヘッダと Authorization の両方を送る（`hmac_header` が Authorization の場合は設定エラー）。
+HMAC と Bearer は併用できる。両方設定した Source は**両方の検証に合格しないと受理しない（AND）**。Destination は両方設定していれば署名ヘッダと Authorization の両方を送る（HMAC と Bearer の両方が有効な場合に `hmac_header` が Authorization だと設定エラー。この検証は Source / Destination 双方に適用する）。
 
 token は構造化ログ・Event Metadata・エラー文言・`last_error` に一切載せない。受信 Metadata は `Authorization` ヘッダを設定の有無にかかわらず常に除外する。非同期ログ(#110)も同じフィールドを出力し、`log_dropped` は件数のみ、`destination_session_*` はハッシュ key のみを含む。ログ設定・キューの変更で secret が追加されることはない。
 
 ## TLS
 
 Destination への HTTPS は inets httpc 経由の FFI (`vectum_httpc_ffi`) で送る。
-https URL (スキームの大小文字は無視するため `HTTPS://` も含む) には明示的に `{ssl, [{verify, verify_peer}, {cacerts, public_key:cacerts_get()}, {depth, 3}, {customize_hostname_check, [...]}]}` を渡すため、
+https URL (スキームの大小文字は無視するため `HTTPS://` も含む) には明示的に `{ssl, [{verify, verify_peer}, {cacerts, cacerts_or_empty()}, {depth, 3}, {customize_hostname_check, [...]}]}`(try/catch で `cacerts_get()` を保護し取得不能時は `[]`)を渡すため、
 Destination のサーバ証明書は**システム CA ストアに対して検証され、ホスト名も検証される**。
 自己署名や未知の CA の証明書は接続失敗 (ConnectFailed) になり、retry 対象になる。
 (OTP 28 の httpc は ssl オプション無しでも検証が既定だが、バージョンに依存しないよう明示している。)
+`public_key:cacerts_get()` は try/catch で保護し、OS CA ストアが欠落・取得不能な場合は空リスト `[]` にフォールバックする。この場合も `verify_peer` とホスト名検証は有効なままなので証明書検証は通常の `FailedToConnect`(retry 対象)になり、配送ワーカーを panic させない。検証を無効化するフォールバックは行わない。
 
 配送 POST は httpc の透過リトライ (`autoretry`) を無効化している。OTP の httpc 既定
 (autoretry = infinity) では 503 + `Retry-After` をタイムアウト内に 1 回透過再送し、
@@ -97,9 +98,17 @@ Bearer は使えない(設定エラー)。NATS Destination にも HMAC / Bearer 
 NATS Source の受信 payload 上限は `[server].max_body_bytes` と server の `max_payload`
 の小さい方。超過メッセージは payload を読み捨てて拒否し(`413`)、接続は維持する。
 NATS 接続プロセスは server の `max_payload` と `max_body_bytes` を超える `MSG` を
-バッファせず破棄する。NATS Destination の永続 session では、認証・権限違反の `-ERR` を受け取ると
-failed_permanent 状態になり、設定/key の変更または session 再作成まで新規 request を permanent
-として拒否する(`max_payload` 超過は従来どおり permanent)。
+バッファせず破棄する。プロトコルの control line は 1 MiB (`MAX_LINE_BYTES`、CRLF を除く)を上限とし、
+CRLF がバッファ済みでも分割でも超過行は `protocol: control line too long` として拒否する
+(Source / one-shot publish / Destination session の全パーサ)。ちょうど MAX の行は `\r` と `\n` が
+別到着し `\r` が MAX+1 byte 目で一時待機していても受理する。NATS Destination の永続
+session では handshake の認証失敗が `failed_permanent` 状態になり、設定/key の変更または
+session 再作成まで新規 request を permanent として拒否するが、接続確立後の subject-scoped
+publish permission `-ERR` は最古の未確認 publish だけを permanent 失敗にし、session/socket は
+active のまま他 subject の publish を継続できる。active 接続中の接続レベル認証エラーなど
+その他の active `-ERR` は session を poison せず retryable として切断・backoff 再接続し、
+資格情報が依然拒否なら次の handshake で `failed_permanent` になる。server close 後は通常の
+backoff 再接続。server `max_payload` 超過は従来どおり permanent。
 
 ## MQTT 認証情報 (#33)
 
@@ -117,17 +126,20 @@ QoS 1 の PUBACK は永続化成功または恒久的な拒否の確定後にの
 commit 後に ACK、制約隔離された一部失敗は成功項目のみ ACK、外側障害・panic・shutdown は
 ACK しない(#109)。受信した QoS 2 / 予約 QoS 3 の PUBLISH はプロトコルエラーとして
 切断する。上限を超える remaining length の非 PUBLISH フレームも `protocol: frame too large`
-として拒否・再接続する。MQTT Destination の永続 session では CONNACK 4/5(認証・権限)を
+として拒否・再接続する。MQTT Source は clean session のため、Stop / ManagerDown /
+hot reload / shutdown / storage 利用不可 / persist 失敗で ACK しなかった QoS 1 PUBLISH や
+pending batch は失われ得、broker 再配信は保証されない(at-most-once 的な既知の制限。
+MQTT プロトコルとしての persistent session (clean session=false) は対象外)。受理後の配送保証は
+at-least-once。MQTT Destination の永続 session では CONNACK 4/5(認証・権限)を
 受けると failed_permanent 状態になり、設定/key の変更または session 再作成まで新規 request
 を permanent として拒否する。client_id 未指定時は session ごとに 1 回 `vectum-dst-*` を生成し、
 再接続でも同じ ID を使う。
 
 ## Payload 上限
 
-既定は 1 MiB。`Content-Length` が `[server].max_body_bytes` を超えると `413`。
-`Transfer-Encoding` に `chunked` を含むリクエストはボディ読み取り前に `413` で拒否する。
-mist 6 の `read_body` は `Content-Length` 無しを 0 とみなし chunked を無制限に読むため、
-上限チェックの迂回とメモリ枯渇を防ぐ措置。`[server].max_body_bytes` で上限を変更できる。
+既定は 1 MiB。`Transfer-Encoding` ヘッダが 1 つでもあるリクエストは body 読み取り前に拒否し、値に `chunked` を含む場合は `413 payload size exceeded`、含まない場合は `400 invalid transfer-encoding` にする。
+それ以外の `POST` は `Content-Length` が必須(ヘッダ名は大小文字非区別)。trim 後の値が 10 進数字のみで 0 より大きく `[server].max_body_bytes` 以下であることを検証し、欠落は `411 length required`、空・非数値・負数・0・カンマ区切り複数値・宣言長超過の事前バッファは `400 invalid content-length`、上限超過は `413 payload size exceeded` にする。Mist 6.0.3 は同名ヘッダを Dict に last-wins で畳み込んでから ingress に渡すため、重複 `Content-Length` は最後の値だけが検証される(同じ値の重複や、最後の値が検証と body 長に一致する衝突重複は受理され得る既知の残差)。任意の `Transfer-Encoding` 拒否により重複 TE による chunked 隠蔽は防ぐ。
+ボディは Mist の Connection body と内部バッファを使う bounded exact reader で宣言長ちょうどだけを読む(Stream body は selector でチャンク受信ごとに 15 秒の読み取りタイムアウト付き)。Mist 6 の `read_body` は `Content-Length` 無しを 0 とみなし chunked を無制限に読むうえ、宣言長が実バッファより短いと負の remaining で 500 になるため、その経路を通らず上限チェックの迂回・メモリ枯渇・500 を防ぐ。切り詰め・読み取りエラー・不正 UTF-8 は `400 invalid json`。フレーミング段階のエラー応答(411 / 400 invalid content-length / 400 invalid transfer-encoding / 413 / 400 invalid json)は `connection: close` を付けて接続を閉じ、未読 body や遅延・pipelined な次リクエストを処理しない。`[server].max_body_bytes` で上限を変更できる。
 
 ## 認証モデル
 

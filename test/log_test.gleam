@@ -38,6 +38,9 @@ fn queue_count() -> Int
 @external(erlang, "vectum_log_ffi", "queue_reset")
 fn queue_reset() -> Nil
 
+@external(erlang, "vectum_log_ffi", "try_reserve")
+fn reserve_slot_for_test(queue_limit: Int) -> Bool
+
 @external(erlang, "vectum_log_ffi", "dropped_reset")
 fn dropped_reset() -> Nil
 
@@ -427,6 +430,163 @@ pub fn async_flush_dead_worker_emits_pending_drops_test() {
   assert !string.contains(logs, "\"msg\":\"queued\"")
   log.clear_worker()
   queue_reset()
+  reset_log()
+}
+
+pub fn async_to_sync_configure_drains_queue_before_sync_write_test() {
+  reset_log()
+  let logs =
+    capture_output(fn() {
+      log.configure(config.LogConfig(config.Info, True, 8))
+      let assert Ok(actor.Started(pid:, ..)) = log_worker.start_supervised()
+      log.info([#("msg", "queued_hello")])
+      log.info([#("msg", "queued_world")])
+      log.configure(config.LogConfig(config.Info, False, 8))
+      assert queue_count() == 0
+      log.info([#("msg", "sync_after")])
+      assert log.flush(2000) == True
+      assert queue_count() == 0
+      stop_logger(pid)
+    })
+  assert count_occurrences(logs, "\n") == 3
+  let assert Ok(#(_before, rest)) =
+    string.split_once(logs, "\"msg\":\"queued_hello\"")
+  assert string.contains(rest, "\"msg\":\"queued_world\"")
+  let assert Ok(#(_before2, rest2)) =
+    string.split_once(rest, "\"msg\":\"queued_world\"")
+  assert string.contains(rest2, "\"msg\":\"sync_after\"")
+  reset_log()
+}
+
+pub fn async_to_sync_suspended_worker_serializes_queue_and_sync_flush_test() {
+  reset_log()
+  let logs =
+    capture_output(fn() {
+      log.configure(config.LogConfig(config.Info, True, 8))
+      let assert Ok(actor.Started(pid:, ..)) = log_worker.start_supervised()
+      suspend(pid)
+      log.info([#("msg", "queued_one")])
+      log.info([#("msg", "queued_two")])
+      assert queue_count() == 2
+      // configure cannot drain a suspended worker, but must preserve the
+      // queued reservations for sync flush.
+      log.configure(config.LogConfig(config.Info, False, 8))
+      assert queue_count() == 2
+      // A sync record must serialize behind the pending async queue.
+      log.info([#("msg", "sync_after")])
+      assert queue_count() == 3
+      resume(pid)
+      assert log.flush(2000) == True
+      assert queue_count() == 0
+      stop_logger(pid)
+    })
+  assert count_occurrences(logs, "\n") == 3
+  let assert Ok(#(_before, rest)) =
+    string.split_once(logs, "\"msg\":\"queued_one\"")
+  assert string.contains(rest, "\"msg\":\"queued_two\"")
+  let assert Ok(#(_before2, rest2)) =
+    string.split_once(rest, "\"msg\":\"queued_two\"")
+  assert string.contains(rest2, "\"msg\":\"sync_after\"")
+  reset_log()
+}
+
+pub fn finish_shutdown_flushes_after_async_to_sync_reload_test() {
+  reset_log()
+  let logs =
+    capture_output(fn() {
+      log.configure(config.LogConfig(config.Info, True, 8))
+      let assert Ok(actor.Started(pid:, ..)) = log_worker.start_supervised()
+      suspend(pid)
+      log.info([#("msg", "queued_before_shutdown_reload")])
+      assert queue_count() == 1
+      log.configure(config.LogConfig(config.Info, False, 8))
+      assert queue_count() == 1
+      resume(pid)
+      shutdown.finish_shutdown(monotonic_ms() + 1000)
+      assert queue_count() == 0
+      stop_logger(pid)
+    })
+  assert count_occurrences(logs, "queued_before_shutdown_reload") == 1
+  let assert Ok(#(_before, rest)) =
+    string.split_once(logs, "\"msg\":\"queued_before_shutdown_reload\"")
+  assert string.contains(rest, "\"msg\":\"shutdown_complete\"")
+  reset_log()
+}
+
+pub fn async_to_sync_reload_serializes_reserved_record_before_sync_write_test() {
+  reset_log()
+  let logs =
+    capture_output(fn() {
+      log.configure(config.LogConfig(config.Info, True, 8))
+      let assert Ok(actor.Started(pid:, data: subject)) =
+        log_worker.start_supervised()
+      // Simulate a producer preempted after try_reserve but before
+      // process.send(Record): the reservation is visible, the record is not
+      // in the worker mailbox yet.
+      assert reserve_slot_for_test(8) == True
+      assert queue_count() == 1
+      let reload_done = process.new_subject()
+      let _ =
+        process.spawn_unlinked(fn() {
+          log.configure(config.LogConfig(config.Info, False, 8))
+          log.info([#("msg", "sync_after_reload")])
+          process.send(reload_done, True)
+          Nil
+        })
+      // Let configure/sync write reach the Flush barrier while the
+      // reservation is still outstanding.
+      process.sleep(80)
+      process.send(
+        subject,
+        log_worker.Record(
+          level: "info",
+          time: clock.now_rfc3339(),
+          fields: [#("msg", "reserved_async")],
+          dropped: 0,
+        ),
+      )
+      let assert Ok(True) = process.receive(reload_done, 2000)
+      assert log.flush(2000) == True
+      assert queue_count() == 0
+      stop_logger(pid)
+    })
+  assert count_occurrences(logs, "\n") == 2
+  let assert Ok(#(_before, rest)) =
+    string.split_once(logs, "\"msg\":\"reserved_async\"")
+  assert string.contains(rest, "\"msg\":\"sync_after_reload\"")
+  reset_log()
+}
+
+pub fn sync_flush_does_not_return_true_with_pending_reservation_test() {
+  reset_log()
+  let logs =
+    capture_output(fn() {
+      log.configure(config.LogConfig(config.Info, False, 8))
+      let assert Ok(actor.Started(pid:, data: subject)) =
+        log_worker.start_supervised()
+      assert reserve_slot_for_test(8) == True
+      assert queue_count() == 1
+      let started = monotonic_ms()
+      let early = log.flush(50)
+      let elapsed = monotonic_ms() - started
+      assert early == False
+      assert queue_count() == 1
+      assert elapsed >= 30 && elapsed < 1000
+      // Delayed producer finally delivers its Record; worker releases the slot.
+      process.send(
+        subject,
+        log_worker.Record(
+          level: "info",
+          time: clock.now_rfc3339(),
+          fields: [#("msg", "reserved_flushed")],
+          dropped: 0,
+        ),
+      )
+      assert log.flush(2000) == True
+      assert queue_count() == 0
+      stop_logger(pid)
+    })
+  assert string.contains(logs, "\"msg\":\"reserved_flushed\"")
   reset_log()
 }
 

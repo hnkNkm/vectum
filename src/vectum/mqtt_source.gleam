@@ -326,7 +326,7 @@ fn log_batch_persist_results(
                 rejection.status,
                 rejection.reason,
               )
-              // 永続化失敗の項目は ACK しない(再配信に委ねる)。
+              // 永続化失敗の項目は ACK しない(CleanSession=1 のため broker 再配信は保証されない)。
               Nil
             }
           }

@@ -173,7 +173,7 @@ tls_options(UrlList) ->
                     [
                         {ssl, [
                             {verify, verify_peer},
-                            {cacerts, public_key:cacerts_get()},
+                            {cacerts, cacerts_or_empty()},
                             {depth, 3},
                             {customize_hostname_check, [
                                 {match_fun, public_key:pkix_verify_hostname_match_fun(https)}
@@ -185,6 +185,18 @@ tls_options(UrlList) ->
             end;
         _ ->
             []
+    end.
+
+%% Missing/invalid OS CA stores must map to a normal httpc connect failure,
+%% not an uncaught exception out of post/5 (which would crash a delivery
+%% worker). An empty list leaves verify_peer + hostname checking enabled and
+%% fails certificate verification normally.
+cacerts_or_empty() ->
+    try public_key:cacerts_get() of
+        Certs when is_list(Certs) -> Certs;
+        _ -> []
+    catch
+        _:_ -> []
     end.
 
 %% gleam_httpc と同じエラー表現 (FailedToConnect(Posix|TlsAlert, ...)) を

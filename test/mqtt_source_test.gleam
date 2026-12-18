@@ -1276,7 +1276,7 @@ fn fake_store_loop(
   case process.receive(subject, 5000) {
     Ok(message) -> {
       case message {
-        storage.AcceptMany(reply:, items:) -> handler(reply, items)
+        storage.AcceptMany(reply:, items:, ..) -> handler(reply, items)
         _ -> Nil
       }
       fake_store_loop(subject, handler)

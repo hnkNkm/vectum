@@ -1991,3 +1991,293 @@ retain = true
   let assert Ok(parsed) = config.parse_with(mqtt_destination, getenv)
   assert parsed.warnings == []
 }
+
+// --- Audit fixes: HTTP header token validation / auth conflict / URL / retention bounds ---
+
+pub fn hmac_header_must_be_http_token_test() {
+  let source_toml = fn(extra: String) { "
+[[sources]]
+name = \"s\"
+type_fixed = \"ping\"
+" <> extra <> "
+[[destinations]]
+name = \"ok\"
+url = \"http://127.0.0.1/x\"
+" }
+  let dest_toml = fn(extra: String) { "
+[[sources]]
+name = \"s\"
+type_fixed = \"ping\"
+[[destinations]]
+name = \"ok\"
+url = \"http://127.0.0.1/x\"
+" <> extra }
+  let invalid = [
+    #("hmac_header = \"X Bad\"\n", "space"),
+    #("hmac_header = \"X\\tBad\"\n", "tab"),
+    #("hmac_header = \"X\\r\\nInjected: 1\"\n", "crlf"),
+    #("hmac_header = \"X:Bad\"\n", "colon"),
+    #("hmac_header = \"X\\u001b[31m\"\n", "esc"),
+    #("hmac_header = \"X\\u0001Bad\"\n", "control"),
+    #("hmac_header = \"Xé\"\n", "non-ascii"),
+    #("hmac_header = \" X-Token\"\n", "leading-space"),
+  ]
+  list.each(["source", "destination"], fn(kind) {
+    list.each(invalid, fn(entry) {
+      let toml = case kind {
+        "source" -> source_toml(entry.0)
+        _ -> dest_toml(entry.0)
+      }
+      let assert Error(config.ConfigError(messages)) =
+        config.parse_with(toml, getenv)
+      assert list.any(messages, fn(message) {
+        string.contains(message, "hmac_header")
+        && string.contains(message, "valid HTTP header field name")
+      })
+      assert !list.any(messages, fn(message) {
+        string.contains(message, "Injected")
+      })
+    })
+  })
+
+  // RFC 7230 tchar で構成された既存の既定値とカスタム名は受理される。
+  let valid_tokens = [
+    "Authorization",
+    "X-Custom_Header.1~",
+    "x!#$%&'*+-.^_`|~",
+  ]
+  list.each(valid_tokens, fn(token) {
+    let extra = "hmac_header = \"" <> token <> "\"\n"
+    let assert Ok(parsed_source) = config.parse_with(source_toml(extra), getenv)
+    let assert Ok(source) = config.find_source(parsed_source, "s")
+    assert source.hmac_header == token
+    let assert Ok(parsed_dest) = config.parse_with(dest_toml(extra), getenv)
+    let assert Ok(config.HttpDestination(hmac_header:, ..)) =
+      config.find_destination(parsed_dest, "ok")
+    assert hmac_header == token
+  })
+}
+
+pub fn type_from_header_must_be_http_token_test() {
+  let invalid = [
+    "\"X Bad\"",
+    "\"X:Bad\"",
+    "\"X\\r\\nBad\"",
+    "\"X\\u001bBad\"",
+    "\"Xé\"",
+    "\" X-Ok\"",
+  ]
+  list.each(invalid, fn(value) {
+    let toml = "
+[[sources]]
+name = \"s\"
+type_from_header = " <> value <> "
+[[destinations]]
+name = \"ok\"
+url = \"http://127.0.0.1/x\"
+"
+    let assert Error(config.ConfigError(messages)) =
+      config.parse_with(toml, getenv)
+    assert list.any(messages, fn(message) {
+      string.contains(message, "type_from_header")
+      && string.contains(message, "valid HTTP header field name")
+    })
+  })
+
+  let toml =
+    "
+[[sources]]
+name = \"s\"
+type_from_header = \"X-Custom_Header.1~\"
+[[destinations]]
+name = \"ok\"
+url = \"http://127.0.0.1/x\"
+"
+  let assert Ok(parsed) = config.parse_with(toml, getenv)
+  let assert Ok(source) = config.find_source(parsed, "s")
+  assert source.type_from_header == Some("X-Custom_Header.1~")
+}
+
+pub fn source_authorization_hmac_header_with_bearer_is_rejected_test() {
+  let toml =
+    "
+[[sources]]
+name = \"s\"
+type_fixed = \"ping\"
+hmac_secret = \"src-hmac-secret\"
+hmac_header = \"Authorization\"
+auth_bearer = \"src-bearer-secret\"
+[[destinations]]
+name = \"ok\"
+url = \"http://127.0.0.1/x\"
+"
+  let assert Error(config.ConfigError(messages)) =
+    config.parse_with(toml, getenv)
+  assert list.any(messages, fn(message) {
+    string.contains(message, "source s")
+    && string.contains(message, "hmac_header")
+    && string.contains(message, "Authorization")
+  })
+  assert list.all(messages, fn(message) {
+    !string.contains(message, "src-hmac-secret")
+    && !string.contains(message, "src-bearer-secret")
+  })
+
+  // ヘッダ名の大小文字を無視して検出する。
+  let lower =
+    string.replace(
+      toml,
+      "hmac_header = \"Authorization\"",
+      "hmac_header = \"authorization\"",
+    )
+  let assert Error(config.ConfigError(_)) = config.parse_with(lower, getenv)
+
+  // env 形式の Bearer でも同様に拒否する。
+  let env_bearer =
+    string.replace(
+      toml,
+      "auth_bearer = \"src-bearer-secret\"",
+      "auth_bearer_env = \"SOURCE_BEARER_TOKEN\"",
+    )
+  let assert Error(config.ConfigError(_)) =
+    config.parse_with(env_bearer, getenv)
+}
+
+pub fn authorization_hmac_header_allowed_when_single_auth_active_test() {
+  // HMAC が無効なら Bearer のみで hmac_header = Authorization を許可する。
+  let only_bearer =
+    "
+[[sources]]
+name = \"s\"
+type_fixed = \"ping\"
+hmac_header = \"Authorization\"
+auth_bearer = \"tok\"
+[[destinations]]
+name = \"ok\"
+url = \"http://127.0.0.1/x\"
+hmac_header = \"Authorization\"
+auth_bearer = \"tok\"
+"
+  let assert Ok(parsed) = config.parse_with(only_bearer, getenv)
+  let assert Ok(source) = config.find_source(parsed, "s")
+  assert source.hmac_header == "Authorization"
+  assert source.hmac_secret == None
+  assert source.bearer_token == Some("tok")
+  let assert Ok(config.HttpDestination(
+    hmac_header: "Authorization",
+    hmac_secret: None,
+    bearer_token: Some("tok"),
+    ..,
+  )) = config.find_destination(parsed, "ok")
+
+  // Bearer が無効なら HMAC のみで hmac_header = Authorization を許可する。
+  let only_hmac =
+    "
+[[sources]]
+name = \"s\"
+type_fixed = \"ping\"
+hmac_secret = \"secret\"
+hmac_header = \"Authorization\"
+[[destinations]]
+name = \"ok\"
+url = \"http://127.0.0.1/x\"
+hmac_secret = \"secret\"
+hmac_header = \"Authorization\"
+"
+  let assert Ok(_) = config.parse_with(only_hmac, getenv)
+
+  // 両方有効でも Authorization 以外のヘッダなら許可する。
+  let both_other =
+    "
+[[sources]]
+name = \"s\"
+type_fixed = \"ping\"
+hmac_secret = \"secret\"
+hmac_header = \"X-Signature\"
+auth_bearer = \"tok\"
+[[destinations]]
+name = \"ok\"
+url = \"http://127.0.0.1/x\"
+hmac_secret = \"secret\"
+hmac_header = \"X-Signature\"
+auth_bearer = \"tok\"
+"
+  let assert Ok(_) = config.parse_with(both_other, getenv)
+}
+
+pub fn http_destination_url_validation_test() {
+  let toml_with_url = fn(url: String) { "
+[[sources]]
+name = \"s\"
+type_fixed = \"ping\"
+[[destinations]]
+name = \"ok\"
+url = \"" <> url <> "\"
+" }
+  let invalid = [
+    #("http:///x", "host"),
+    #("http://:80/x", "host"),
+    #("http://?x", "host"),
+    #("http://127.0.0.1:0/x", "port"),
+    #("http://127.0.0.1:99999/x", "port"),
+    #(":99999", "invalid URL"),
+    #("ftp://127.0.0.1/x", "scheme must be http or https, got ftp"),
+  ]
+  list.each(invalid, fn(entry) {
+    let assert Error(config.ConfigError(messages)) =
+      config.parse_with(toml_with_url(entry.0), getenv)
+    assert list.any(messages, fn(message) {
+      string.contains(message, "destination ok has invalid URL")
+      && string.contains(message, entry.1)
+    })
+  })
+
+  let valid = [
+    "http://127.0.0.1/x",
+    "https://example.com/events",
+    "http://127.0.0.1:1/x",
+    "https://example.com:65535/events",
+    "http://[::1]:8080/events",
+    "http://[2001:db8::1]/events",
+  ]
+  list.each(valid, fn(url) {
+    let assert Ok(_) = config.parse_with(toml_with_url(url), getenv)
+  })
+}
+
+pub fn retention_days_upper_bound_test() {
+  let max = 100_000_000
+  let accepted =
+    retention_toml(
+      "
+[retention]
+succeeded_days = 100000000
+dead_letter_days = 0
+events_days = 100000000
+",
+    )
+  let assert Ok(parsed) = config.parse_with(accepted, getenv)
+  assert parsed.retention.succeeded_days == max
+  assert parsed.retention.dead_letter_days == 0
+  assert parsed.retention.events_days == max
+
+  let parse_ok = "\n[retention]\nsucceeded_days = 100000000\n"
+  let assert Ok(#(_, retention)) = config.parse_retention(parse_ok)
+  assert retention.succeeded_days == max
+
+  list.each(["succeeded_days", "dead_letter_days", "events_days"], fn(key) {
+    let over = "\n[retention]\n" <> key <> " = 100000001\n"
+    let assert Error(config.ConfigError(messages)) =
+      config.parse_with(retention_toml(over), getenv)
+    assert list.any(messages, fn(message) {
+      string.contains(message, "retention." <> key)
+      && string.contains(message, "<= 100000000")
+    })
+    let assert Error(config.ConfigError(messages2)) =
+      config.parse_retention(over)
+    assert list.any(messages2, fn(message) {
+      string.contains(message, "retention." <> key)
+      && string.contains(message, "<= 100000000")
+    })
+  })
+}

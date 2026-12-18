@@ -453,14 +453,32 @@ should_pause_parse(St) ->
     maps:get(paused_check, St, false)
         andalso vectum_transport_ffi:source_should_pause(maps:get(owner, St)).
 
+%% A complete control line may be at most ?MAX_LINE_BYTES before CRLF.
+%% While CRLF is incomplete, allow an exact-max line whose CR is trailing
+%% and waiting for its LF (buffer size MAX+1 ending in \r). Any other buffer
+%% beyond the limit is an oversized line.
+control_line_too_long(Buf) ->
+    Size = byte_size(Buf),
+    case Size > ?MAX_LINE_BYTES of
+        false ->
+            false;
+        true ->
+            case Size =:= ?MAX_LINE_BYTES + 1 of
+                true -> binary:last(Buf) =/= $\r;
+                false -> true
+            end
+    end.
+
 parse_one(St) ->
     Buf = maps:get(buf, St),
     case binary:match(Buf, <<"\r\n">>) of
         nomatch ->
-            case byte_size(Buf) > ?MAX_LINE_BYTES of
+            case control_line_too_long(Buf) of
                 true -> {error, <<"protocol: control line too long">>};
                 false -> {more, St}
             end;
+        {Pos, 2} when Pos > ?MAX_LINE_BYTES ->
+            {error, <<"protocol: control line too long">>};
         {Pos, 2} ->
             Line = binary:part(Buf, 0, Pos),
             Rest = binary:part(Buf, Pos + 2, byte_size(Buf) - Pos - 2),
@@ -689,12 +707,14 @@ publish_await_pong(Tr, Sock, Buf, Deadline) ->
 
 recv_line(Tr, Sock, Buf, Deadline) ->
     case binary:match(Buf, <<"\r\n">>) of
+        {Pos, 2} when Pos > ?MAX_LINE_BYTES ->
+            {error, {retryable, <<"protocol: control line too long">>}};
         {Pos, 2} ->
             Line = binary:part(Buf, 0, Pos),
             Rest = binary:part(Buf, Pos + 2, byte_size(Buf) - Pos - 2),
             {ok, Line, Rest};
         nomatch ->
-            case byte_size(Buf) > ?MAX_LINE_BYTES of
+            case control_line_too_long(Buf) of
                 true ->
                     {error, {retryable, <<"protocol: control line too long">>}};
                 false ->
@@ -771,8 +791,11 @@ parse_non_negative_int(Bin) ->
 %% confirmed by a FIFO PING/PONG barrier sent right after its PUB frame.
 %% Requests are bounded (?SESSION_MAX_PENDING), confirmed in order, and
 %% never reported as Published after their deadline. Reconnect uses capped
-%% backoff 500..5000ms. Permanent auth/permission failures move the session
-%% into a failed_permanent state that rejects future requests permanently.
+%% backoff 500..5000ms. Handshake auth failures move the session into a
+%% failed_permanent state that rejects future requests permanently; active
+%% subject-scoped publish permission errors fail only the oldest unconfirmed
+%% publish and keep the connection usable, while active connection-level auth
+%% errors reconnect with backoff instead of poisoning the session.
 %% The process monitors its manager owner and exits on owner DOWN.
 
 -define(SESSION_MAX_PENDING, 256).
@@ -1094,10 +1117,12 @@ parse_session_lines(St) ->
     Buf = maps:get(buf, St),
     case binary:match(Buf, <<"\r\n">>) of
         nomatch ->
-            case byte_size(Buf) > ?MAX_LINE_BYTES of
+            case control_line_too_long(Buf) of
                 true -> {error, <<"protocol: control line too long">>};
                 false -> {ok, St}
             end;
+        {Pos, 2} when Pos > ?MAX_LINE_BYTES ->
+            {error, <<"protocol: control line too long">>};
         {Pos, 2} ->
             Line = binary:part(Buf, 0, Pos),
             Rest = binary:part(Buf, Pos + 2, byte_size(Buf) - Pos - 2),
@@ -1248,27 +1273,55 @@ session_handshake_error(St, Class) ->
             {stop, enter_backoff(St2)}
     end.
 
-session_active_error(St, Class) ->
-    St1 = close_and_clear(St),
-    case Class of
-        {permanent, Clean} ->
-            St2 = fail_all_pending(St1, {error, {permanent, Clean}}),
-            {stop, St2#{
-                phase => failed_permanent,
-                failed_reason => Clean
-            }};
-        {retryable, Reason} ->
-            St2 = case oldest_unconfirmed_publish(St1) of
+%% Active-phase server error handling. failed_permanent is reserved for
+%% handshake authentication failures; an active connection must not be
+%% poisoned for all subjects/credentials by a subject-scoped publish
+%% permission error.
+session_active_error(St, {permanent, Clean}) ->
+    case is_publish_permission_error(Clean) of
+        true ->
+            %% The failed PUB may have been followed by its own PING/PONG
+            %% barrier. Reply permanent to the oldest unconfirmed publish but
+            %% leave its inflight placeholder in place so the PONG consumes
+            %% that barrier instead of confirming a later publish. Keep the
+            %% socket active: the server typically leaves it open and the
+            %% session remains usable for other subjects.
+            case oldest_unconfirmed_publish(St) of
                 none ->
-                    fail_all_pending(St1, {error, {retryable, Reason}});
+                    {ok, St};
                 {ok, Ref} ->
-                    StA = finish_pending(
-                        St1, Ref, {error, {retryable, Reason}}),
-                    fail_all_pending(StA, {error, {retryable,
-                        <<"connect: connection closed">>}})
-            end,
-            {stop, enter_backoff(St2)}
-    end.
+                    St1 = finish_pending(
+                        St, Ref, {error, {permanent, Clean}}),
+                    {ok, St1}
+            end;
+        false ->
+            %% Active connection-level auth errors are not a permanent session
+            %% poison either: reconnect with backoff. If credentials are still
+            %% rejected, the next handshake moves the session to
+            %% failed_permanent through session_handshake_error/2.
+            session_active_retryable(
+                St, <<"protocol: ", Clean/binary>>)
+    end;
+session_active_error(St, {retryable, Reason}) ->
+    session_active_retryable(St, Reason).
+
+session_active_retryable(St, Reason) ->
+    St1 = close_and_clear(St),
+    St2 = case oldest_unconfirmed_publish(St1) of
+        none ->
+            fail_all_pending(St1, {error, {retryable, Reason}});
+        {ok, Ref} ->
+            StA = finish_pending(
+                St1, Ref, {error, {retryable, Reason}}),
+            fail_all_pending(StA, {error, {retryable,
+                <<"connect: connection closed">>}})
+    end,
+    {stop, enter_backoff(St2)}.
+
+is_publish_permission_error(Clean) ->
+    Lower = unicode:characters_to_binary(string:lowercase(Clean)),
+    binary:match(Lower, <<"permission">>) =/= nomatch
+        andalso binary:match(Lower, <<"publish">>) =/= nomatch.
 
 oldest_unconfirmed_publish(St) ->
     find_first_pub(

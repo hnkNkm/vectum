@@ -447,14 +447,48 @@ pub fn format_dead(deliveries: List(Delivery)) -> String {
 fn format_row(delivery: Delivery) -> String {
   string.join(
     [
-      delivery.id,
-      delivery.event_id,
-      delivery.destination,
+      escape_tsv_field(delivery.id),
+      escape_tsv_field(delivery.event_id),
+      escape_tsv_field(delivery.destination),
       int.to_string(delivery.attempts),
-      option.unwrap(delivery.last_error, or: ""),
+      escape_tsv_field(option.unwrap(delivery.last_error, or: "")),
     ],
     "\t",
   )
+}
+
+/// TSV のセル境界や行境界を壊す制御文字を、可逆なバックスラッシュ表記へ
+/// エスケープする。通常の文字列はそのまま返す。
+fn escape_tsv_field(value: String) -> String {
+  value
+  |> string.to_utf_codepoints()
+  |> list.map(fn(codepoint) {
+    let code = string.utf_codepoint_to_int(codepoint)
+    case code {
+      9 -> "\\t"
+      10 -> "\\n"
+      13 -> "\\r"
+      92 -> "\\\\"
+      _ ->
+        case is_tsv_control_code(code) {
+          True -> "\\x" <> hex_byte(code)
+          False -> string.from_utf_codepoints([codepoint])
+        }
+    }
+  })
+  |> string.join("")
+}
+
+fn is_tsv_control_code(code: Int) -> Bool {
+  code < 32 || code == 127 || code >= 128 && code <= 159
+}
+
+fn hex_byte(code: Int) -> String {
+  let hex = int.to_base16(code)
+  case string.length(hex) {
+    1 -> "0" <> hex
+    _ -> hex
+  }
 }
 
 /// prune の実行結果 / dry-run の予測件数。区分別の TSV 行と 1 行のサマリ。
@@ -525,11 +559,11 @@ pub fn format_events(events: List(event.Event)) -> String {
 fn format_event_row(event: event.Event) -> String {
   string.join(
     [
-      event.id,
-      event.source,
-      event.event_type,
-      event.timestamp,
-      event.to_json_string(event.data),
+      escape_tsv_field(event.id),
+      escape_tsv_field(event.source),
+      escape_tsv_field(event.event_type),
+      escape_tsv_field(event.timestamp),
+      escape_tsv_field(event.to_json_string(event.data)),
     ],
     "\t",
   )
@@ -551,11 +585,13 @@ pub fn format_replay(replayed: replay.Replayed) -> String {
   let replay.Replayed(original_id:, event:, deliveries:) = replayed
   let rows =
     list.map(deliveries, fn(delivery) {
-      delivery.destination <> "\t" <> delivery.id
+      escape_tsv_field(delivery.destination)
+      <> "\t"
+      <> escape_tsv_field(delivery.id)
     })
   [
-    "original_event_id\t" <> original_id,
-    "event_id\t" <> event.id,
+    "original_event_id\t" <> escape_tsv_field(original_id),
+    "event_id\t" <> escape_tsv_field(event.id),
     "deliveries\t" <> int.to_string(list.length(deliveries)),
     "destination\tdelivery_id",
     ..rows
@@ -578,16 +614,16 @@ pub fn format_deliveries(deliveries: List(Delivery)) -> String {
 fn format_delivery_row(delivery: Delivery) -> String {
   string.join(
     [
-      delivery.id,
-      delivery.event_id,
-      delivery.destination,
+      escape_tsv_field(delivery.id),
+      escape_tsv_field(delivery.event_id),
+      escape_tsv_field(delivery.destination),
       storage.status_name(delivery.status),
       int.to_string(delivery.attempts),
       int.to_string(delivery.next_attempt_at),
       optional_int(delivery.last_attempt_at),
       int.to_string(delivery.created_at),
       int.to_string(delivery.updated_at),
-      option.unwrap(delivery.last_error, or: ""),
+      escape_tsv_field(option.unwrap(delivery.last_error, or: "")),
     ],
     "\t",
   )

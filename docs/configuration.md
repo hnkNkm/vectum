@@ -25,11 +25,16 @@
   `config_reload_failures_total` にも計上する(Metrics actor が無い場合は no-op、#111)。
 - reloader は RootSupervisor 配下の supervised actor で、起動時に自身の
   subject/pid を persistent_term に登録する。kill や異常終了時は Supervisor が
-  自動再起動し、再登録後に reload を継続できる。reloader が起動前・再起動中などで
-  利用できない場合、SIGHUP 経路は `config_reload_failed`
-  (`reason = "reloader_unavailable"`) を出して Error を返し、live snapshot は
-  変更しない(プロセスは継続する)。reloader を含む監視木の起動に失敗した場合は
-  サーバーは起動エラーで exit 1 する。
+  自動再起動し、再登録後に reload を継続できる。SIGHUP 経路は `request_reload_live`
+  で生存確認し、`ReloadWithAck(reply)` を送って monitor 付きで最大 1000ms ack を待つ。
+  reloader が未登録・死亡済み(登録が再起動ギャップ中の終了済み reloader を指す場合を含む)か、
+  生存確認後に送信した reloader が ack 前に落ちた場合(DOWN 検出)は 50ms 待って現在登録されて
+  いる reloader へ 1 回だけ再試行する。ack 待ちタイムアウト(最大 1000ms)は再試行せず直ちに
+  失敗する。再試行も含め ack を得られない場合は `config_reload_failed` (`reason = "reloader_unavailable"`)
+  を出して Error を返し、live snapshot は変更しない(プロセスは継続する)。
+  `config_reload_failures_total` は最終的に失敗した要求ごとに 1 回だけ計上する。
+  内部・テスト用の `request_reload` は従来どおり `Reload` を送るだけの API として残る。
+  reloader を含む監視木の起動に失敗した場合はサーバーは起動エラーで exit 1 する。
 - `hmac_secret_env` / `auth_bearer_env` は reload 時点の環境変数で解決する。
 - HTTP リクエストは冒頭で 1 回、dispatcher は tick 冒頭で 1 回 live snapshot を
   読み、その処理内では同じ snapshot を使う。reload 中でも新旧が混ざった
@@ -93,10 +98,7 @@
   `concurrency` は reload 後の空き枠計算に反映される(実行中 worker は完了を待つ)。
 - `[retention]` の変更は次の prune schedule から適用する。実行中の prune は
   開始時の retention 設定を使う。
-- reaper の stale 判定閾値は宛先ごとの `max(実効 timeout ×2, 10 秒)` で、次の
-  reaper チェックから新しい Destination 設定を反映する。削除済み・未知の宛先は
-  `stale_after_ms(config)`(現行 Destination の実効 timeout 最大値×2、最低 10 秒)を
-  フォールバックに使う(#106)。
+- claim 時の `claim_deadline_ms` は宛先の実効 timeout + Storage RPC 予算(2×10 秒)+ 余裕 1 秒で設定し、reaper は原則この期限到達で滞留行を pending に戻す。config に無い宛先の新規 claim は現行 config の最大実効 timeout を使った保守的な期限になる。reaper は期限を持たない legacy 行(`claim_deadline_ms IS NULL`)だけ従来の宛先別閾値 `max(2×実効 timeout, 10 秒)` / fallback `stale_after_ms(config)` を使う(#106)。timeout を縮める hot reload 後も既存 claim は旧期限まで reap されず、削除済み宛先の行は従来の fallback 閾値で判定される。
 - `vectum events replay` は別プロセスで毎回設定ファイルを読むため、その時点の
   route / transform を使う(サーバーの live snapshot とは独立)。
 - SIGHUP は supervised reloader で直列化される。shutdown 開始後の SIGHUP は無視される。
@@ -115,7 +117,7 @@
 | `[delivery]` | `timeout_ms` | `10000` | Destination の既定タイムアウト |
 | `[delivery]` | `jitter` | `true` | equal jitter の有効化 |
 | `[delivery]` | `concurrency` | `8` | 同時実行する配送ワーカー数の上限 |
-| `[retention]` | `succeeded_days` / `dead_letter_days` / `events_days` | `0` | 保持日数(0 は無期限保持) |
+| `[retention]` | `succeeded_days` / `dead_letter_days` / `events_days` | `0` | 保持日数(0 は無期限保持、上限 100,000,000) |
 | `[log]` | `level` | `"info"` | ログレベル(`debug` / `info` / `warn` / `error`、小文字完全一致) |
 | `[log]` | `async` | `false` | `true` で有界キュー + supervised logger worker による非同期出力 |
 | `[log]` | `queue_limit` | `1024` | 非同期キューの上限(1〜65536) |
@@ -127,7 +129,7 @@
 `X-Vectum-Signature`。Destination の `timeout_ms` は省略時 `[delivery].timeout_ms`。
 NATS / MQTT の既定値は各 Adapter の節を参照。
 
-HTTP Destination は inets httpc の既定プロファイルで keep-alive を有効化する(#101)。初回のみ `{ipfamily, inet6fb4}` と `{max_sessions, 16}` を設定し、per-request の `socket_opts` は渡さない。サーバが `Connection: close` を返す場合はリクエストごとに新規接続になる。NATS / MQTT Source のバックプレッシャー watermark(high=128 / low=64)は固定値で設定キーではない。TCP/TLS の送信タイムアウトは Source 接続が既定 5000ms、Destination は `timeout_ms` の残り予算で制御される(#103)。Source batching(最大 32 件 / 4 MiB / 2 ms)、HTTP Storage actor coalescing(最大 32 件)、NATS / MQTT 永続 session の最大 pending 256・再接続 backoff 500ms〜5000ms・retire grace 上限 30 秒も固定値で設定キーはない(#107,#109)。
+HTTP Destination は inets httpc の既定プロファイルで keep-alive を有効化する(#101)。初回のみ `{ipfamily, inet6fb4}` と `{max_sessions, 16}` を設定し、per-request の `socket_opts` は渡さない。サーバが `Connection: close` を返す場合はリクエストごとに新規接続になる。NATS / MQTT Source のバックプレッシャー watermark(high=128 / low=64)は固定値で設定キーではない。TCP/TLS の送信タイムアウトは Source 接続が既定 5000ms、Destination は `timeout_ms` の残り予算で制御される(#103)。Source batching(最大 32 件 / 4 MiB / 2 ms)、HTTP Storage actor coalescing(最大 32 件)、NATS / MQTT 永続 session の最大 pending 256・再接続 backoff 500ms〜5000ms・retire grace 上限 30 秒も固定値で設定キーはない(#107,#109)。Storage RPC は呼び出しごとに `deadline_ms`(`call_timeout_ms = 10 秒`)を持ち、キュー内で期限切れになった要求は状態を変更せず `storage call timeout` を返す。遅延応答は使い捨てリレー(`rpc.gleam`)経由で破棄され、呼出側メールボックスに残らない。
 
 ## 全体例
 
@@ -175,8 +177,8 @@ dead_letter_days = 90
 events_days = 30
 ```
 
-`[retention]` は完了済みデータの保持日数(整数・日)を設定する(#30)。
-未設定または 0 の区分は無期限保持(従来どおり)。
+`[retention]` は完了済みデータの保持日数(整数・日、0〜100,000,000)を設定する(#30)。
+未設定または 0 の区分は無期限保持(従来どおり)。負数または 100,000,000 超過は設定エラー。
 
 - `succeeded_days`: `succeeded` の Delivery を `updated_at` から何日残すか
 - `dead_letter_days`: `dead_letter` の Delivery を `updated_at` から何日残すか
@@ -228,9 +230,15 @@ queue_limit = 1024  # 1..65536(既定 1024)
 
 `async = true` では supervised logger worker へ送り、atomics の予約で `queue_limit` を
 厳守する。満杯時はブロックせず drop-new とし、ドロップ件数は次のレコードまたは flush 時に
-`log_dropped`(warn、`count`)として出力する。logger が未登録・死亡中の間は同期出力へ
-フォールバックする。logger のクラッシュ時は旧メールボックス内のレコードが失われ、新
-worker 起動時にキュー/ドロップカウンタがリセットされる。shutdown は `shutdown_complete`
+`log_dropped`(warn、`count`)として出力する。`emit_async` は予約前後・送信前に現在の
+`[log].async` を再確認し、async→sync 切替後は予約を解放して同期出力へ倒す。logger が未登録・
+死亡中の間は同期出力へフォールバックする。logger のクラッシュ時は旧メールボックス内のレコードが
+失われ、新 worker 起動時にキュー/ドロップカウンタがリセットされる。`async = true`→`false` の hot reload / configure
+では旧 async キューを最大 200ms 排水(Flush barrier と `queue_count()==0` のポーリング)してから
+同期へ切り替え、worker が停止・suspend 中で 200ms 内に排水できない場合は、後続の同期書き出しが
+同じ worker のキュー末尾へ同期レコードを積んで順序を保つ(worker 不在時は直接同期出力)。同期モードの
+書き出しも旧予約が残る場合は最大 200ms 待ち、`flush` は worker を排水したうえで timeout まで
+`queue_count()==0` をポーリングし、保留が無くなったときだけ True を返す。shutdown は `shutdown_complete`
 の後、残り猶予の範囲(`min(remaining_ms, 2000)`)で flush する。`[log]` は hot reload
 可能で、部分ローダー(`load_replay` / `load_retention` / `load_storage_path`)は解釈しない。
 詳細は [observability.md](./observability.md)。
@@ -355,7 +363,7 @@ password_env = "MQTT_PASSWORD"
 | `broker` | `mqtt://host:port` または `mqtts://host:port`。port 省略時はそれぞれ 1883 / 8883。ホスト必須。path(`/` のみは許容)・query・fragment、URL 内の credentials (`user:pass@`) は不可 |
 | `topic` | 購読 topic filter。wildcard は `+`(1 level 全体)と `#`(最終 level かつ level 全体)を許可。空・control/whitespace・混在 wildcard (`foo+` / `foo#`)・最終以外の `#` は不可。最大 65535 bytes |
 | `qos` | 任意。`0`(既定)または `1`。`2` は明示的に設定エラー、その他も不可 |
-| `client_id` | 任意。空・空白/制御文字・65535 bytes 超は不可。未指定時は接続ごとに一意な `vectum-src-*` を生成する。clean session で接続する |
+| `client_id` | 任意。空・空白/制御文字・65535 bytes 超は不可。未指定時は接続ごとに一意な `vectum-src-*` を生成する。明示値は正規化した同一 broker(scheme/host を小文字化、既定 port は mqtt 1883 / mqtts 8883 を補完、許容される末尾 `/` を無視、`mqtt` と `mqtts` は区別)上の他 MQTT source / destination と重複不可(client_id は大文字小文字区別、未指定同士は複数可)。clean session で接続する |
 | `keepalive` | 任意。秒 (1〜65535、既定 60)。待機時に PINGREQ を送り、PINGRESP が返らなければ再接続する |
 | `type_from_json` / `type_fixed` | どちらか必須(空・空白のみ不可)。`type_from_json` は有効な dotted path。HTTP の `type_from_header` は MQTT source では不可 |
 | `username` + `password` / `password_env` | 任意の User/Password 認証。username と password は両方必須。inline と env は併設不可、空・空白のみ不可、`*_env` の変数欠落はエラー。値はログ・エラーに出さない |
@@ -388,7 +396,7 @@ password_env = "MQTT_PASSWORD"
 | `topic` | publish 先。**concrete topic のみ**(`+` / `#` 禁止)。空・control/whitespace・混在 wildcard は不可。最大 65535 bytes |
 | `qos` | 任意。`0`(既定)または `1`。`2` は設定エラー |
 | `retain` | 任意 bool(既定 `false`)。PUBLISH の retain フラグへ反映。retained message の保存・配信は Broker の挙動に従う |
-| `client_id` | 任意。未指定時は永続 session ごとに 1 回一意な `vectum-dst-*` を生成し、再接続でも維持する。clean session(#107) |
+| `client_id` | 任意。未指定時は永続 session ごとに 1 回一意な `vectum-dst-*` を生成し、再接続でも維持する。明示値は正規化した同一 broker(scheme/host を小文字化、既定 port は mqtt 1883 / mqtts 8883 を補完、許容される末尾 `/` を無視、`mqtt` と `mqtts` は区別)上の他 MQTT source / destination と重複不可(client_id は大文字小文字区別、未指定同士は複数可)。clean session(#107) |
 | `keepalive` | 任意。秒 (1〜65535、既定 60)。CONNECT と keepalive PINGREQ に使う |
 | `timeout_ms` | 任意。各 publish の deadline(PUBACK(QoS 1) / PINGRESP(QoS 0) 確認まで)。未指定は `[delivery].timeout_ms` |
 | credentials | Source と同じ `username` + `password` / `password_env` 規則 |
@@ -406,9 +414,9 @@ Source / Destination には認証用の秘密を設定できる。検証規則�
 
 インライン（`hmac_secret` / `auth_bearer`）と環境変数参照（`*_env`）は**併設できない**。値が空・空白のみの場合も設定エラー。`*_env` が指す環境変数が存在しない場合も起動時エラーになる。どちらも未設定なら検証・付与しない。
 
-`auth_bearer` / `auth_bearer_env` の値は RFC 6750 の `b64token` として検証する。前後・内部の空白、タブ、CR/LF、制御文字を含む場合はインライン・環境変数とも設定エラーになり、エラー文言に値は含めない。Destination で `hmac_header = "Authorization"`（大小文字無視）と Bearer を併用すると `Authorization` が重複するため設定エラーになる。
+`auth_bearer` / `auth_bearer_env` の値は RFC 6750 の `b64token` として検証する。前後・内部の空白、タブ、CR/LF、制御文字を含む場合はインライン・環境変数とも設定エラーになり、エラー文言に値は含めない。`hmac_header` と Source の `type_from_header` は RFC 7230 の HTTP header field-name (`tchar`) のみ許可する。HMAC と Bearer の両方が有効な場合、`hmac_header = "Authorization"`（大小文字無視）は Authorization ヘッダが重複するため Source / Destination とも設定エラーになる。
 
-HMAC と Bearer は同時に設定できる。Source は両方の検証に合格しないと受理しない（AND）。Destination は両方のヘッダを送る（ただし `hmac_header` は `Authorization` 以外）。
+HMAC と Bearer は同時に設定できる。Source は両方の検証に合格しないと受理しない（AND）。Destination は両方のヘッダを送る（ただし HMAC と Bearer の両方が有効なとき `hmac_header` は `Authorization` 以外）。片方のみ有効なら `hmac_header = "Authorization"` を許可する。
 
 ```toml
 [[sources]]
@@ -439,24 +447,24 @@ auth_bearer_env = "NOTIFY_API_TOKEN"
 - transform の dotted path が空 segment を含まないこと、`select` / `drop` に重複がないこと、
   source/target の prefix 衝突や書き込み target 同士の重複・prefix 衝突がないこと、
   `type` が空・空白のみ・`*` でないこと、`set` の値が JSON 互換の TOML 値であること
-- HTTP Destination URL が http(s) であること
+- HTTP Destination URL が `http` / `https` で、ホストが非空、ポートは未指定または 1〜65535 であること
 - NATS `broker` が `nats://` / `tls://` で、ホスト・port が有効、URL 内に credentials や path/query/fragment がないこと
 - NATS source の `subject` が wildcard 規則(`*` token、最終 `>` token)を満たし、NATS destination の `subject` が concrete であること
 - NATS source の `type_from_json` / `type_fixed` のいずれかが設定され(空・空白のみ不可)、`type_from_json` は有効な dotted path で、`queue_group` が有効であること
 - MQTT `broker` が `mqtt://` / `mqtts://` で、ホスト・port が有効、URL 内に credentials や path/query/fragment がないこと
 - NATS / MQTT の FFI も同じ broker URL 規則で解析し、直接呼び出した場合も credentials・query・fragment・`/` 以外の path を拒否する(末尾 `/` は許容)
 - MQTT source の `topic` が wildcard 規則(`+` は level 全体、`#` は最終 level かつ level 全体)を満たし、MQTT destination の `topic` が concrete であること
-- MQTT `qos` が `0` または `1` であること(QoS 2 は明示的にエラー)、`keepalive` が 1〜65535、`client_id` が非空・空白/制御文字なし・65535 bytes 以下であること
+- MQTT `qos` が `0` または `1` であること(QoS 2 は明示的にエラー)、`keepalive` が 1〜65535、`client_id` が非空・空白/制御文字なし・65535 bytes 以下であること。明示された `client_id` は正規化した同一 broker(scheme/host 小文字化、既定 port mqtt 1883 / mqtts 8883 補完、許容される末尾 `/` 無視、`mqtt`/`mqtts` は区別)上の全 MQTT source / destination 間で一意であること(client_id は大文字小文字区別、未指定の自動生成は複数可)
 - MQTT source の `type_from_json` / `type_fixed` のいずれかが設定され(空・空白のみ不可、`type_from_json` は有効な dotted path)、`retain` は destination 専用のため source では設定エラーであること
 - Adapter とフィールドの組み合わせが正しいこと(HTTP / NATS / MQTT 専用フィールドの混在禁止、`type` は `http` / `nats` / `mqtt`)
 - NATS / MQTT credentials の併設・欠落・空値がなく、`*_env` が指す環境変数が存在すること(値はエラー・ログに出さない)
 - `server.port` が 1〜65535、`server.max_body_bytes` が 1 以上、delivery の timeout / retry / concurrency が正の値で、`initial_backoff_ms <= max_backoff_ms` であること
-- `[retention]` の値が 0 以上の整数であること(負数はエラー)
+- `[retention]` の値が 0 以上 100,000,000 以下の整数であること(負数・上限超過はエラー)
 - `[log].level` が `debug` / `info` / `warn` / `error` の小文字完全一致、`[log].async` が bool、`[log].queue_limit` が 1〜65536 の整数であること(既定は `info` / `false` / `1024`)
 - `hmac_secret` / `hmac_secret_env` の併設、空・空白のみの値、`hmac_secret_env` が指す環境変数の欠落は設定エラー（validate / run 時）
-- `hmac_header` が空・空白でないこと（Source / Destination とも）
+- `hmac_header` / `type_from_header` が RFC 7230 の HTTP header field-name (`tchar` のみ)であり、空・空白・colon・制御文字・非 ASCII を含まないこと（Source / Destination とも）
 - `auth_bearer` / `auth_bearer_env` の併設、空・空白のみの値、`auth_bearer_env` が指す環境変数の欠落は設定エラー（`hmac_secret` と同じ規則）。値が RFC 6750 `b64token` に反する（空白・タブ・CR/LF・制御文字など）場合も設定エラー
-- Destination で `hmac_header = "Authorization"`（大小文字無視）と Bearer Token を併用すると設定エラー（Authorization 重複防止）
+- HMAC と Bearer Token の両方が有効な場合、`hmac_header = "Authorization"`（大小文字無視）は Source / Destination とも設定エラー（Authorization 重複防止）。片方のみ有効なら許可
 - Destination / Source `type` が `http`・`nats`・`mqtt` のいずれかであること
 
 `vectum events replay` はルーティング評価に必要な `[storage] path`・source / destination 名・`[[routes]]` だけを読み、HMAC / Bearer secret と env 参照は検証しない(prune / dead 系と同じ)。

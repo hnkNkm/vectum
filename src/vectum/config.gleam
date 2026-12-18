@@ -444,14 +444,21 @@ fn decode_retention(
   Ok(Retention(succeeded_days:, dead_letter_days:, events_days:))
 }
 
+/// retention 日数の上限。`days * 86_400_000` と `now_ms - ...` が
+/// signed 64-bit に収まるよう十分な余裕を持つ値(約 27 万年)。
+const max_retention_days = 100_000_000
+
 fn retention_days(
   doc: Dict(String, Toml),
   key: List(String),
 ) -> Result(Int, List(String)) {
   let label = key_label(key)
   case tom.get_int(doc, key) {
-    Ok(value) if value >= 0 -> Ok(value)
-    Ok(_) -> ResultError([label <> " must be >= 0"])
+    Ok(value) if value >= 0 && value <= max_retention_days -> Ok(value)
+    Ok(_) ->
+      ResultError([
+        label <> " must be >= 0 and <= " <> int.to_string(max_retention_days),
+      ])
     ResultError(tom.NotFound(_)) -> Ok(0)
     ResultError(tom.WrongType(_, expected, got)) ->
       ResultError([label <> " must be " <> expected <> ", got " <> got])
@@ -1734,6 +1741,7 @@ fn validate(config: Config) -> List(String) {
     reject_empty_names(route_names, "route"),
     list.flat_map(config.sources, validate_source),
     list.flat_map(config.destinations, validate_destination),
+    validate_mqtt_client_id_uniqueness(config.sources, config.destinations),
     validate_source_paths(config.sources),
     list.flat_map(config.routes, fn(route) {
       validate_route_names(route, source_names, destination_names)
@@ -1799,16 +1807,25 @@ fn validate_source(source: Source) -> List(String) {
       }
       let selector_errors =
         list.flatten([
-          validate_type_selector(
-            "type_from_header",
-            source.type_from_header,
-            label,
-          ),
+          validate_type_from_header(source.type_from_header, label),
           validate_type_from_json(source.type_from_json, label),
           validate_type_selector("type_fixed", source.type_fixed, label),
         ])
       let hmac_errors = validate_hmac_header(source.hmac_header, label)
-      list.flatten([name_errors, type_errors, selector_errors, hmac_errors])
+      let auth_conflict_errors =
+        validate_auth_header_conflict(
+          source.hmac_secret,
+          source.hmac_header,
+          source.bearer_token,
+          label,
+        )
+      list.flatten([
+        name_errors,
+        type_errors,
+        selector_errors,
+        hmac_errors,
+        auth_conflict_errors,
+      ])
     }
     NatsSource(broker:, subject:, queue_group:, ..) -> {
       let label = "source " <> source.name
@@ -1880,6 +1897,27 @@ fn validate_type_selector(
       case string.trim(text) {
         "" -> [label <> " " <> key <> " must not be blank"]
         _ -> []
+      }
+  }
+}
+
+fn validate_type_from_header(
+  value: Option(String),
+  label: String,
+) -> List(String) {
+  case value {
+    None -> []
+    Some(text) ->
+      case string.trim(text) {
+        "" -> [label <> " type_from_header must not be blank"]
+        _ ->
+          case is_http_field_name_token(text) {
+            True -> []
+            False -> [
+              label
+              <> " type_from_header must be a valid HTTP header field name (RFC 7230 token)",
+            ]
+          }
       }
   }
 }
@@ -2251,10 +2289,86 @@ fn validate_source_paths(sources: List(Source)) -> List(String) {
   list.append(syntax, list.append(dups, collided))
 }
 
+/// RFC 7230 3.2.6 の tchar のみを許可する HTTP header field-name 検証。
+/// 空白・CR/LF・`:`・制御文字・非 ASCII をすべて拒否する。
+fn is_http_field_name_token(name: String) -> Bool {
+  case name {
+    "" -> False
+    _ ->
+      string.to_utf_codepoints(name)
+      |> list.all(fn(codepoint) {
+        is_http_tchar(string.utf_codepoint_to_int(codepoint))
+      })
+  }
+}
+
+fn is_http_tchar(code: Int) -> Bool {
+  is_ascii_alnum(code)
+  || code == 33
+  // !
+  || code == 35
+  // #
+  || code == 36
+  // $
+  || code == 37
+  // %
+  || code == 38
+  // &
+  || code == 39
+  // '
+  || code == 42
+  // *
+  || code == 43
+  // +
+  || code == 45
+  // -
+  || code == 46
+  // .
+  || code == 94
+  // ^
+  || code == 95
+  // _
+  || code == 96
+  // `
+  || code == 124
+  // |
+  || code == 126
+  // ~
+}
+
 fn validate_hmac_header(header: String, subject: String) -> List(String) {
   case string.trim(header) {
     "" -> [subject <> " hmac_header must not be empty"]
-    _ -> []
+    _ ->
+      case is_http_field_name_token(header) {
+        True -> []
+        False -> [
+          subject
+          <> " hmac_header must be a valid HTTP header field name (RFC 7230 token)",
+        ]
+      }
+  }
+}
+
+/// HMAC と Bearer の両方が有効な場合、hmac_header が Authorization だと
+/// Authorization ヘッダが重複するため設定エラーにする(大文字小文字は無視)。
+/// 片方だけ有効なら Authorization を hmac_header に使える。
+fn validate_auth_header_conflict(
+  hmac_secret: Option(String),
+  hmac_header: String,
+  bearer_token: Option(String),
+  subject: String,
+) -> List(String) {
+  case hmac_secret, bearer_token {
+    Some(_), Some(_) ->
+      case string.lowercase(hmac_header) == "authorization" {
+        True -> [
+          subject
+          <> " hmac_header must not be Authorization when both HMAC (hmac_secret/hmac_secret_env) and auth_bearer/auth_bearer_env are configured",
+        ]
+        False -> []
+      }
+    _, _ -> []
   }
 }
 
@@ -2278,43 +2392,31 @@ fn validate_timeout_ms(
 
 fn validate_destination(destination: Destination) -> List(String) {
   case destination {
-    HttpDestination(name:, url:, timeout_ms:, hmac_header:, bearer_token:, ..) -> {
-      let url_errors = case uri.parse(url) {
-        ResultError(_) -> ["destination " <> name <> " has invalid URL"]
-        Ok(parsed) ->
-          case parsed.scheme, parsed.host {
-            Some("http"), Some(_) | Some("https"), Some(_) -> []
-            Some(scheme), _ -> [
-              "destination "
-              <> name
-              <> " has invalid URL: scheme must be http or https, got "
-              <> scheme,
-            ]
-            None, _ -> ["destination " <> name <> " has invalid URL"]
-          }
-      }
-      let timeout_errors =
-        validate_timeout_ms(timeout_ms, "destination " <> name)
-      let hmac_errors =
-        validate_hmac_header(hmac_header, "destination " <> name)
-      // #79: HMAC と Bearer を併用したとき hmac_header が Authorization だと
-      // Authorization ヘッダが重複するため設定エラーにする(大文字小文字は無視)。
-      let auth_conflict = case bearer_token {
-        Some(_) ->
-          case string.lowercase(hmac_header) == "authorization" {
-            True -> [
-              "destination "
-              <> name
-              <> " hmac_header must not be Authorization when auth_bearer or auth_bearer_env is configured",
-            ]
-            False -> []
-          }
-        None -> []
-      }
-      list.append(
+    HttpDestination(
+      name:,
+      url:,
+      timeout_ms:,
+      hmac_secret:,
+      hmac_header:,
+      bearer_token:,
+    ) -> {
+      let label = "destination " <> name
+      let url_errors = validate_http_destination_url(url, name)
+      let timeout_errors = validate_timeout_ms(timeout_ms, label)
+      let hmac_errors = validate_hmac_header(hmac_header, label)
+      let auth_conflict_errors =
+        validate_auth_header_conflict(
+          hmac_secret,
+          hmac_header,
+          bearer_token,
+          label,
+        )
+      list.flatten([
         url_errors,
-        list.append(timeout_errors, list.append(hmac_errors, auth_conflict)),
-      )
+        timeout_errors,
+        hmac_errors,
+        auth_conflict_errors,
+      ])
     }
     NatsDestination(name:, broker:, subject:, timeout_ms:, ..) -> {
       let label = "destination " <> name
@@ -2350,6 +2452,127 @@ fn validate_destination(destination: Destination) -> List(String) {
         timeout_errors,
       ])
     }
+  }
+}
+
+/// HTTP Destination URL 検証。scheme は http/https、host は非空、
+/// port は未指定または 1..65535 を要求する(broker URL と同じ範囲)。
+fn validate_http_destination_url(url: String, name: String) -> List(String) {
+  let label = "destination " <> name
+  case uri.parse(url) {
+    ResultError(_) -> [label <> " has invalid URL"]
+    Ok(parsed) ->
+      case parsed.scheme {
+        None -> [label <> " has invalid URL"]
+        Some(scheme) ->
+          case scheme == "http" || scheme == "https" {
+            False -> [
+              label
+              <> " has invalid URL: scheme must be http or https, got "
+              <> scheme,
+            ]
+            True -> {
+              let host_errors = case parsed.host {
+                Some(host) if host != "" -> []
+                _ -> [label <> " has invalid URL: host must not be empty"]
+              }
+              let port_errors = case parsed.port {
+                None -> []
+                Some(port) if port >= 1 && port <= 65_535 -> []
+                Some(_) -> [
+                  label <> " has invalid URL: port must be between 1 and 65535",
+                ]
+              }
+              list.append(host_errors, port_errors)
+            }
+          }
+      }
+  }
+}
+
+/// 明示的な MQTT client_id が同じ broker 上で複数接続に使われると、
+/// broker が同一 ClientId のセッションを奪い合って再接続ループになる。
+/// source / destination の全体で `(broker, client_id)` の重複を拒否する。
+/// broker は実行時 parse_broker と同じ接続先同一性 (scheme 小文字化・
+/// host 小文字化・既定ポート補完・許容される trailing `/` の無視) で比較し、
+/// `mqtt` と `mqtts` は別トランスポートとして区別する。
+/// client_id は大文字小文字を区別し、未指定(None、自動生成)は競合しない。
+fn validate_mqtt_client_id_uniqueness(
+  sources: List(Source),
+  destinations: List(Destination),
+) -> List(String) {
+  let source_entries =
+    list.filter_map(sources, fn(source) {
+      case source.adapter {
+        MqttSource(broker:, client_id: Some(client_id), ..) ->
+          Ok(#(broker, client_id, "source " <> source.name))
+        _ -> ResultError(Nil)
+      }
+    })
+  let destination_entries =
+    list.filter_map(destinations, fn(destination) {
+      case destination {
+        MqttDestination(name:, broker:, client_id: Some(client_id), ..) ->
+          Ok(#(broker, client_id, "destination " <> name))
+        _ -> ResultError(Nil)
+      }
+    })
+  let entries = list.append(source_entries, destination_entries)
+  let #(_seen, errors) =
+    list.fold(entries, #(dict.new(), []), fn(acc, entry) {
+      let #(broker, client_id, label) = entry
+      let #(seen, errors) = acc
+      let key = case canonical_mqtt_broker_identity(broker) {
+        Ok(#(scheme, host, port)) -> #(scheme, host, port, client_id)
+        ResultError(_) -> #("raw", broker, 0, client_id)
+      }
+      case dict.get(seen, key) {
+        Ok(first_label) -> #(seen, [
+          first_label
+            <> " and "
+            <> label
+            <> " configure the same explicit MQTT client_id for the same broker; use a unique client_id per connection",
+          ..errors
+        ])
+        ResultError(_) -> #(dict.insert(seen, key, label), errors)
+      }
+    })
+  list.reverse(errors)
+}
+
+/// MQTT broker URL を実行時 parse_broker と同じ接続先同一性へ正規化する。
+/// scheme は小文字化し `mqtt`(tcp, 既定 1883) / `mqtts`(ssl, 既定 8883) を
+/// 区別する。host は小文字化し、明示ポートが無ければ scheme の既定ポートを
+/// 補完する。validator が許容する trailing `/` は同一視するため path は見ない。
+/// 構文エラーや未対応 scheme は個別検証で拒否されるため Error を返し、
+/// 呼出側は raw broker 文字列で安全に重複検出のみ継続する。
+fn canonical_mqtt_broker_identity(
+  broker: String,
+) -> Result(#(String, String, Int), Nil) {
+  case uri.parse(broker) {
+    ResultError(_) -> ResultError(Nil)
+    Ok(parsed) ->
+      case parsed.scheme, parsed.host {
+        Some(scheme), Some(host) if host != "" -> {
+          let normalized_scheme = string.lowercase(scheme)
+          let default_port = case normalized_scheme {
+            "mqtt" -> Ok(1883)
+            "mqtts" -> Ok(8883)
+            _ -> ResultError(Nil)
+          }
+          case default_port {
+            ResultError(_) -> ResultError(Nil)
+            Ok(default_port) -> {
+              let port = case parsed.port {
+                Some(port) -> port
+                None -> default_port
+              }
+              Ok(#(normalized_scheme, string.lowercase(host), port))
+            }
+          }
+        }
+        _, _ -> ResultError(Nil)
+      }
   }
 }
 

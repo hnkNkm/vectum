@@ -26,6 +26,17 @@ fn send_raw(port: Int, packet: BitArray) -> BitArray
 @external(erlang, "http_ffi", "send_raw_fast")
 fn send_raw_fast(port: Int, packet: BitArray) -> BitArray
 
+@external(erlang, "http_ffi", "send_raw_split")
+fn send_raw_split(port: Int, headers: BitArray, body: BitArray) -> BitArray
+
+@external(erlang, "http_ffi", "send_raw_late")
+fn send_raw_late(
+  port: Int,
+  first: BitArray,
+  second: BitArray,
+  delay_ms: Int,
+) -> #(BitArray, Bool)
+
 const toml = "
 [server]
 host = \"127.0.0.1\"
@@ -61,33 +72,73 @@ fn started_server() -> Int {
 /// 任意の TOML で mist を port 0 (OS 割り当て) で起動し、
 /// after_start が通知する実際のポートを返す。
 fn started_server_with(toml: String) -> Int {
+  let #(port, _store, _m, _server) = started_server_full(toml)
+  port
+}
+
+/// store / metrics / server pid も返すテスト用起動ヘルパー。
+/// 永続化されていないことの確認と後始末に使う。
+fn started_server_full(
+  toml: String,
+) -> #(Int, storage.Store, metrics.Metrics, process.Pid) {
   let assert Ok(parsed) = config.parse_with(toml, fn(_) { Error(Nil) })
   let assert Ok(store) = storage.start(":memory:")
   let assert Ok(m) = metrics.start()
   let port_subject = process.new_subject()
-  let assert Ok(_) =
+  let assert Ok(started) =
     ingress.service(parsed, store, m)
     |> mist.new
     |> mist.after_start(fn(port, _scheme, _address) {
       process.send(port_subject, port)
+      Nil
     })
     |> mist.bind("127.0.0.1")
     |> mist.port(0)
     |> mist.start
   // after_start が実ポートを送ってくる(上限付きで待つ)
   let assert Ok(port) = process.receive(port_subject, 5000)
-  port
+  #(port, store, m, started.pid)
 }
 
-fn status_line(response: BitArray) -> String {
-  let text = case bit_array.to_string(response) {
+fn event_count(store: storage.Store) -> Int {
+  case storage.call_list_events(store, None, None, 100) {
+    Ok(events) -> list.length(events)
+    Error(_) -> -1
+  }
+}
+
+fn stop_test_server(
+  server: process.Pid,
+  store: storage.Store,
+  m: metrics.Metrics,
+) -> Nil {
+  process.unlink(server)
+  process.kill(server)
+  kill_subject(store.subject)
+  kill_subject(m.subject)
+  Nil
+}
+
+fn response_text(response: BitArray) -> String {
+  case bit_array.to_string(response) {
     Ok(text) -> text
     Error(_) -> ""
   }
+}
+
+fn status_line(response: BitArray) -> String {
+  let text = response_text(response)
   case string.split(text, "\r\n") {
     [first, ..] -> first
     [] -> text
   }
+}
+
+fn assert_connection_close_header(response: BitArray) -> Nil {
+  let text = string.lowercase(response_text(response))
+  assert string.contains(text, "connection: close")
+  assert !string.contains(text, "connection: keep-alive")
+  Nil
 }
 
 fn chunked_packet(body: String) -> BitArray {
@@ -123,6 +174,34 @@ fn content_length_packet_to(path: String, body: String) -> BitArray {
     <> "\r\n"
     <> body,
   )
+}
+
+fn raw_post_headers_with_connection(
+  headers: List(#(String, String)),
+  connection: String,
+) -> BitArray {
+  let extra =
+    list.fold(headers, "", fn(acc, header) {
+      acc <> header.0 <> ": " <> header.1 <> "\r\n"
+    })
+  bit_array.from_string(
+    "POST /events/internal HTTP/1.1\r\n"
+    <> "host: 127.0.0.1\r\n"
+    <> "content-type: application/json\r\n"
+    <> extra
+    <> "connection: "
+    <> connection
+    <> "\r\n"
+    <> "\r\n",
+  )
+}
+
+fn raw_post_headers(headers: List(#(String, String))) -> BitArray {
+  raw_post_headers_with_connection(headers, "close")
+}
+
+fn raw_post_packet(headers: List(#(String, String)), body: String) -> BitArray {
+  bit_array.append(raw_post_headers(headers), bit_array.from_string(body))
 }
 
 // Task C: sources.path をそのまま受信パスとして照合する。
@@ -169,6 +248,7 @@ pub fn chunked_body_over_limit_is_rejected_test() {
   let body = string.join(list.repeat("x", 64), "")
   let response = send_raw(port, chunked_packet(body))
   assert string.starts_with(status_line(response), "HTTP/1.1 413")
+  assert_connection_close_header(response)
 }
 
 pub fn content_length_over_limit_is_rejected_test() {
@@ -176,6 +256,7 @@ pub fn content_length_over_limit_is_rejected_test() {
   let body = string.join(list.repeat("x", 64), "")
   let response = send_raw(port, content_length_packet(body))
   assert string.starts_with(status_line(response), "HTTP/1.1 413")
+  assert_connection_close_header(response)
 }
 
 pub fn small_body_is_accepted_test() {
@@ -183,6 +264,309 @@ pub fn small_body_is_accepted_test() {
   let body = "{\"type\":\"ping\"}"
   let response = send_raw(port, content_length_packet(body))
   assert string.starts_with(status_line(response), "HTTP/1.1 202")
+}
+
+// ---- Content-Length framing / max_body_bytes enforcement ----
+
+const ping_body = "{\"type\":\"ping\"}"
+
+fn big_ping_body() -> String {
+  "{\"type\":\"ping\",\"data\":\""
+  <> string.join(list.repeat("x", 64), "")
+  <> "\"}"
+}
+
+pub fn validate_content_length_headers_test() {
+  assert ingress.validate_content_length([], 32)
+    == Error(ingress.MissingContentLength)
+  assert ingress.validate_content_length([#("content-length", "15")], 32)
+    == Ok(15)
+  // ヘッダ名の大文字小文字と前後空白を許容する。
+  assert ingress.validate_content_length([#("Content-Length", " 15 ")], 32)
+    == Ok(15)
+  assert ingress.validate_content_length([#("content-length", "")], 32)
+    == Error(ingress.InvalidContentLength)
+  assert ingress.validate_content_length([#("content-length", "0")], 32)
+    == Error(ingress.InvalidContentLength)
+  assert ingress.validate_content_length([#("content-length", "abc")], 32)
+    == Error(ingress.InvalidContentLength)
+  assert ingress.validate_content_length([#("content-length", "-1")], 32)
+    == Error(ingress.InvalidContentLength)
+  assert ingress.validate_content_length([#("content-length", "+1")], 32)
+    == Error(ingress.InvalidContentLength)
+  assert ingress.validate_content_length([#("content-length", "33")], 32)
+    == Error(ingress.ExcessContentLength)
+  // 複数ヘッダ・カンマ区切りの複数値は保守的に拒否する。
+  assert ingress.validate_content_length(
+      [#("content-length", "15"), #("Content-Length", "15")],
+      32,
+    )
+    == Error(ingress.InvalidContentLength)
+  assert ingress.validate_content_length(
+      [#("content-length", "15"), #("content-length", "abc")],
+      32,
+    )
+    == Error(ingress.InvalidContentLength)
+  assert ingress.validate_content_length([#("content-length", "15, 15")], 32)
+    == Error(ingress.InvalidContentLength)
+}
+
+pub fn missing_content_length_is_rejected_without_persist_test() {
+  let #(port, store, m, server) = started_server_full(toml)
+  let response = send_raw_fast(port, raw_post_packet([], ping_body))
+  assert string.starts_with(status_line(response), "HTTP/1.1 411")
+  assert_connection_close_header(response)
+  assert event_count(store) == 0
+  stop_test_server(server, store, m)
+}
+
+pub fn zero_content_length_is_rejected_without_persist_test() {
+  let #(port, store, m, server) = started_server_full(toml)
+  let response =
+    send_raw_fast(port, raw_post_packet([#("Content-Length", "0")], ping_body))
+  assert string.starts_with(status_line(response), "HTTP/1.1 400")
+  assert_connection_close_header(response)
+  assert event_count(store) == 0
+  stop_test_server(server, store, m)
+}
+
+pub fn non_numeric_content_length_is_rejected_without_persist_test() {
+  let #(port, store, m, server) = started_server_full(toml)
+  let response =
+    send_raw_fast(
+      port,
+      raw_post_packet([#("content-length", "abc")], ping_body),
+    )
+  assert string.starts_with(status_line(response), "HTTP/1.1 400")
+  assert !string.contains(status_line(response), "500")
+  assert_connection_close_header(response)
+  assert event_count(store) == 0
+  stop_test_server(server, store, m)
+}
+
+pub fn negative_content_length_is_rejected_without_persist_test() {
+  let #(port, store, m, server) = started_server_full(toml)
+  let response =
+    send_raw_fast(port, raw_post_packet([#("content-length", "-1")], ping_body))
+  assert string.starts_with(status_line(response), "HTTP/1.1 400")
+  assert !string.contains(status_line(response), "500")
+  assert_connection_close_header(response)
+  assert event_count(store) == 0
+  stop_test_server(server, store, m)
+}
+
+pub fn shorter_content_length_is_rejected_without_500_test() {
+  // 15-byte body に対して Content-Length: 5。バッファに余剰があるケース。
+  let #(port, store, m, server) = started_server_full(toml)
+  let response =
+    send_raw_fast(port, raw_post_packet([#("content-length", "5")], ping_body))
+  assert string.starts_with(status_line(response), "HTTP/1.1 400")
+  assert !string.contains(status_line(response), "500")
+  assert_connection_close_header(response)
+  assert event_count(store) == 0
+  stop_test_server(server, store, m)
+}
+
+pub fn content_length_over_max_rejects_oversized_event_without_persist_test() {
+  let #(port, store, m, server) = started_server_full(toml)
+  let body = big_ping_body()
+  let response =
+    send_raw_fast(
+      port,
+      raw_post_packet(
+        [#("content-length", int.to_string(string.byte_size(body)))],
+        body,
+      ),
+    )
+  assert string.starts_with(status_line(response), "HTTP/1.1 413")
+  assert_connection_close_header(response)
+  assert event_count(store) == 0
+  stop_test_server(server, store, m)
+}
+
+pub fn valid_content_length_coalesced_body_is_accepted_and_persisted_test() {
+  let #(port, store, m, server) = started_server_full(toml)
+  let response =
+    send_raw_fast(
+      port,
+      raw_post_packet(
+        [#("Content-Length", int.to_string(string.byte_size(ping_body)))],
+        ping_body,
+      ),
+    )
+  assert string.starts_with(status_line(response), "HTTP/1.1 202")
+  assert !string.contains(
+    string.lowercase(response_text(response)),
+    "connection: close",
+  )
+  assert event_count(store) == 1
+  stop_test_server(server, store, m)
+}
+
+pub fn split_headers_and_body_are_accepted_test() {
+  let #(port, store, m, server) = started_server_full(toml)
+  let response =
+    send_raw_split(
+      port,
+      raw_post_headers([
+        #("content-length", int.to_string(string.byte_size(ping_body))),
+      ]),
+      bit_array.from_string(ping_body),
+    )
+  assert string.starts_with(status_line(response), "HTTP/1.1 202")
+  assert !string.contains(
+    string.lowercase(response_text(response)),
+    "connection: close",
+  )
+  assert event_count(store) == 1
+  stop_test_server(server, store, m)
+}
+
+pub fn split_headers_and_shorter_content_length_is_rejected_without_500_test() {
+  let #(port, store, m, server) = started_server_full(toml)
+  let response =
+    send_raw_split(
+      port,
+      raw_post_headers([#("content-length", "5")]),
+      bit_array.from_string(ping_body),
+    )
+  assert string.starts_with(status_line(response), "HTTP/1.1 400")
+  assert !string.contains(status_line(response), "500")
+  assert event_count(store) == 0
+  stop_test_server(server, store, m)
+}
+
+pub fn multiple_content_length_values_in_one_header_are_rejected_test() {
+  let #(port, store, m, server) = started_server_full(toml)
+  let response =
+    send_raw_fast(
+      port,
+      raw_post_packet([#("content-length", "15, 15")], ping_body),
+    )
+  assert string.starts_with(status_line(response), "HTTP/1.1 400")
+  assert_connection_close_header(response)
+  assert event_count(store) == 0
+  stop_test_server(server, store, m)
+}
+
+pub fn duplicate_content_length_headers_do_not_500_test() {
+  // mist は parse 時に同名ヘッダを Dict で潰すため、ハンドラからは最後の
+  // 値だけが見える。ここでは後の値が不正なケースで 400 を確認する
+  // (複数値リスト自体の拒否は validate_content_length_headers_test で検証)。
+  let #(port, store, m, server) = started_server_full(toml)
+  let response =
+    send_raw_fast(
+      port,
+      raw_post_packet(
+        [#("content-length", "15"), #("Content-Length", "abc")],
+        ping_body,
+      ),
+    )
+  assert string.starts_with(status_line(response), "HTTP/1.1 400")
+  assert !string.contains(status_line(response), "500")
+  assert_connection_close_header(response)
+  assert event_count(store) == 0
+  stop_test_server(server, store, m)
+}
+
+pub fn equal_duplicate_content_length_headers_residual_test() {
+  // Mist 6.0.3 の mist/internal/http.gleam:94-106 は parse_headers で同名
+  // ヘッダを Dict に insert し、:340-343 で dict.to_list して
+  // Request.headers を作る(last wins)。そのため ingress には最後の 1 値
+  // しか届かず、等しい重複 Content-Length は単一の有効ヘッダと区別できない。
+  // このテストは現状の振る舞い (202 で受理) を残存制約として記録する。
+  let #(port, store, m, server) = started_server_full(toml)
+  let response =
+    send_raw_fast(
+      port,
+      raw_post_packet(
+        [#("content-length", "15"), #("Content-Length", "15")],
+        ping_body,
+      ),
+    )
+  assert string.starts_with(status_line(response), "HTTP/1.1 202")
+  assert event_count(store) == 1
+  stop_test_server(server, store, m)
+}
+
+pub fn conflicting_duplicate_content_length_headers_residual_test() {
+  // 同じく last-wins で潰れるため、最後の値がボディ長と一致する衝突重複
+  // Content-Length は ingress から検出できない。ここでは最後の 15 が採用され
+  // 202 で受理される現状を残存制約として記録する。
+  let #(port, store, m, server) = started_server_full(toml)
+  let response =
+    send_raw_fast(
+      port,
+      raw_post_packet(
+        [#("content-length", "5"), #("content-length", "15")],
+        ping_body,
+      ),
+    )
+  assert string.starts_with(status_line(response), "HTTP/1.1 202")
+  assert event_count(store) == 1
+  stop_test_server(server, store, m)
+}
+
+pub fn duplicate_transfer_encoding_headers_are_rejected_test() {
+  // Mist は重複 Transfer-Encoding も Dict で last-wins に潰すが、任意の
+  // Transfer-Encoding ヘッダを拒否するため、後に identity が残っても
+  // chunked を隠して受理される経路はない(chunked 値は従来どおり 413)。
+  let #(port, store, m, server) = started_server_full(toml)
+  let chunked_response =
+    send_raw_fast(
+      port,
+      raw_post_packet(
+        [#("transfer-encoding", "chunked"), #("Transfer-Encoding", "chunked")],
+        ping_body,
+      ),
+    )
+  assert string.starts_with(status_line(chunked_response), "HTTP/1.1 413")
+  assert_connection_close_header(chunked_response)
+
+  let hidden_chunked_response =
+    send_raw_fast(
+      port,
+      raw_post_packet(
+        [#("transfer-encoding", "chunked"), #("transfer-encoding", "identity")],
+        ping_body,
+      ),
+    )
+  assert string.starts_with(
+    status_line(hidden_chunked_response),
+    "HTTP/1.1 400",
+  )
+  assert_connection_close_header(hidden_chunked_response)
+  assert event_count(store) == 0
+  stop_test_server(server, store, m)
+}
+
+pub fn framing_errors_close_connection_and_ignore_delayed_pipelined_request_test() {
+  // フレーミングエラーのヘッダだけを先に送り、後から body を装った有効な
+  // 次リクエストを送る。connection: close で切断されるため、次リクエストは
+  // 処理されずイベントも永続化されない。
+  let #(port, store, m, server) = started_server_full(toml)
+  let big_len = int.to_string(string.byte_size(big_ping_body()))
+  let cases: List(#(List(#(String, String)), String)) = [
+    #([], "HTTP/1.1 411"),
+    #([#("content-length", "abc")], "HTTP/1.1 400"),
+    #([#("content-length", "0")], "HTTP/1.1 400"),
+    #([#("content-length", "-1")], "HTTP/1.1 400"),
+    #([#("content-length", big_len)], "HTTP/1.1 413"),
+    #([#("transfer-encoding", "chunked")], "HTTP/1.1 413"),
+    #([#("transfer-encoding", "gzip")], "HTTP/1.1 400"),
+  ]
+  list.each(cases, fn(test_case) {
+    let #(headers, expected_status) = test_case
+    let first = raw_post_headers_with_connection(headers, "keep-alive")
+    let second = content_length_packet(ping_body)
+    let #(response, closed) = send_raw_late(port, first, second, 30)
+    assert string.starts_with(status_line(response), expected_status)
+    assert_connection_close_header(response)
+    assert !string.contains(response_text(response), "202 Accepted")
+    assert closed
+  })
+  assert event_count(store) == 0
+  stop_test_server(server, store, m)
 }
 
 // --- Task C: custom sources.path routing (#39) ---

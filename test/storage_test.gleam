@@ -7,6 +7,7 @@ import gleam/option.{type Option, None, Some}
 import gleam/string
 import simplifile
 import sqlight
+import vectum/clock
 import vectum/event
 import vectum/storage
 
@@ -2883,4 +2884,677 @@ pub fn single_accept_stays_one_transaction_test() {
   process.unlink(store_pid)
   process.kill(store_pid)
   Nil
+}
+
+// ---- RPC timeout cancellation, mailbox discard, and claim deadlines ----
+
+fn timeout_error() -> sqlight.Error {
+  sqlight.SqlightError(sqlight.BusyTimeout, "storage call timeout", -1)
+}
+
+fn raw_claim_deadline(conn: sqlight.Connection, id: String) -> Option(Int) {
+  let assert Ok(rows) =
+    sqlight.query(
+      "select claim_deadline_ms from deliveries where id = ?",
+      on: conn,
+      with: [sqlight.text(id)],
+      expecting: {
+        use value <- decode.field(0, decode.optional(decode.int))
+        decode.success(value)
+      },
+    )
+  case rows {
+    [value] -> value
+    _ -> None
+  }
+}
+
+/// 呼出側タイムアウト後に fake store が遅延返信しても、呼出側の
+/// メールボックスには残らず BusyTimeout が返ること。
+pub fn call_timeout_discards_late_reply_from_delayed_store_test() {
+  let baseline = message_queue_len(process.self())
+  let ready: process.Subject(process.Subject(storage.Message)) =
+    process.new_subject()
+  let replied: process.Subject(Nil) = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      let subject: process.Subject(storage.Message) = process.new_subject()
+      process.send(ready, subject)
+      let reply = case process.receive(subject, 2000) {
+        Ok(storage.Accept(reply:, ..)) -> reply
+        _ -> panic as "expected Accept request"
+      }
+      process.sleep(80)
+      process.send(reply, Ok([]))
+      process.send(replied, Nil)
+      Nil
+    })
+  let assert Ok(subject) = process.receive(ready, 1000)
+  let store = storage.Store(subject)
+  let timeout_ms = 30
+  let deadline_ms = clock.now_ms() + timeout_ms
+  let result =
+    storage.call_with_timeout(store, timeout_ms, fn(reply) {
+      storage.Accept(
+        reply:,
+        event: sample_event("evt-late-reply"),
+        destinations: ["ci"],
+        payloads: [None],
+        now_ms: 1000,
+        delivery_ids: ["d-late-reply"],
+        deadline_ms:,
+      )
+    })
+  assert result == Error(timeout_error())
+  let assert Ok(Nil) = process.receive(replied, 2000)
+  process.sleep(20)
+  assert message_queue_len(process.self()) == baseline
+}
+
+/// 実 storage actor が停止中にタイムアウトした Accept は、再開後に
+/// 期限切れとして破棄され、state を変更せず遅延返信も漏れないこと。
+pub fn queued_accept_after_timeout_does_not_mutate_real_actor_test() {
+  let assert Ok(store) = storage.start(":memory:")
+  let assert Ok(store_pid) = process.subject_owner(store.subject)
+  let baseline = message_queue_len(process.self())
+  suspend(store_pid)
+  let timeout_ms = 120
+  let deadline_ms = clock.now_ms() + timeout_ms
+  let result =
+    storage.call_with_timeout(store, timeout_ms, fn(reply) {
+      storage.Accept(
+        reply:,
+        event: sample_event("evt-timeout-real"),
+        destinations: ["ci"],
+        payloads: [None],
+        now_ms: 1000,
+        delivery_ids: ["d-timeout-real"],
+        deadline_ms:,
+      )
+    })
+  assert result == Error(timeout_error())
+  assert wait_until(fn() { message_queue_len(store_pid) >= 1 }, 1000)
+  assert message_queue_len(process.self()) == baseline
+  resume(store_pid)
+  let assert Ok(Nil) = storage.call_ping(store)
+  assert storage.call_list_events(store, None, None, 10) == Ok([])
+  assert storage.call_pending_count(store) == Ok(0)
+  process.sleep(30)
+  assert message_queue_len(process.self()) == baseline
+  process.unlink(store_pid)
+  process.kill(store_pid)
+  assert wait_until(fn() { !process.is_alive(store_pid) }, 1000)
+}
+
+/// 期限切れの Accept / ClaimDue / PruneBatch / ReapStale は実行されず
+/// BusyTimeout を返し、DB を変更しないこと。
+pub fn expired_requests_reply_busy_timeout_without_mutation_test() {
+  let path = "tmp/vectum-expired-rpc-test.db"
+  let _ = simplifile.create_directory("tmp")
+  remove_db(path)
+  let now = 100 * day_ms
+  let assert Ok(conn) = storage.connect(path)
+  let assert Ok(Nil) = storage.migrate(conn)
+  insert_event_at(conn, "e-rpc-pending", 1000)
+  insert_delivery_at(
+    conn,
+    "d-rpc-pending",
+    "e-rpc-pending",
+    "ci",
+    "pending",
+    1000,
+  )
+  insert_event_at(conn, "e-rpc-old", 1000)
+  insert_delivery_at(conn, "d-rpc-old", "e-rpc-old", "ci", "succeeded", 1000)
+  insert_event_at(conn, "e-rpc-deliv", 1000)
+  insert_delivery_at(
+    conn,
+    "d-rpc-deliv",
+    "e-rpc-deliv",
+    "ci",
+    "delivering",
+    1000,
+  )
+  let assert Ok(Nil) = sqlight.close(conn)
+
+  let assert Ok(store) = storage.start(path)
+  let assert Ok(store_pid) = process.subject_owner(store.subject)
+  let accept_reply = process.new_subject()
+  let claim_reply = process.new_subject()
+  let prune_reply = process.new_subject()
+  let reap_reply = process.new_subject()
+  suspend(store_pid)
+  process.send(
+    store.subject,
+    storage.Accept(
+      reply: accept_reply,
+      event: sample_event("evt-rpc-expired"),
+      destinations: ["ci"],
+      payloads: [None],
+      now_ms: 1000,
+      delivery_ids: ["d-rpc-expired"],
+      deadline_ms: 0,
+    ),
+  )
+  process.send(
+    store.subject,
+    storage.ClaimDue(
+      reply: claim_reply,
+      now_ms: now,
+      limit: 10,
+      deadlines: [#("ci", now + 100_000)],
+      fallback_deadline_ms: Some(now + 100_000),
+      deadline_ms: 0,
+    ),
+  )
+  process.send(
+    store.subject,
+    storage.PruneBatch(
+      reply: prune_reply,
+      now_ms: now,
+      retention: storage.Retention(1, 0, 0),
+      limit: 10,
+      deadline_ms: 0,
+    ),
+  )
+  process.send(
+    store.subject,
+    storage.ReapStaleWithThresholds(
+      reply: reap_reply,
+      thresholds: [#("ci", 10_000)],
+      fallback_ms: 10_000,
+      now_ms: now,
+      deadline_ms: 0,
+    ),
+  )
+  resume(store_pid)
+  assert process.receive(accept_reply, 2000) == Ok(Error(timeout_error()))
+  assert process.receive(claim_reply, 2000) == Ok(Error(timeout_error()))
+  assert process.receive(prune_reply, 2000) == Ok(Error(timeout_error()))
+  assert process.receive(reap_reply, 2000) == Ok(Error(timeout_error()))
+
+  let assert Ok(events) = storage.call_list_events(store, None, None, 10)
+  let event_ids = list.map(events, fn(e) { e.id })
+  assert list.sort(event_ids, by: string.compare)
+    == ["e-rpc-deliv", "e-rpc-old", "e-rpc-pending"]
+  let assert Ok(d_old) = storage.call_get_delivery(store, "d-rpc-old")
+  assert d_old.status == storage.Succeeded
+  let assert Ok(d_deliv) = storage.call_get_delivery(store, "d-rpc-deliv")
+  assert d_deliv.status == storage.Delivering
+  assert d_deliv.updated_at == 1000
+  let assert Ok(d_pending) = storage.call_get_delivery(store, "d-rpc-pending")
+  assert d_pending.status == storage.Pending
+
+  process.unlink(store_pid)
+  process.kill(store_pid)
+  assert wait_until(fn() { !process.is_alive(store_pid) }, 1000)
+  remove_db(path)
+}
+
+/// 同じ coalesced Accept バッチに期限切れと有効項目が混在しても、
+/// 期限切れだけ BusyTimeout にして有効項目だけをコミットすること。
+pub fn coalesced_accept_skips_mixed_expired_items_test() {
+  let assert Ok(store) = storage.start(":memory:")
+  let assert Ok(store_pid) = process.subject_owner(store.subject)
+  let expired_1 = process.new_subject()
+  let active = process.new_subject()
+  let expired_2 = process.new_subject()
+  suspend(store_pid)
+  let future = clock.now_ms() + 10_000
+  process.send(
+    store.subject,
+    storage.Accept(
+      reply: expired_1,
+      event: sample_event("evt-mix-expired-1"),
+      destinations: ["ci"],
+      payloads: [None],
+      now_ms: 1000,
+      delivery_ids: ["d-mix-expired-1"],
+      deadline_ms: 0,
+    ),
+  )
+  process.send(
+    store.subject,
+    storage.Accept(
+      reply: active,
+      event: sample_event("evt-mix-active"),
+      destinations: ["ci"],
+      payloads: [None],
+      now_ms: 1000,
+      delivery_ids: ["d-mix-active"],
+      deadline_ms: future,
+    ),
+  )
+  process.send(
+    store.subject,
+    storage.Accept(
+      reply: expired_2,
+      event: sample_event("evt-mix-expired-2"),
+      destinations: ["ci"],
+      payloads: [None],
+      now_ms: 1000,
+      delivery_ids: ["d-mix-expired-2"],
+      deadline_ms: 0,
+    ),
+  )
+  resume(store_pid)
+  assert process.receive(expired_1, 2000) == Ok(Error(timeout_error()))
+  assert process.receive(expired_2, 2000) == Ok(Error(timeout_error()))
+  let assert Ok(Ok([delivery])) = process.receive(active, 2000)
+  assert delivery.id == "d-mix-active"
+  assert delivery.event_id == "evt-mix-active"
+  let assert Ok(events) = storage.call_list_events(store, None, None, 10)
+  assert list.map(events, fn(e) { e.id }) == ["evt-mix-active"]
+  assert storage.call_pending_count(store) == Ok(1)
+  process.unlink(store_pid)
+  process.kill(store_pid)
+  assert wait_until(fn() { !process.is_alive(store_pid) }, 1000)
+}
+
+/// coalesced Accept が全件期限切れならトランザクションを開始せず、
+/// すべてに BusyTimeout を返して何も永続化しないこと。
+pub fn coalesced_accept_all_expired_skips_transaction_test() {
+  let assert Ok(store) = storage.start(":memory:")
+  let assert Ok(store_pid) = process.subject_owner(store.subject)
+  let collector = trace_start(store_pid)
+  let reply_1 = process.new_subject()
+  let reply_2 = process.new_subject()
+  suspend(store_pid)
+  process.send(
+    store.subject,
+    storage.Accept(
+      reply: reply_1,
+      event: sample_event("evt-all-expired-1"),
+      destinations: ["ci"],
+      payloads: [None],
+      now_ms: 1000,
+      delivery_ids: ["d-all-expired-1"],
+      deadline_ms: 0,
+    ),
+  )
+  process.send(
+    store.subject,
+    storage.Accept(
+      reply: reply_2,
+      event: sample_event("evt-all-expired-2"),
+      destinations: ["ci"],
+      payloads: [None],
+      now_ms: 1000,
+      delivery_ids: ["d-all-expired-2"],
+      deadline_ms: 0,
+    ),
+  )
+  resume(store_pid)
+  assert process.receive(reply_1, 2000) == Ok(Error(timeout_error()))
+  assert process.receive(reply_2, 2000) == Ok(Error(timeout_error()))
+  process.sleep(20)
+  let #(begins, commits, rollbacks, _) = trace_counts(collector)
+  trace_stop(store_pid, collector)
+  assert begins == 0
+  assert commits == 0
+  assert rollbacks == 0
+  assert storage.call_list_events(store, None, None, 10) == Ok([])
+  assert storage.call_pending_count(store) == Ok(0)
+  process.unlink(store_pid)
+  process.kill(store_pid)
+  assert wait_until(fn() { !process.is_alive(store_pid) }, 1000)
+}
+
+pub fn migration_adds_nullable_claim_deadline_idempotently_test() {
+  let assert Ok(conn) = storage.connect(":memory:")
+  let assert Ok(Nil) = sqlight.exec(old_deliveries_schema, conn)
+  assert !list.contains(
+    table_column_names(conn, "deliveries"),
+    "claim_deadline_ms",
+  )
+  let assert Ok(_) =
+    sqlight.query(
+      "insert into events
+       (id, source, event_type, timestamp, received_at, payload, metadata)
+       values ('evt-old-dl', 'github', 'push',
+               '2026-01-01T00:00:00.000Z', 1000,
+               '{\"ref\":\"main\"}', '{}')",
+      on: conn,
+      with: [],
+      expecting: decode.success(Nil),
+    )
+  insert_old_delivery_row(conn, "old-dl", "evt-old-dl")
+  let assert Ok(Nil) = storage.migrate(conn)
+  assert list.contains(
+    table_column_names(conn, "deliveries"),
+    "claim_deadline_ms",
+  )
+  assert raw_claim_deadline(conn, "old-dl") == None
+  let assert Ok(Nil) = storage.migrate(conn)
+  let assert Ok(Nil) = storage.migrate(conn)
+  assert raw_claim_deadline(conn, "old-dl") == None
+  let assert Ok([old]) = storage.claim_due(conn, 1000, 10)
+  assert old.id == "old-dl"
+}
+
+pub fn claim_due_with_deadlines_honors_deadlines_and_clears_on_terminal_test() {
+  use conn <- with_db
+  let assert Ok(_) =
+    storage.accept(conn, sample_event("evt-deadline"), ["fast", "slow"], 1000, [
+      "d-dl-fast",
+      "d-dl-slow",
+    ])
+  assert storage.claim_budget_ms(5000)
+    == 5000 + 2 * storage.call_timeout_ms + storage.claim_budget_margin_ms
+  let fast_deadline = storage.claim_deadline_at(1000, 5000)
+  let slow_deadline = storage.claim_deadline_at(1000, 60_000)
+  let assert Ok(claimed) =
+    storage.claim_due_with_deadlines(
+      conn,
+      1000,
+      10,
+      [#("fast", fast_deadline), #("slow", slow_deadline)],
+      slow_deadline,
+    )
+  assert list.length(claimed) == 2
+  assert raw_claim_deadline(conn, "d-dl-fast") == Some(fast_deadline)
+  assert raw_claim_deadline(conn, "d-dl-slow") == Some(slow_deadline)
+
+  let thresholds = [#("fast", 10_000), #("slow", 120_000)]
+  // 旧来の閾値(updated_at+10s)は過ぎているが claim 期限内なので reap しない
+  let assert Ok(0) =
+    storage.reap_stale_delivering_with_thresholds(
+      conn,
+      thresholds,
+      120_000,
+      fast_deadline - 1,
+    )
+  assert raw_claim_deadline(conn, "d-dl-fast") == Some(fast_deadline)
+  let assert Ok(1) =
+    storage.reap_stale_delivering_with_thresholds(
+      conn,
+      thresholds,
+      120_000,
+      fast_deadline,
+    )
+  let assert Ok(d_fast) = storage.get_delivery(conn, "d-dl-fast")
+  assert d_fast.status == storage.Pending
+  assert raw_claim_deadline(conn, "d-dl-fast") == None
+  let assert Ok(d_slow) = storage.get_delivery(conn, "d-dl-slow")
+  assert d_slow.status == storage.Delivering
+  let assert Ok(1) =
+    storage.reap_stale_delivering_with_thresholds(
+      conn,
+      thresholds,
+      120_000,
+      slow_deadline,
+    )
+
+  // Mark 系は claim_deadline_ms をクリアする。
+  let assert Ok(reclaimed) =
+    storage.claim_due_with_deadlines(
+      conn,
+      2000,
+      10,
+      [#("fast", 50_000)],
+      60_000,
+    )
+  let assert Ok(fast_again) =
+    list.find(reclaimed, fn(d) { d.id == "d-dl-fast" })
+  assert raw_claim_deadline(conn, "d-dl-fast") == Some(50_000)
+  assert raw_claim_deadline(conn, "d-dl-slow") == Some(60_000)
+  let assert Ok(1) =
+    storage.mark_retry(
+      conn,
+      fast_again.id,
+      1,
+      9000,
+      "retry",
+      2000,
+      fast_again.updated_at,
+    )
+  assert raw_claim_deadline(conn, "d-dl-fast") == None
+  assert raw_claim_deadline(conn, "d-dl-slow") == Some(60_000)
+  let assert Ok([retried]) =
+    storage.claim_due_with_deadlines(
+      conn,
+      9000,
+      10,
+      [#("fast", 70_000)],
+      70_000,
+    )
+  assert retried.id == "d-dl-fast"
+  let assert Ok(1) =
+    storage.mark_success(conn, retried.id, 2, 9001, retried.updated_at)
+  assert raw_claim_deadline(conn, "d-dl-fast") == None
+
+  let assert Ok(_) =
+    storage.accept(conn, sample_event("evt-deadline-dead"), ["fast"], 10_000, [
+      "d-dl-dead",
+    ])
+  let assert Ok([dead_claim]) =
+    storage.claim_due_with_deadlines(
+      conn,
+      10_000,
+      10,
+      [#("fast", 80_000)],
+      80_000,
+    )
+  assert raw_claim_deadline(conn, "d-dl-dead") == Some(80_000)
+  let assert Ok(1) =
+    storage.mark_dead(
+      conn,
+      dead_claim.id,
+      1,
+      "dead",
+      10_001,
+      dead_claim.updated_at,
+    )
+  assert raw_claim_deadline(conn, "d-dl-dead") == None
+  let assert Ok(1) = storage.retry_dead(conn, "d-dl-dead", 10_002)
+  assert raw_claim_deadline(conn, "d-dl-dead") == None
+
+  let assert Ok([recover_claim]) =
+    storage.claim_due_with_deadlines(
+      conn,
+      10_002,
+      10,
+      [#("fast", 90_000)],
+      90_000,
+    )
+  assert raw_claim_deadline(conn, "d-dl-dead") == Some(90_000)
+  let assert Ok(_) = storage.recover(conn, 10_003)
+  let assert Ok(d_dead) = storage.get_delivery(conn, "d-dl-dead")
+  assert d_dead.status == storage.Pending
+  assert raw_claim_deadline(conn, "d-dl-dead") == None
+  let _ = recover_claim
+  Nil
+}
+
+pub fn legacy_null_claim_deadline_falls_back_to_threshold_test() {
+  use conn <- with_db
+  let assert Ok(_) =
+    storage.accept(conn, sample_event("evt-legacy-dl"), ["ci"], 1000, [
+      "d-legacy-dl",
+    ])
+  let assert Ok([claimed]) = storage.claim_due(conn, 1000, 10)
+  assert raw_claim_deadline(conn, claimed.id) == None
+  let assert Ok(0) =
+    storage.reap_stale_delivering_with_thresholds(
+      conn,
+      [#("ci", 10_000)],
+      10_000,
+      claimed.updated_at + 9999,
+    )
+  let assert Ok(1) =
+    storage.reap_stale_delivering_with_thresholds(
+      conn,
+      [#("ci", 10_000)],
+      10_000,
+      claimed.updated_at + 10_000,
+    )
+  let assert Ok(row) = storage.get_delivery(conn, claimed.id)
+  assert row.status == storage.Pending
+
+  insert_event_at(conn, "e-null-dl", 2000)
+  insert_delivery_at(
+    conn,
+    "d-null-dl",
+    "e-null-dl",
+    "unknown",
+    "delivering",
+    2000,
+  )
+  assert raw_claim_deadline(conn, "d-null-dl") == None
+  let assert Ok(0) =
+    storage.reap_stale_delivering_with_thresholds(
+      conn,
+      [#("ci", 10_000)],
+      50_000,
+      51_999,
+    )
+  let assert Ok(1) =
+    storage.reap_stale_delivering_with_thresholds(
+      conn,
+      [#("ci", 10_000)],
+      50_000,
+      52_000,
+    )
+  let assert Ok(d_null) = storage.get_delivery(conn, "d-null-dl")
+  assert d_null.status == storage.Pending
+}
+
+// ---- read-only WAL sidecar behavior ----
+
+/// checkpoint 済みで -wal/-shm が無い WAL モード DB を読み取り専用で開いても、
+/// dry-run を含め sidecar を作成せず、DB とディレクトリのファイル状態を変えないこと。
+pub fn readonly_prune_dry_run_does_not_create_wal_sidecars_test() {
+  let dir = "tmp/vectum-readonly-no-sidecars-test"
+  let path = dir <> "/router.db"
+  let _ = simplifile.create_directory("tmp")
+  let _ = simplifile.delete(dir)
+  let assert Ok(_) = simplifile.create_directory_all(dir)
+
+  let assert Ok(conn) = storage.connect(path)
+  let assert Ok(Nil) = storage.migrate(conn)
+  let assert Ok([_]) =
+    storage.accept(conn, sample_event("evt-ro-nosidecar"), ["ci"], 1000, [
+      "ro-nosidecar",
+    ])
+  let assert Ok([claimed]) = storage.claim_due(conn, 1000, 10)
+  let assert Ok(1) =
+    storage.mark_success(conn, claimed.id, 1, 1500, claimed.updated_at)
+  let assert Ok(_) = sqlight.exec("pragma wal_checkpoint(truncate)", conn)
+  let assert Ok(Nil) = sqlight.close(conn)
+  // checkpoint 済みの WAL DB 本体だけにする(sidecar は存在しない)。
+  let _ =
+    simplifile.delete_all([
+      path <> "-wal",
+      path <> "-shm",
+      path <> "-journal",
+    ])
+  let assert Ok(["router.db"]) = simplifile.read_directory(dir)
+  let assert Ok(info_before) = simplifile.file_info(path)
+  let assert Ok(dir_before) = simplifile.file_info(dir)
+
+  let assert Ok(store) = storage.start_readonly(path)
+  let assert Ok(events) = storage.call_list_events(store, None, None, 10)
+  assert list.map(events, fn(e) { e.id }) == ["evt-ro-nosidecar"]
+  let retention =
+    storage.Retention(succeeded_days: 1, dead_letter_days: 0, events_days: 1)
+  let assert Ok(counts) =
+    storage.call_prune_dry_run(store, 5 * day_ms, retention)
+  assert counts == storage.PruneCounts(succeeded: 1, dead_letter: 0, events: 1)
+  // 接続が開いている間も sidecar が作られていないこと。
+  let assert Ok(["router.db"]) = simplifile.read_directory(dir)
+  assert simplifile.is_file(path <> "-wal") == Ok(False)
+  assert simplifile.is_file(path <> "-shm") == Ok(False)
+  let assert Ok(store_pid) = process.subject_owner(store.subject)
+  process.unlink(store_pid)
+  process.kill(store_pid)
+  assert wait_until(fn() { !process.is_alive(store_pid) }, 1000)
+
+  // dry-run・読み取り後に WAL/SHM/journal が作られていないこと。
+  let assert Ok(["router.db"]) = simplifile.read_directory(dir)
+  assert simplifile.is_file(path <> "-wal") == Ok(False)
+  assert simplifile.is_file(path <> "-shm") == Ok(False)
+  assert simplifile.is_file(path <> "-journal") == Ok(False)
+  let assert Ok(info_after) = simplifile.file_info(path)
+  let assert Ok(dir_after) = simplifile.file_info(dir)
+  assert info_after.size == info_before.size
+  assert info_after.inode == info_before.inode
+  assert info_after.mtime_seconds == info_before.mtime_seconds
+  assert dir_after.mtime_seconds == dir_before.mtime_seconds
+
+  let _ =
+    simplifile.delete_all([
+      path,
+      path <> "-wal",
+      path <> "-shm",
+      path <> "-journal",
+    ])
+  let _ = simplifile.delete(dir)
+}
+
+/// WAL sidecar に未 checkpoint の commit 済みデータがある場合、
+/// 読み取り専用ストアは immutable で古い本体だけを見ず、WAL の最新行を読めること。
+pub fn readonly_store_reads_committed_wal_content_test() {
+  let dir = "tmp/vectum-readonly-wal-content-test"
+  let path = dir <> "/router.db"
+  let snap_dir = "tmp/vectum-readonly-wal-snapshot-test"
+  let snap = snap_dir <> "/router.db"
+  let _ = simplifile.create_directory("tmp")
+  let _ = simplifile.delete(dir)
+  let _ = simplifile.delete(snap_dir)
+  let assert Ok(_) = simplifile.create_directory_all(dir)
+  let assert Ok(_) = simplifile.create_directory_all(snap_dir)
+
+  // writer 接続を開いたまま WAL にだけ commit を残す。
+  let assert Ok(writer) = storage.connect(path)
+  let assert Ok(Nil) = storage.migrate(writer)
+  let assert Ok(Nil) = sqlight.exec("pragma wal_autocheckpoint = 0", writer)
+  let assert Ok([_]) =
+    storage.accept(writer, sample_event("evt-wal-base"), ["ci"], 1000, [
+      "d-wal-base",
+    ])
+  let assert Ok(Nil) = sqlight.exec("pragma wal_checkpoint(truncate)", writer)
+  let assert Ok([_]) =
+    storage.accept(writer, sample_event("evt-wal-recent"), ["ci"], 2000, [
+      "d-wal-recent",
+    ])
+  let assert Ok(wal_info) = simplifile.file_info(path <> "-wal")
+  assert wal_info.size > 0
+
+  // WAL + SHM が実在する状態で読み取り専用接続が最新行を見えること。
+  let assert Ok(store) = storage.start_readonly(path)
+  let assert Ok(events) = storage.call_list_events(store, None, None, 10)
+  let ids = list.map(events, fn(e) { e.id })
+  assert list.contains(ids, "evt-wal-base")
+  assert list.contains(ids, "evt-wal-recent")
+  let assert Ok(store_pid) = process.subject_owner(store.subject)
+  process.unlink(store_pid)
+  process.kill(store_pid)
+  assert wait_until(fn() { !process.is_alive(store_pid) }, 1000)
+
+  // WAL だけをコピーした SHM 無しのスナップショットでも、WAL の commit 済み
+  // データを失わずに読めること(immutable ではなく mode=ro を選ぶ)。
+  let assert Ok(_) = simplifile.copy_file(path, snap)
+  let assert Ok(_) = simplifile.copy_file(path <> "-wal", snap <> "-wal")
+  assert simplifile.is_file(snap <> "-shm") == Ok(False)
+  let assert Ok(ro) = storage.connect_readonly(snap)
+  let assert Ok(snap_events) = storage.list_events(ro, None, None, 10)
+  let snap_ids = list.map(snap_events, fn(e) { e.id })
+  assert list.contains(snap_ids, "evt-wal-base")
+  assert list.contains(snap_ids, "evt-wal-recent")
+  let assert Ok(Nil) = sqlight.close(ro)
+
+  let assert Ok(Nil) = sqlight.close(writer)
+  let _ =
+    simplifile.delete_all([
+      path,
+      path <> "-wal",
+      path <> "-shm",
+      path <> "-journal",
+      snap,
+      snap <> "-wal",
+      snap <> "-shm",
+      snap <> "-journal",
+    ])
+  let _ = simplifile.delete(dir)
+  let _ = simplifile.delete(snap_dir)
 }

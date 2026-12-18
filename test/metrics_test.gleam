@@ -1,6 +1,10 @@
+import gleam/erlang/process
 import gleam/list
 import gleam/string
 import vectum/metrics
+
+@external(erlang, "process_ffi", "message_queue_len")
+fn message_queue_len(pid: process.Pid) -> Int
 
 pub fn prometheus_export_contains_required_series_test() {
   // 既存系列は変更しない(レイテンシ 2 件は 25ms ずつで sum 50ms / count 2 と整合)。
@@ -184,4 +188,32 @@ pub fn histogram_exposition_lines_test() {
   assert string.contains(text, expected)
   // +Inf bucket / _count は成功数(total 系カウンタ)と同値
   assert string.contains(text, "deliveries_success_total 2")
+}
+
+/// タイムアウト後に遅延返信が届いても Error を返し、呼出側メールボックスに
+/// 返信や監視メッセージを残さないこと。
+pub fn snapshot_timeout_discards_late_reply_test() {
+  let baseline = message_queue_len(process.self())
+  let ready: process.Subject(process.Subject(metrics.Message)) =
+    process.new_subject()
+  let late_sent: process.Subject(Nil) = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      let subject: process.Subject(metrics.Message) = process.new_subject()
+      process.send(ready, subject)
+      let reply = case process.receive(subject, 2000) {
+        Ok(metrics.Read(reply:)) -> reply
+        _ -> panic as "expected Read"
+      }
+      process.sleep(1100)
+      process.send(reply, metrics.empty())
+      process.send(late_sent, Nil)
+      Nil
+    })
+  let assert Ok(subject) = process.receive(ready, 1000)
+  let m = metrics.Metrics(subject)
+  assert metrics.snapshot(m) == Error(Nil)
+  let assert Ok(Nil) = process.receive(late_sent, 2000)
+  process.sleep(20)
+  assert message_queue_len(process.self()) == baseline
 }

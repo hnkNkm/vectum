@@ -39,10 +39,11 @@ Ingress の TLS は reverse proxy に委譲する。
 
 起動中の状態を変えずに SQLite の状態を確認できる CLI が `vectum status` /
 `events list|show` / `deliveries list|show`(いずれも読み取り専用、#31)。
-SQLite を `mode=ro` で開き migrate を実行しないため、停止後の DB では
-DB/ディレクトリに書き込み権限がなくても参照できる (#82)。
-HMAC secret は不要で、`[storage] path` さえ読めれば動く。詳細と WAL の
-注意点は [docs/cli.md](./cli.md)。
+SQLite を読み取り専用接続で開き migrate を実行しないため、checkpoint 済みで非空の WAL /
+journal が無い停止後の DB では DB/ディレクトリに書き込み権限がなくても参照できる (#82)。
+checkpoint 済み DB は `mode=ro&immutable=1` で sidecar を作らず、活動中 WAL がある場合は
+`mode=ro` で最新内容を読み SHM を必要に応じ利用・作成する。HMAC secret は不要で、`[storage] path`
+さえ読めれば動く。詳細と WAL の注意点は [docs/cli.md](./cli.md)。
 
 ```bash
 # 滞留の有無と status 別件数
@@ -63,6 +64,8 @@ vectum deliveries show <delivery-id> --config router.toml
 `dead retry` / `dead delete` を使う。DB に既知の status 以外の値が混入している行がある場合、参照コマンドはその行を `pending` とみなさず読み出しエラーで終了する。
 
 `events show` は Event の欠損(`no event with id <id>`)、保存 payload/metadata の JSON 破損(`failed to load event <id>: corrupt event: <detail>`)、storage 障害(`failed to load event <id>: ...`)を区別して終了コード 1 で終わる。corrupt detail は固定の非漏洩文言(`event payload is not valid JSON` / `event metadata is not a JSON object of strings`)。dispatcher も欠損/破損/障害を型で区別し、破損・障害は成功扱いせず通常の retry/dead-letter ポリシーに従う(`delivery_failed` ログの error は `corrupt event: ...` / `event unavailable: ...`)(#98)。
+
+`prune --dry-run` も同じ読み取り専用ストア(`storage.start_readonly`)を使い、migrate・WAL 設定・新規 DB 作成を行わない。checkpoint 済み DB は `mode=ro&immutable=1` で開いて sidecar を作成せず DB/ディレクトリのファイル状態を変えない。活動中 WAL/journal がある場合は `mode=ro` で最新の commit 済み内容を読み、必要に応じ既存の `-wal` / `-shm` を利用する(SHM 作成が必要な書き込み不可ディレクトリでは失敗し得る)。DB ファイルが無ければファイルを作らず読み取り専用オープン失敗で終了し、旧スキーマ DB でも列を変更しない。checkpoint 済みなら読み取り専用 DB/ディレクトリでも動作する。live prune は従来どおり migrate 済みの書き込み可能なストアを使う。
 
 ## Basic Replay (#32)
 
@@ -117,9 +120,11 @@ exit 1 とともに `failed to prune (partially deleted X deliveries and Y event
 自動 prune ワーカーは登録名による単一実行で保護され、dispatcher が再起動しても
 実行中の prune と重複しない(旧ワーカーは継続し、新規起動はスキップされる)。
 実行中の prune は shutdown の drain 対象(`active_tasks`)として数えられ、shutdown
-中は各バッチの境界で停止して `retention_prune_interrupted` ログに部分件数を出し、
-コミット済みバッチ分のメトリクスのみ計上する。一時的な失敗時は
-`retention_prune_failed` を出し、次の 1 時間周期を待たず 60 秒後に再試行する。
+中は各バッチの境界で停止して `retention_prune_interrupted` ログに部分件数を出す。
+各成功バッチの削除件数はコミット直後にメトリクスへ計上するため、shutdown 中断・
+後続バッチの SQL エラー・prune worker の panic のいずれでもコミット済み件数は
+ちょうど 1 回だけ保持される。一時的な失敗時は `retention_prune_failed` を出し、
+次の 1 時間周期を待たず 60 秒後に再試行する。
 実行はログ `retention_pruned` / `retention_prune_failed` /
 `retention_prune_interrupted`、メトリクス `retention_deleted_deliveries_total` /
 `retention_deleted_events_total` で観測できる。storage エラーまたは prune worker の
@@ -153,11 +158,7 @@ retention 未設定でも 0 件 JSON を出す。エラー時は stderr + exit 1
 
 サーバー稼働中でも WAL モードで並行実行できる(busy timeout 内に待機)。
 
-`--dry-run` は `BEGIN DEFERRED` の読み取りトランザクションで `SELECT COUNT(*)` のみを
-実行し、DELETE も write lock も取らない(#101)。別接続が `BEGIN IMMEDIATE` を保持中でも
-`busy_timeout` 内で待機して成功する(取得できなければ BUSY)。件数は READ スナップショット
-時点のコミット済み状態に基づき、protected status や `events_days = 0` の扱いを含め live
-prune と同じ判定になるが、並行書き込み中は実行時点が異なるため結果がずれ得る。
+`--dry-run` は読み取り専用ストア(`storage.start_readonly`、checkpoint 済み DB は `mode=ro&immutable=1` で sidecar を作らず、活動中 WAL/journal は `mode=ro` で最新の commit 済み内容を読む)で `BEGIN DEFERRED` の読み取りトランザクションを実行し、`SELECT COUNT(*)` のみを行う(成功時は commit、エラー時のみ rollback)。migrate・`journal_mode` 設定・新規 DB 作成・DELETE・write lock のいずれも行わない(#101)。DB ファイルが無ければ読み取り専用オープン失敗でエラー終了し、DB / WAL / SHM / journal を作成しない。旧スキーマ DB でも列を変更せず、checkpoint 済みなら読み取り専用 DB/ディレクトリでも動作する(活動中 WAL で SHM 作成が必要な書き込み不可ディレクトリでは失敗し得る)。別接続が `BEGIN IMMEDIATE` を保持中でも `busy_timeout` 内で待機して成功する(取得できなければ BUSY)。件数は READ スナップショット時点のコミット済み状態に基づき、protected status や `events_days = 0` の扱いを含め live prune と同じ判定になるが、並行書き込み中は実行時点が異なるため結果がずれ得る。
 
 ```toml
 [retention]
@@ -171,17 +172,22 @@ events_days = 30
 
 ## 滞留 delivering の再開 (reaper) (#106)
 
-dispatcher は 10 秒間隔で滞留した `delivering` を `pending` に戻す。判定は
-宛先ごとの実効タイムアウト(個別 `timeout_ms`、無ければ `[delivery].timeout_ms`)に
-対して `now - updated_at >= max(2 * 実効タイムアウト, 10_000)`。config に無い
-宛先(hot reload で削除済みなど)は `stale_after_ms(config)`(全宛先の実効
-タイムアウト最大値×2、最低 10 秒)をフォールバックとして使う。config は tick ごとに
-live snapshot を読むため、Destination の timeout 変更は次の reaper から反映される。
-reaper 間隔・shutdown 中の抑止・claim token fencing は従来どおり。再開件数は
-`deliveries_reaped_total` と `delivery_reaped` ログ(`count` / `cutoff_ms`)で観測できる。
-`cutoff_ms` はフォールバック閾値の cutoff で、通常の宛先はそれぞれの閾値で判定される。
-reaper の storage エラーは `reap_failed` ログに加えて `delivery_reap_failures_total`
-を +1 する(#111)。
+dispatcher は 10 秒間隔で滞留した `delivering` を `pending` に戻す。通常の claim は
+claim 時に宛先ごとの `claim_deadline_ms = now + max(実効タイムアウト, 0) + 2 * 10,000ms
++ 1,000ms`(body 取得と mark の storage RPC 2 回分 + 余裕)を設定し、reaper は
+`claim_deadline_ms <= now` の行だけを戻す。config に無い宛先の新規 claim は現行 config の
+最大実効タイムアウトを使った保守的な期限を使う。`claim_deadline_ms` が NULL の legacy 行
+(旧 DB / legacy claim API)だけ、従来の宛先ごとの閾値
+`now - updated_at >= max(2 * 実効タイムアウト, 10_000)` と、config に無い宛先向けの
+`stale_after_ms(config)`(全宛先の実効タイムアウト最大値×2、最低 10 秒)フォールバックで
+判定する。これにより健全な遅い worker や hot reload での timeout 短縮が live claim を
+早く reap しない。recover / mark_* / `retry_dead` / reaper は期限を NULL に戻す。
+config は tick ごとに live snapshot を読む。reaper 間隔・shutdown 中の抑止・claim token
+fencing は従来どおり。再開件数は `deliveries_reaped_total` と `delivery_reaped` ログ
+(`count` / `cutoff_ms`、`cutoff_ms` は fallback 閾値の cutoff)で観測できる。reaper の
+storage エラーは `reap_failed` ログに加えて `delivery_reap_failures_total` を +1 する(#111)。
+reap による再配送は at-least-once の重複を起こし得るが、重複はすべてバグではなく
+Consumer が Envelope ID で冪等処理する前提。
 
 ## 受理バッチと group commit (#109)
 
@@ -195,10 +201,14 @@ reaper の storage エラーは `reap_failed` ログに加えて `delivery_reap_
   commit する(異常系のみ fsync 回数が増える)。非制約エラーは batch 全体を rollback し、
   外側エラーとして全項目を拒否する(commit 0 件、接続は再利用可能)。
 - Stop / ManagerDown / shutdown では未 flush の pending batch を永続化も ACK もせず
-  破棄する(shutdown 時は項目ごとに `*_message_dropped` を記録)。at-least-once 上、
-  MQTT QoS 1 は broker が再配信するが、NATS は停止時に最大 2 ms 分の pending が
-  失われ得る。in-flight commit は shutdown の drain が待ち、MQTT は commit 完了後も
-  shutdown 中は ACK を抑制する。
+  破棄する(shutdown 時は項目ごとに `*_message_dropped` を記録)。**MQTT Source は
+  clean session のため broker 再配信は保証されず**、Stop / ManagerDown / hot reload /
+  shutdown / storage 利用不可 / persist 失敗で ACK しなかった QoS 1 PUBLISH や pending
+  batch は失われ得る(at-most-once 的な既知の制限。graceful shutdown は最大 2 ms の
+  wait window 分)。NATS にも ACK/再配信はない。in-flight commit は shutdown の drain が
+  待ち、MQTT は commit 完了後も shutdown 中は ACK を抑制する。at-least-once は SQLite
+  永続化後の Event / Delivery に適用される。MQTT プロトコルとしての persistent session
+  (clean session=false) は現行機能に含まれない。
 - HTTP の単発 `Accept` は Storage actor が追加タイマーなしで mailbox 内の連続
   `Accept` を最大 32 件まで取り込み、1 回の `accept_many` にまとめる。単発 request の
   追加レイテンシはなく、非 `Accept` メッセージの到着順も保たれる。`202` は従来どおり
@@ -222,14 +232,36 @@ queue_limit = 1024  # 1..65536(既定 1024)
 - `async = true` では supervised logger worker(常時起動、RootSupervisor の最初の子)へ送る。
   キューは atomics で `queue_limit` まで予約し、満杯時はブロックせず drop-new として
   ドロップ数を加算する。次のレコードまたは flush 時に `log_dropped`(warn、`count`)を
-  1 行出力する。
+  1 行出力する。`emit_async` は worker 確認・予約前後・送信前に async 設定を再確認し、
+  async→sync 切替後は予約を解放して同期出力へ倒す。満杯時の drop も再確認し、非同期の
+  ままなら記録し、同期へ切り替わっていれば同期出力する。
 - logger が未登録または死亡中の間(再起動ギャップ)は呼び出し側が同期出力へ
   フォールバックする。logger のクラッシュ時は旧メールボックス内のバッファ済みレコードが
   失われ、新 worker 起動時にキュー/ドロップカウンタがリセットされる。
+- `async = true`→`false` の hot reload / configure では旧 async キューを最大 200ms 排水
+  (Flush barrier と `queue_count()==0` のポーリング)してから同期へ切り替える。worker が
+  停止・suspend 中で 200ms 内に排水できない場合、後続の同期書き出しは旧予約を含む queue が
+  空になるのを最大 200ms 待ち、空なら直接出力、残っていれば live worker の同じキュー末尾へ
+  同期レコードを積んで順序を保つ(worker 不在時は直接同期出力)。同期モードの `flush` は
+  live worker を排水して timeout まで `queue_count()==0` をポーリングし、保留が無くなった
+  ときだけ True を返す。producer が最終 async 確認後 `process.send(Record)` 前に 200ms 超
+  停止する場合は、旧予約が残る間 `flush` は False を返し、上限時間を超えて進んだ同期書き出しと
+  後から届く旧レコードの順序が逆転し得る既知の残存制約がある。
 - shutdown は drain 後に `shutdown_complete` を記録し、残り猶予の範囲
   (`min(remaining_ms, 2000)`)で非同期ログを flush してから halt する。
 - SIGHUP hot reload で `[log]` を変更できる。成功時は config publish 後に適用してから
   `config_reloaded` を記録し、失敗・immutable 拒否時は旧設定を維持する。
+
+## Storage RPC の期限とキャンセル
+
+Storage への呼び出しは `deadline_ms`(呼び出し時点 + `call_timeout_ms` = 10 秒)を持ち、
+使い捨てリレープロセス経由で応答を待つ。タイムアウト時はリレーを kill して DOWN を確認し、
+遅延応答を呼び出し側メールボックスに残さず破棄する。キュー内で期限切れになった要求は
+実行されず、通常 RPC は `storage call timeout`(BusyTimeout)、Event 読み出しは
+`EventUnavailable` を返し、DB を変更しない。coalesced `Accept` は期限切れ項目だけを
+個別に timeout 返信し、有効項目のみ commit する(全件期限切れならトランザクションなし)。
+`/metrics` の snapshot と DestinationManager の session 一覧・shutdown hook RPC も同じ
+リレーを使う。
 
 ## 設定の Hot Reload (#40)
 
@@ -267,11 +299,15 @@ docker kill --signal=HUP <container>
 - reloader は RootSupervisor 配下の supervised actor として起動され、自身の
   subject/pid を persistent_term に登録する。異常終了や kill 時は Supervisor が
   再起動して登録を更新するため、SIGHUP による reload を継続できる。
-- reloader が未起動・停止中(起動直後や再起動中)に SIGHUP を受けた場合は
+- SIGHUP 経路は `request_reload_live` で生存確認し、`ReloadWithAck(reply)` を送って
+  monitor 付きで最大 1000ms ack を待つ。reloader が未起動・停止中(起動直後や再起動中)・
+  死亡済み(登録が終了済み reloader を指す場合を含む)、または生存確認後に ack 前に落ちた場合は
+  50ms 待って現在登録されている reloader へ 1 回だけ再試行する。ack 待ちタイムアウトは
+  再試行せず直ちに失敗し、再試行も含め ack を得られない場合は
   `config_reload_failed`(`reason = "reloader_unavailable"`) を出し、旧設定を
   維持してプロセスは継続する(クラッシュしない)。失敗した reload 要求は
   `config_reload_failures_total` に 1 回ずつ計上する(Metrics actor が無い場合は
-  no-op、#111)。
+  no-op、#111)。内部・テスト用の `request_reload` は従来どおり `Reload` を送るだけ。
 - 監視木の起動に失敗した場合(設定ファイルは検証済みでも子プロセス起動に失敗した
   場合など)は `failed to start services: ...` で exit 1 する。
 - shutdown 開始後の SIGHUP は無視される。SIGTERM / SIGINT の graceful shutdown は
@@ -281,7 +317,7 @@ docker kill --signal=HUP <container>
 
 SIGTERM / SIGINT を受けると次の順で停止する。
 
-1. 受付停止フラグを立てる。`POST /events` と `GET /ready` は `503` を返し、LB による drain が可能
+1. 受付停止フラグを立てる。`POST /events` と `GET /ready` は `503` を返し、LB による drain が可能。HTTP の受付と source batch flush は `with_accept_guard` を取得してから停止フラグを確認するため、guard 内で shutdown 中なら受付は `503` を返し、source batch は永続化・ACK せず drop する(drain が `active_accepts` 0 を観測して終了する競合を防ぐ)
 2. dispatcher は新しい Delivery の claim と reaper を止める(実行中の自動 prune はバッチ境界で中断する)。NATS / MQTT Source worker は新規受信を停止し、未 flush の source batch は永続化・ACK せず破棄する
 3. 実行中の配送ワーカーと spawn 予約 (`pending_spawns`)、非同期タスク (`active_tasks`。自動 prune ワーカー等)、in-flight POST 受付の完了を待つ。猶予は既定 10 秒(`VECTUM_SHUTDOWN_GRACE_MS` で変更可)。永続 destination session はこの間も開いたままで、drain 中ワーカーの配送を継続する
 4. drain 完了後の post-drain hook で NATS / MQTT destination session(active + retiring)を残り猶予内に stop し、猶予超過分は kill する。未完了 Delivery は次回起動時の復旧で再開される
@@ -335,14 +371,24 @@ LB や orchestrator は `/ready` を drain・再起動判定に使い、`/health
   永続化する(#109)。Stop / ManagerDown / shutdown 時は未 flush の pending を永続化せず
   破棄し、shutdown 時は `nats_message_dropped` を記録する。NATS には ACK/再配信がないため、
   停止時に最大 2 ms 分の pending が失われ得る
+- プロトコルの control line は 1 MiB(`MAX_LINE_BYTES`、CRLF を除く)以下。CRLF が
+  バッファ済みでも分割到着でも同じ上限を適用し、ちょうど MAX の行は `\r`/`\n` が別到着して
+  `\r` が MAX+1 byte 目で待機していても受理する。超過行は `protocol: control line too long` で
+  切断・再接続し、one-shot publish は retryable、Destination session の該当 publish は
+  retryable 失敗になる
 - broker 障害や NATS worker の kill は HTTP Ingress / Dispatcher / Storage を止めない。
   NatsManager が worker を再起動し、`/health`・`/ready`・`/metrics` と HTTP POST は
   通常どおり応答する。NATS 接続状態は `/ready` には含めない(readiness は受付・DB のみ)
 - NATS destination は接続 identity(`broker` / credentials のハッシュ key)ごとの永続
   session で配送する(#107)。最大 256 pending を多重化し、500ms〜5000ms の capped
-  backoff で再接続する。認証・権限エラーや server `max_payload` 超過は permanent、
-  それ以外の `-ERR`・timeout・切断は retryable。session は DestinationManager 配下で
-  管理され、詳細は [delivery.md](./delivery.md#永続接続-session-の管理-107) を参照
+  backoff で再接続する。handshake の認証失敗は `failed_permanent`、server `max_payload`
+  超過は該当 publish を permanent 失敗にする。接続確立後の subject-scoped publish
+  permission `-ERR` は最古の未確認 publish だけを permanent 失敗にし、session は active の
+  まま他 subject の publish を継続できる。active 接続中の接続レベル認証エラーなどその他の active `-ERR` は
+  retryable として切断・backoff 再接続し(資格情報が拒否され続ければ次の handshake で
+  failed_permanent)、timeout・切断も retryable。server close 後は通常再接続。session は
+  DestinationManager 配下で管理され、詳細は
+  [delivery.md](./delivery.md#永続接続-session-の管理-107) を参照
 - SIGHUP hot reload で NATS source を追加・削除・broker/subject/credentials 変更すると、
   NatsManager が 200ms 間隔の照合で worker を停止/再起動する。NATS destination は
   subject / timeout 変更では再接続せず、broker / credentials 変更では新しい session を
@@ -392,14 +438,20 @@ LB や orchestrator は `/ready` を drain・再起動判定に使い、`/health
   各 Raw イベント処理後(デコード破棄を含む)に resume を送り、キューが low=64 以下になって
   から再開する。一時停止中もソケットバッファ/パーサ状態を保持して FIFO とメッセージ損失
   ゼロを維持し、stop / owner 死亡 / `max_bytes` 変更 / `mqtt_ack` / keepalive タイマーは
-  処理する。broker からの切断通知や PINGRESP の処理は低水位到達まで遅延し得るため、一時
-  停止中は outstanding PINGREQ のタイムアウトを抑止し、必要な PINGREQ は送り続ける
+  処理する。broker からの切断通知や PINGRESP の処理は低水位到達まで遅延し得る。一時停止中も
+  keepalive 間隔ごとに未読 PINGRESP の有無に関わらず `PINGREQ` を送り続け、PONG タイムアウト
+  判定は抑止する。resume 時に待機中 `PINGREQ` の送信時刻基準を現在時刻へリセットし、遅延して
+  読んだ応答で即時再接続しない
 - ソース接続の TCP/TLS には `send_timeout`(既定 5000ms)+ `send_timeout_close` を設定し、
   送信タイムアウト時は abortive close で接続を畳む(#103)
 - 受信メッセージは source worker が最大 32 件 / 4 MiB / 2 ms にまとめて 1 トランザクションで
   永続化する(#109)。Stop / ManagerDown / shutdown 時は未 flush の pending を永続化せず
-  破棄し、shutdown 時は `mqtt_message_dropped` を記録する(QoS 1 は ACK しないので broker
-  が再配信する)
+  破棄し、shutdown 時は `mqtt_message_dropped` を記録する。clean session では broker が
+  再接続後に未 ACK メッセージを再配信する保証がないため、Stop / ManagerDown / hot reload /
+  shutdown / storage 利用不可 / persist 失敗で ACK しなかった QoS 1 PUBLISH や pending
+  batch は失われ得る(at-most-once 的な既知の制限、graceful shutdown では最大 2 ms の
+  wait window 分)。MQTT プロトコルとしての persistent session (clean session=false) は
+  現行機能に含まれない
 - broker 障害や MQTT worker の kill は HTTP Ingress / Dispatcher / Storage / NATS Adapter を
   止めない。MqttManager が worker を再起動し、`/health`・`/ready`・`/metrics` と HTTP POST は
   通常どおり応答する。MQTT 接続状態は `/ready` には含めない(readiness は受付・DB のみ)
@@ -423,8 +475,10 @@ LB や orchestrator は `/ready` を drain・再起動判定に使い、`/health
 - QoS 1 source メッセージの PUBACK は永続化成功、または invalid JSON / missing type /
   no route / transform 失敗 / oversize の恒久的な拒否の確定後に返す。batch では
   正規化拒否は即時 ACK、commit 成功項目は commit 後に ACK、制約エラーで隔離された一部
-  失敗は成功項目のみ ACK(失敗項目は再配信)、外側 storage 障害・panic・shutdown 時は
-  ACK しない。QoS 0 は ack しない
+  失敗は成功項目のみ ACK(失敗項目は ACK しない)、外側 storage 障害・panic・shutdown 時は
+  ACK しない。QoS 0 は ack しない。clean session のため ACK しなかった項目が broker に
+  保持・再配信されることは保証されず、永続化に失敗した取り込みは at-most-once の既知の
+  制限を持つ
 - payload 上限は `[server].max_body_bytes`。上限超過の PUBLISH は payload をバッファせず
   読み捨てて拒否し、adapter は生き続ける。上限を超える remaining length の非 PUBLISH
   フレームはプロトコルエラーとして切断・再接続する

@@ -24,6 +24,19 @@ fn server_start_no_pong() -> Int
 @external(erlang, "nats_ffi", "start_publish_error")
 fn server_start_publish_error() -> Int
 
+@external(erlang, "nats_ffi", "start_ping_reply_parts")
+fn server_start_ping_reply_parts(first: String, second: String) -> Int
+
+@external(erlang, "nats_ffi", "start_ping_reply_parts")
+fn server_start_ping_reply_parts3(
+  first: String,
+  second: String,
+  third: String,
+) -> Int
+
+@external(erlang, "nats_ffi", "send_raw")
+fn server_send_raw(port: Int, bin: String) -> Nil
+
 @external(erlang, "nats_ffi", "stop")
 fn server_stop(port: Int) -> Nil
 
@@ -570,6 +583,106 @@ fn wait_tcp_send_timeout(
   send_timeout_ms: Int,
   payload: String,
 ) -> #(Int, Bool, String, String, Int, Bool)
+
+pub fn source_control_line_size_limit_applies_when_crlf_buffered_test() {
+  flush_nats_events()
+  let port = server_start()
+  let max_line = "INFO " <> repeat_binary("a", 1_048_576 - 5)
+  let assert Ok(pid) =
+    nats_ffi.source_start(
+      broker(port),
+      "",
+      "",
+      "",
+      "events.>",
+      "",
+      1024,
+      process.self(),
+    )
+  assert wait_until(fn() { server_active_connections(port) == 1 }, 3000)
+  let assert #("connected", _broker, _, _, _) = receive_nats_event(3000)
+
+  // Exactly MAX_LINE_BYTES is accepted even when CRLF arrives separately.
+  let _ = server_send_raw(port, max_line)
+  process.sleep(40)
+  let _ = server_send_raw(port, "\r\n")
+  let _ = server_send_ping(port)
+  assert wait_until(fn() { server_pongs(port) >= 1 }, 3000)
+  assert server_active_connections(port) == 1
+  assert server_connections(port) == 1
+
+  // One byte over with CRLF in the same parser buffer must be rejected.
+  let _ = server_send_raw(port, max_line)
+  process.sleep(40)
+  let _ = server_send_raw(port, "x\r\n")
+  let assert #("error", reason, _, _, _) = receive_nats_event(3000)
+  assert reason == "protocol: control line too long"
+
+  nats_ffi.source_close(pid)
+  assert wait_until(fn() { !nats_ffi.source_is_alive(pid) }, 2000)
+  server_stop(port)
+  flush_nats_events()
+}
+
+pub fn publish_control_line_size_limit_applies_when_crlf_buffered_test() {
+  let max_line = "INFO " <> repeat_binary("a", 1_048_576 - 5)
+
+  let ok_port = server_start_ping_reply_parts(max_line, "\r\nPONG\r\n")
+  let ok_result =
+    nats_ffi.publish(broker(ok_port), "", "", "", "out.events", "{}", 3000)
+  server_stop(ok_port)
+  assert ok_result == Ok(Nil)
+
+  let bad_port = server_start_ping_reply_parts(max_line, "x\r\nPONG\r\n")
+  let bad_result =
+    nats_ffi.publish(broker(bad_port), "", "", "", "out.events", "{}", 1000)
+  server_stop(bad_port)
+  assert bad_result
+    == Error(publish_error.Retryable("protocol: control line too long"))
+}
+
+pub fn source_exact_max_control_line_with_split_crlf_is_accepted_test() {
+  flush_nats_events()
+  let port = server_start()
+  let max_line = "INFO " <> repeat_binary("a", 1_048_576 - 5)
+  let assert Ok(pid) =
+    nats_ffi.source_start(
+      broker(port),
+      "",
+      "",
+      "",
+      "events.>",
+      "",
+      1024,
+      process.self(),
+    )
+  assert wait_until(fn() { server_active_connections(port) == 1 }, 3000)
+  let assert #("connected", _broker, _, _, _) = receive_nats_event(3000)
+
+  let _ = server_send_raw(port, max_line)
+  process.sleep(40)
+  let _ = server_send_raw(port, "\r")
+  process.sleep(40)
+  let _ = server_send_raw(port, "\n")
+  let _ = server_send_ping(port)
+  assert wait_until(fn() { server_pongs(port) >= 1 }, 3000)
+  assert server_active_connections(port) == 1
+  assert server_connections(port) == 1
+
+  nats_ffi.source_close(pid)
+  assert wait_until(fn() { !nats_ffi.source_is_alive(pid) }, 2000)
+  server_stop(port)
+  flush_nats_events()
+}
+
+pub fn publish_exact_max_control_line_with_split_crlf_is_accepted_test() {
+  let max_line = "INFO " <> repeat_binary("a", 1_048_576 - 5)
+  let port = server_start_ping_reply_parts3(max_line, "\r", "\nPONG\r\n")
+  let result =
+    nats_ffi.publish(broker(port), "", "", "", "out.events", "{}", 3000)
+  server_stop(port)
+  assert result == Ok(Nil)
+}
 
 fn wait_until(cond: fn() -> Bool, timeout_ms: Int) -> Bool {
   case cond() {

@@ -51,19 +51,42 @@ fn stale_threshold_ms(timeout_ms: Int) -> Int {
   int.max(timeout_ms * 2, 10_000)
 }
 
+fn max_effective_timeout_ms(config: Config) -> Int {
+  list.fold(config.destinations, config.delivery.timeout_ms, fn(acc, dest) {
+    int.max(
+      acc,
+      config.destination_timeout_ms(dest, config.delivery.timeout_ms),
+    )
+  })
+}
+
 /// delivering が滞留と見なすまでのグローバルな閾値。
 /// Destination の実効タイムアウト(個別指定、無ければ [delivery].timeout_ms)
 /// の最大値の 2 倍、最低 10 秒。現在の config に無い Destination
 /// (hot reload で削除済みなど) のフォールバックとして使う。
+/// claim_deadline_ms を持つ行はこのフォールバックではなく期限を優先する。
 pub fn stale_after_ms(config: Config) -> Int {
-  let max_timeout =
-    list.fold(config.destinations, config.delivery.timeout_ms, fn(acc, dest) {
-      int.max(
-        acc,
+  stale_threshold_ms(max_effective_timeout_ms(config))
+}
+
+/// claim 時点の live config から宛先ごとの claim 期限を計算する。
+/// 宛先の実効 timeout + 配送ワーカーの body 取得/mark 用 storage RPC 予算。
+pub fn claim_deadlines(config: Config, now_ms: Int) -> List(#(String, Int)) {
+  list.map(config.destinations, fn(dest) {
+    #(
+      config.destination_name(dest),
+      storage.claim_deadline_at(
+        now_ms,
         config.destination_timeout_ms(dest, config.delivery.timeout_ms),
-      )
-    })
-  stale_threshold_ms(max_timeout)
+      ),
+    )
+  })
+}
+
+/// 現行 config に無い宛先(claim 後に削除された等)向けの claim 期限。
+/// 最長の実効 timeout を保守的に使う。
+pub fn claim_fallback_deadline(config: Config, now_ms: Int) -> Int {
+  storage.claim_deadline_at(now_ms, max_effective_timeout_ms(config))
 }
 
 /// Destination ごとの reaper 閾値(ミリ秒): 実効タイムアウト×2、最低 10 秒。
@@ -353,7 +376,6 @@ fn prune_worker(
   case shutdown.is_shutting_down() {
     True -> {
       log_retention_prune_interrupted(totals)
-      record_retention_metrics(metrics, totals)
       PruneInterrupted
     }
     False ->
@@ -366,6 +388,9 @@ fn prune_worker(
         )
       {
         Ok(batch) -> {
+          // コミット済みバッチの削除件数は即時計上する。後続バッチの SQL エラー、
+          // shutdown 中断、panic のいずれでも確定分が失われないようにする。
+          record_retention_metrics(metrics, batch.counts)
           let totals =
             storage.PruneCounts(
               succeeded: totals.succeeded + batch.counts.succeeded,
@@ -376,11 +401,6 @@ fn prune_worker(
             True -> prune_worker(retention, store, metrics, now_ms, totals)
             False -> {
               log_retention_pruned(totals)
-              metrics.record_retention_deleted(
-                metrics,
-                totals.succeeded + totals.dead_letter,
-                totals.events,
-              )
               PruneCompleted
             }
           }
@@ -391,8 +411,6 @@ fn prune_worker(
             #("msg", "retention_prune_failed"),
             #("error", string.inspect(error)),
           ])
-          // コミット済みの先行バッチがあれば実削除数として計上する。
-          record_retention_metrics(metrics, totals)
           PruneFailed
         }
       }
@@ -445,8 +463,17 @@ pub fn tick(
       let capacity = int.max(config.concurrency - active, 0)
       case capacity {
         0 -> Ok(0)
-        _ ->
-          storage.call_claim_due(store, clock.now_ms(), capacity)
+        _ -> {
+          let now_ms = clock.now_ms()
+          let deadlines = claim_deadlines(config, now_ms)
+          let fallback_deadline = claim_fallback_deadline(config, now_ms)
+          storage.call_claim_due_with_deadlines(
+            store,
+            now_ms,
+            capacity,
+            deadlines,
+            fallback_deadline,
+          )
           |> result.map(fn(due) {
             list.each(due, fn(item) {
               // spawn_unlinked: Dispatcher が死んでもワーカーは殺さない。
@@ -478,6 +505,7 @@ pub fn tick(
             })
             list.length(due)
           })
+        }
       }
     }
   }

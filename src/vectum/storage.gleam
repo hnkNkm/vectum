@@ -11,7 +11,9 @@ import gleam/string
 import gleam/uri
 import simplifile
 import sqlight
+import vectum/clock
 import vectum/event.{type Event, Event}
+import vectum/rpc
 
 pub type DeliveryStatus {
   Pending
@@ -88,19 +90,32 @@ pub type Message {
     payloads: List(Option(String)),
     now_ms: Int,
     delivery_ids: List(String),
+    deadline_ms: Int,
   )
   AcceptMany(
     reply: Subject(
       Result(List(Result(List(Delivery), sqlight.Error)), sqlight.Error),
     ),
     items: List(AcceptItem),
+    deadline_ms: Int,
   )
-  GetEvent(reply: Subject(Result(Event, EventReadError)), id: String)
-  GetEventBody(reply: Subject(Result(String, EventReadError)), id: String)
+  GetEvent(
+    reply: Subject(Result(Event, EventReadError)),
+    id: String,
+    deadline_ms: Int,
+  )
+  GetEventBody(
+    reply: Subject(Result(String, EventReadError)),
+    id: String,
+    deadline_ms: Int,
+  )
   ClaimDue(
     reply: Subject(Result(List(Delivery), sqlight.Error)),
     now_ms: Int,
     limit: Int,
+    deadlines: List(#(String, Int)),
+    fallback_deadline_ms: Option(Int),
+    deadline_ms: Int,
   )
   MarkSuccess(
     reply: Subject(Result(Int, sqlight.Error)),
@@ -108,6 +123,7 @@ pub type Message {
     attempts: Int,
     now_ms: Int,
     token: Int,
+    deadline_ms: Int,
   )
   MarkRetry(
     reply: Subject(Result(Int, sqlight.Error)),
@@ -117,6 +133,7 @@ pub type Message {
     error: String,
     now_ms: Int,
     token: Int,
+    deadline_ms: Int,
   )
   MarkDead(
     reply: Subject(Result(Int, sqlight.Error)),
@@ -125,33 +142,51 @@ pub type Message {
     error: String,
     now_ms: Int,
     token: Int,
+    deadline_ms: Int,
   )
   ReapStale(
     reply: Subject(Result(Int, sqlight.Error)),
     cutoff_ms: Int,
     now_ms: Int,
+    deadline_ms: Int,
   )
   // 宛先ごとの stale 閾値で reaper を実行する。thresholds に無い宛先は
   // fallback_ms を使う(設定から削除された destination 用)。
+  // claim_deadline_ms が入っている行は deadlines を優先する。
   ReapStaleWithThresholds(
     reply: Subject(Result(Int, sqlight.Error)),
     thresholds: List(#(String, Int)),
     fallback_ms: Int,
     now_ms: Int,
+    deadline_ms: Int,
   )
-  ListDead(reply: Subject(Result(List(Delivery), sqlight.Error)))
-  RetryDead(reply: Subject(Result(Int, sqlight.Error)), id: String, now_ms: Int)
-  DeleteDead(reply: Subject(Result(Int, sqlight.Error)), id: String)
+  ListDead(
+    reply: Subject(Result(List(Delivery), sqlight.Error)),
+    deadline_ms: Int,
+  )
+  RetryDead(
+    reply: Subject(Result(Int, sqlight.Error)),
+    id: String,
+    now_ms: Int,
+    deadline_ms: Int,
+  )
+  DeleteDead(
+    reply: Subject(Result(Int, sqlight.Error)),
+    id: String,
+    deadline_ms: Int,
+  )
   // #30: retention prune。PruneDryRun は削除せず件数だけ返す(rollback)。
   Prune(
     reply: Subject(Result(PruneCounts, sqlight.Error)),
     now_ms: Int,
     retention: Retention,
+    deadline_ms: Int,
   )
   PruneDryRun(
     reply: Subject(Result(PruneCounts, sqlight.Error)),
     now_ms: Int,
     retention: Retention,
+    deadline_ms: Int,
   )
   // #80: 自動 prune 用の有界バッチ。storage actor を長時間占有しない。
   PruneBatch(
@@ -159,28 +194,39 @@ pub type Message {
     now_ms: Int,
     retention: Retention,
     limit: Int,
+    deadline_ms: Int,
   )
-  PendingCount(reply: Subject(Result(Int, sqlight.Error)))
-  Ping(reply: Subject(Result(Nil, sqlight.Error)))
+  PendingCount(reply: Subject(Result(Int, sqlight.Error)), deadline_ms: Int)
+  Ping(reply: Subject(Result(Nil, sqlight.Error)), deadline_ms: Int)
   // #31: read-only ops CLI queries. 参照のみで状態を変更しない。
-  ReadStatus(reply: Subject(Result(StatusSnapshot, sqlight.Error)))
+  ReadStatus(
+    reply: Subject(Result(StatusSnapshot, sqlight.Error)),
+    deadline_ms: Int,
+  )
   ListEvents(
     reply: Subject(Result(List(Event), sqlight.Error)),
     source: Option(String),
     event_type: Option(String),
     limit: Int,
+    deadline_ms: Int,
   )
   ListEventDeliveries(
     reply: Subject(Result(List(Delivery), sqlight.Error)),
     event_id: String,
+    deadline_ms: Int,
   )
   ListDeliveries(
     reply: Subject(Result(List(Delivery), sqlight.Error)),
     status: Option(DeliveryStatus),
     destination: Option(String),
     limit: Int,
+    deadline_ms: Int,
   )
-  GetDelivery(reply: Subject(Result(Delivery, sqlight.Error)), id: String)
+  GetDelivery(
+    reply: Subject(Result(Delivery, sqlight.Error)),
+    id: String,
+    deadline_ms: Int,
+  )
 }
 
 const schema = "
@@ -214,6 +260,7 @@ create table if not exists deliveries (
   created_at integer not null,
   updated_at integer not null,
   payload text,
+  claim_deadline_ms integer,
   unique(event_id, destination)
 );
 
@@ -247,11 +294,25 @@ pub fn connect(path: String) -> Result(sqlight.Connection, sqlight.Error) {
   sqlight.open(path)
 }
 
-/// 読み取り専用接続。SQLite URI の `mode=ro` を使い、書き込みも migrate もできない。
-/// WAL モードの DB は `-wal`/`-shm` が無い状態で書き込み不可のディレクトリに置かれると
-/// `mode=ro` で開けないため、その場合だけ `-wal`/`-journal` が無いことを確認して
-/// `immutable=1` にフォールバックする。
+/// 読み取り専用接続。書き込みも migrate もできない。
+/// WAL モードの DB を `-wal`/`-shm` が無い状態で `mode=ro` で開くと SQLite が
+/// sidecar を作ってしまうため、活動中の WAL/SHM が無い checkpoint 済み DB は
+/// `immutable=1` で開いてファイルを一切変更しない。WAL に未 checkpoint の内容が
+/// ある場合・WAL/SHM の両方が存在する場合(活動中の可能性がある)は、commit 済み
+/// データを失わないよう `mode=ro` を使う(SHM が無い WAL では mode=ro が SHM を
+/// 作るが、WAL の内容を読むことを優先する)。書き込み不可のディレクトリで
+/// `mode=ro` が失敗した場合のみ、WAL/journal が無いことを確認して `immutable=1`
+/// にフォールバックする。
 pub fn connect_readonly(
+  path: String,
+) -> Result(sqlight.Connection, sqlight.Error) {
+  case should_open_immutable(path) {
+    True -> open_immutable_readonly(path)
+    False -> open_mode_readonly(path)
+  }
+}
+
+fn open_mode_readonly(
   path: String,
 ) -> Result(sqlight.Connection, sqlight.Error) {
   case sqlight.open(readonly_uri(path)) {
@@ -267,6 +328,29 @@ pub fn connect_readonly(
           }
         }
       }
+  }
+}
+
+/// 読取り時に SQLite が `-wal`/`-shm` を作らないよう、sidecar が無い
+/// checkpoint 済み DB では immutable オープンを使う。WAL が非空、または
+/// WAL/SHM が両方存在する場合は活動中とみなし、`mode=ro` で読む。
+fn should_open_immutable(path: String) -> Bool {
+  case path {
+    ":memory:" -> False
+    _ -> {
+      let wal_active = case simplifile.file_info(path <> "-wal") {
+        Error(_) -> False
+        Ok(wal) -> wal.size > 0 || file_nonempty(path <> "-shm")
+      }
+      !wal_active && !file_nonempty(path <> "-journal")
+    }
+  }
+}
+
+fn file_nonempty(path: String) -> Bool {
+  case simplifile.file_info(path) {
+    Error(_) -> False
+    Ok(info) -> info.size > 0
   }
 }
 
@@ -365,6 +449,14 @@ pub fn migrate(conn: sqlight.Connection) -> Result(Nil, sqlight.Error) {
     "payload",
     "alter table deliveries add column payload text",
   ))
+  // 既存 DB に claim 期限列を後方互換で追加する。既存行は NULL のまま
+  // 残し、reaper は従来の宛先別閾値にフォールバックする。
+  use _ <- result.try(ensure_column(
+    conn,
+    "deliveries",
+    "claim_deadline_ms",
+    "alter table deliveries add column claim_deadline_ms integer",
+  ))
   // 既存 DB の events に envelope 列を後方互換で追加する。
   // 新規 DB は schema で作成済みなので何もしない。既存行は NULL のまま
   // 残し、読み出し時に従来経路で Envelope を再構成する。
@@ -381,6 +473,18 @@ pub fn migrate(conn: sqlight.Connection) -> Result(Nil, sqlight.Error) {
 /// "duplicate column name" を冪等成功として扱う。それ以外のエラーはそのまま返す。
 /// `table` / `column` は内部の固定識別子のみを渡す(SQL 断片を外部入力から作らない)。
 pub fn ensure_text_column(
+  conn: sqlight.Connection,
+  table: String,
+  column: String,
+  alter_sql: String,
+) -> Result(Nil, sqlight.Error) {
+  ensure_column(conn, table, column, alter_sql)
+}
+
+/// table に任意の列が無ければ `alter_sql` で追加する。複数プロセスが同時に
+/// migrate して pragma 確認後に競合 ALTER した場合、SQLite の
+/// "duplicate column name" を冪等成功として扱う。それ以外のエラーはそのまま返す。
+pub fn ensure_column(
   conn: sqlight.Connection,
   table: String,
   column: String,
@@ -423,7 +527,8 @@ pub fn recover(
   now_ms: Int,
 ) -> Result(Int, sqlight.Error) {
   use _ <- result.try(sqlight.query(
-    "update deliveries set status = 'pending', updated_at = ?
+    "update deliveries set status = 'pending', updated_at = ?,
+       claim_deadline_ms = null
      where status = 'delivering'",
     on: conn,
     with: [sqlight.int(now_ms)],
@@ -855,6 +960,30 @@ pub fn get_event_body(
   }
 }
 
+/// claim 後の配送ワーカーが行う storage 呼び出し回数
+/// (payload なしの body 取得 + mark_success/retry/dead)。
+const claim_storage_call_budget = 2
+
+/// claim 期限に含めるスケジューリング等の小さな余裕(ms)。
+pub const claim_budget_margin_ms = 1000
+
+/// claim 後の配送ワーカーに許す最大予算(ms)。
+/// 宛先 timeout(送信上限)+ storage RPC 2 回分 + 余裕。
+/// body 取得と送信後 mark の両方を最悪ケースとして含む。
+pub fn claim_budget_ms(destination_timeout_ms: Int) -> Int {
+  int.max(destination_timeout_ms, 0)
+  + claim_storage_call_budget
+  * call_timeout_ms
+  + claim_budget_margin_ms
+}
+
+/// `now_ms` に claim した行の claim_deadline_ms。
+pub fn claim_deadline_at(now_ms: Int, destination_timeout_ms: Int) -> Int {
+  now_ms + claim_budget_ms(destination_timeout_ms)
+}
+
+/// 宛先情報を持たない従来 claim。claim_deadline_ms は NULL のままにし、
+/// reaper は従来の宛先別閾値にフォールバックする(後方互換)。
 pub fn claim_due(
   conn: sqlight.Connection,
   now_ms: Int,
@@ -865,7 +994,8 @@ pub fn claim_due(
   // RETURNING で返る updated_at がそのまま mark_* の token になる。
   sqlight.query(
     "update deliveries
-     set status = 'delivering', updated_at = max(?, updated_at + 1)
+     set status = 'delivering', updated_at = max(?, updated_at + 1),
+         claim_deadline_ms = null
      where id in (
        select id from deliveries
        where status in ('pending', 'retry_scheduled')
@@ -879,6 +1009,51 @@ pub fn claim_due(
     with: [sqlight.int(now_ms), sqlight.int(now_ms), sqlight.int(limit)],
     expecting: delivery_with_payload_decoder(),
   )
+}
+
+/// 宛先ごとの `claim_deadline_ms` を設定して due を claim する。
+/// `deadlines` に無い宛先は `fallback_deadline_ms` を使う。
+/// 宛先名はすべて placeholder で渡す。
+pub fn claim_due_with_deadlines(
+  conn: sqlight.Connection,
+  now_ms: Int,
+  limit: Int,
+  deadlines: List(#(String, Int)),
+  fallback_deadline_ms: Int,
+) -> Result(List(Delivery), sqlight.Error) {
+  let deadline_assignment = case deadlines {
+    [] -> "claim_deadline_ms = ?"
+    _ ->
+      "claim_deadline_ms = case destination "
+      <> string.join(list.map(deadlines, fn(_) { "when ? then ?" }), " ")
+      <> " else ? end"
+  }
+  let deadline_args =
+    list.flat_map(deadlines, fn(entry) {
+      let #(destination, deadline) = entry
+      [sqlight.text(destination), sqlight.int(deadline)]
+    })
+  let args = [
+    sqlight.int(now_ms),
+    ..list.append(deadline_args, [
+      sqlight.int(fallback_deadline_ms),
+      sqlight.int(now_ms),
+      sqlight.int(limit),
+    ])
+  ]
+  sqlight.query("update deliveries
+     set status = 'delivering',
+         updated_at = max(?, updated_at + 1),
+         " <> deadline_assignment <> "
+     where id in (
+       select id from deliveries
+       where status in ('pending', 'retry_scheduled')
+         and next_attempt_at <= ?
+       order by next_attempt_at
+       limit ?
+     )
+     returning id, event_id, destination, status, attempts, next_attempt_at,
+            last_attempt_at, last_error, created_at, updated_at, payload", on: conn, with: args, expecting: delivery_with_payload_decoder())
 }
 
 /// delivering の行にだけ効く。戻り値は更新件数。
@@ -971,7 +1146,8 @@ fn update_delivery(
     "update deliveries
      set status = ?, attempts = ?,
          next_attempt_at = coalesce(?, next_attempt_at),
-         last_attempt_at = ?, last_error = ?, updated_at = ?
+         last_attempt_at = ?, last_error = ?, updated_at = ?,
+         claim_deadline_ms = null
      where id = ? and status = 'delivering' and updated_at = ?",
     on: conn,
     with: [
@@ -993,6 +1169,8 @@ fn update_delivery(
 /// 戻した件数を返す。
 /// 戻した行の updated_at は now_ms に置き換わるため、旧 claim の token は
 /// 失効し、旧ワーカーの mark_* は以後 0 件になる(F2)。
+/// claim_deadline_ms がある行はその期限到達時のみ再キューし、
+/// NULL の既存行だけ従来の cutoff_ms 判定にフォールバックする。
 pub fn reap_stale_delivering(
   conn: sqlight.Connection,
   cutoff_ms: Int,
@@ -1000,17 +1178,20 @@ pub fn reap_stale_delivering(
 ) -> Result(Int, sqlight.Error) {
   use _ <- result.try(sqlight.query(
     "update deliveries
-     set status = 'pending', updated_at = ?
-     where status = 'delivering' and updated_at < ?",
+     set status = 'pending', updated_at = ?, claim_deadline_ms = null
+     where status = 'delivering'
+       and ((claim_deadline_ms is not null and claim_deadline_ms <= ?)
+            or (claim_deadline_ms is null and updated_at < ?))",
     on: conn,
-    with: [sqlight.int(now_ms), sqlight.int(cutoff_ms)],
+    with: [sqlight.int(now_ms), sqlight.int(now_ms), sqlight.int(cutoff_ms)],
     expecting: decode.success(Nil),
   ))
   changed_rows(conn)
 }
 
 /// 宛先ごとの stale 閾値(ミリ秒)で delivering を pending に戻し、件数を返す。
-/// 各行は `now_ms - updated_at >= threshold(destination)` のとき対象。
+/// claim_deadline_ms がある行は `claim_deadline_ms <= now_ms` のときだけ対象。
+/// NULL の既存行は `now_ms - updated_at >= threshold(destination)` のとき対象。
 /// `thresholds` に無い宛先(設定から削除された destination など)は
 /// `fallback_threshold_ms` を使う。更新条件は 1 本の parameter 化 SQL で
 /// 評価し、宛先名はすべて placeholder で渡す。戻した行の updated_at は
@@ -1041,9 +1222,15 @@ fn reap_stale_with_thresholds_sql(
   case thresholds {
     [] -> #(
       "update deliveries
-         set status = 'pending', updated_at = ?
-         where status = 'delivering' and updated_at <= ?",
-      [sqlight.int(now_ms), sqlight.int(fallback_cutoff_ms)],
+         set status = 'pending', updated_at = ?, claim_deadline_ms = null
+         where status = 'delivering'
+           and ((claim_deadline_ms is not null and claim_deadline_ms <= ?)
+                or (claim_deadline_ms is null and updated_at <= ?))",
+      [
+        sqlight.int(now_ms),
+        sqlight.int(now_ms),
+        sqlight.int(fallback_cutoff_ms),
+      ],
     )
     _ -> {
       let when_clauses =
@@ -1055,9 +1242,11 @@ fn reap_stale_with_thresholds_sql(
           [sqlight.text(destination), sqlight.int(now_ms - threshold_ms)]
         })
       #("update deliveries
-         set status = 'pending', updated_at = ?
+         set status = 'pending', updated_at = ?, claim_deadline_ms = null
          where status = 'delivering'
-           and updated_at <= case destination " <> when_clauses <> " else ? end", [
+           and ((claim_deadline_ms is not null and claim_deadline_ms <= ?)
+                or (claim_deadline_ms is null and updated_at <= case destination " <> when_clauses <> " else ? end))", [
+        sqlight.int(now_ms),
         sqlight.int(now_ms),
         ..list.append(cutoff_args, [sqlight.int(fallback_cutoff_ms)])
       ])
@@ -1088,7 +1277,7 @@ pub fn retry_dead(
   sqlight.query(
     "update deliveries
      set status = 'pending', attempts = 0, next_attempt_at = ?,
-         last_error = null, updated_at = ?
+         last_error = null, updated_at = ?, claim_deadline_ms = null
      where id = ? and status = 'dead_letter'",
     on: conn,
     with: [sqlight.int(now_ms), sqlight.int(now_ms), sqlight.text(id)],
@@ -1578,59 +1767,32 @@ const max_coalesced_accepts = 32
 
 /// SQLite の busy_timeout (5000ms) より大きい呼び出しタイムアウト。
 /// WAL のロック待ちで storage 呼び出しが busy_timeout より先に切れないようにする。
-const call_timeout_ms = 10_000
+pub const call_timeout_ms = 10_000
 
 /// process.call は応答なし・先方死で panic するため、監視付き select で待つ。
-/// 応答本体の型を問わない `await_call` に輸送失敗を切り出し、既存呼出側は
-/// `try_call` で sqlight.Error に、`call_get_event` は EventUnavailable に写す。
-type CallOutcome(a) {
-  CallReply(a)
-  CalleeDown
-}
-
-type CallFailure {
-  NoOwner
-  CalleeExited
-  CallTimedOut
-}
-
+/// 使い捨てリレー経由にすることで、タイムアウト後の遅延応答を呼出側の
+/// メールボックスに残さない。応答本体の型を問わない `await_call` に輸送失敗を
+/// 切り出し、既存呼出側は `try_call` で sqlight.Error に、`call_get_event` は
+/// EventUnavailable に写す。
 fn await_call(
   subject: Subject(Message),
   timeout: Int,
   make_request: fn(Subject(a)) -> Message,
-) -> Result(a, CallFailure) {
-  case process.subject_owner(subject) {
-    Error(_) -> Error(NoOwner)
-    Ok(callee) -> {
-      let reply_subject = process.new_subject()
-      let monitor = process.monitor(callee)
-      process.send(subject, make_request(reply_subject))
-      let selector =
-        process.new_selector()
-        |> process.select_map(reply_subject, CallReply)
-        |> process.select_specific_monitor(monitor, fn(_) { CalleeDown })
-      let outcome = process.selector_receive(selector, timeout)
-      process.demonitor_process(monitor)
-      case outcome {
-        Ok(CallReply(reply)) -> Ok(reply)
-        Ok(CalleeDown) -> Error(CalleeExited)
-        Error(_) -> Error(CallTimedOut)
-      }
-    }
-  }
+) -> Result(a, rpc.CallError) {
+  rpc.call(subject, timeout, make_request)
 }
 
-fn call_failure_to_sqlight(error: CallFailure) -> sqlight.Error {
+fn call_failure_to_sqlight(error: rpc.CallError) -> sqlight.Error {
   case error {
-    NoOwner ->
+    rpc.NoOwner ->
       sqlight.SqlightError(
         sqlight.GenericError,
         "storage callee has no owner",
         -1,
       )
-    CalleeExited ->
+    rpc.CalleeExited ->
       sqlight.SqlightError(sqlight.Interrupt, "storage callee exited", -1)
-    CallTimedOut ->
+    rpc.TimedOut ->
       sqlight.SqlightError(sqlight.BusyTimeout, "storage call timeout", -1)
   }
 }
@@ -1664,6 +1826,16 @@ pub fn call_accept(
   )
 }
 
+/// RPC タイムアウトを呼び出しごとに指定する低レベル入口(テスト支援)。
+/// リクエストの `deadline_ms` は呼出側が対応する期限を設定する。
+pub fn call_with_timeout(
+  store: Store,
+  timeout_ms: Int,
+  make_request: fn(Subject(Result(reply, sqlight.Error))) -> Message,
+) -> Result(reply, sqlight.Error) {
+  try_call(store.subject, timeout_ms, make_request)
+}
+
 pub fn call_accept_with_payloads(
   store: Store,
   event: Event,
@@ -1672,8 +1844,17 @@ pub fn call_accept_with_payloads(
   now_ms: Int,
   delivery_ids: List(String),
 ) -> Result(List(Delivery), sqlight.Error) {
+  let deadline_ms = clock.now_ms() + call_timeout_ms
   try_call(store.subject, call_timeout_ms, fn(reply) {
-    Accept(reply:, event:, destinations:, payloads:, now_ms:, delivery_ids:)
+    Accept(
+      reply:,
+      event:,
+      destinations:,
+      payloads:,
+      now_ms:,
+      delivery_ids:,
+      deadline_ms:,
+    )
   })
 }
 
@@ -1682,8 +1863,9 @@ pub fn call_accept_many(
   store: Store,
   items: List(AcceptItem),
 ) -> Result(List(Result(List(Delivery), sqlight.Error)), sqlight.Error) {
+  let deadline_ms = clock.now_ms() + call_timeout_ms
   try_call(store.subject, call_timeout_ms, fn(reply) {
-    AcceptMany(reply:, items:)
+    AcceptMany(reply:, items:, deadline_ms:)
   })
 }
 
@@ -1691,9 +1873,10 @@ pub fn call_get_event(
   store: Store,
   id: String,
 ) -> Result(Event, EventReadError) {
+  let deadline_ms = clock.now_ms() + call_timeout_ms
   case
     await_call(store.subject, call_timeout_ms, fn(reply) {
-      GetEvent(reply:, id:)
+      GetEvent(reply:, id:, deadline_ms:)
     })
   {
     Ok(Ok(event)) -> Ok(event)
@@ -1706,9 +1889,10 @@ pub fn call_get_event_body(
   store: Store,
   id: String,
 ) -> Result(String, EventReadError) {
+  let deadline_ms = clock.now_ms() + call_timeout_ms
   case
     await_call(store.subject, call_timeout_ms, fn(reply) {
-      GetEventBody(reply:, id:)
+      GetEventBody(reply:, id:, deadline_ms:)
     })
   {
     Ok(Ok(body)) -> Ok(body)
@@ -1722,8 +1906,37 @@ pub fn call_claim_due(
   now_ms: Int,
   limit: Int,
 ) -> Result(List(Delivery), sqlight.Error) {
+  let deadline_ms = clock.now_ms() + call_timeout_ms
   try_call(store.subject, call_timeout_ms, fn(reply) {
-    ClaimDue(reply:, now_ms:, limit:)
+    ClaimDue(
+      reply:,
+      now_ms:,
+      limit:,
+      deadlines: [],
+      fallback_deadline_ms: None,
+      deadline_ms:,
+    )
+  })
+}
+
+/// dispatcher が claim 時点の設定から計算した宛先別期限で claiming する。
+pub fn call_claim_due_with_deadlines(
+  store: Store,
+  now_ms: Int,
+  limit: Int,
+  deadlines: List(#(String, Int)),
+  fallback_deadline_ms: Int,
+) -> Result(List(Delivery), sqlight.Error) {
+  let deadline_ms = clock.now_ms() + call_timeout_ms
+  try_call(store.subject, call_timeout_ms, fn(reply) {
+    ClaimDue(
+      reply:,
+      now_ms:,
+      limit:,
+      deadlines:,
+      fallback_deadline_ms: Some(fallback_deadline_ms),
+      deadline_ms:,
+    )
   })
 }
 
@@ -1734,8 +1947,9 @@ pub fn call_mark_success(
   now_ms: Int,
   token: Int,
 ) -> Result(Int, sqlight.Error) {
+  let deadline_ms = clock.now_ms() + call_timeout_ms
   try_call(store.subject, call_timeout_ms, fn(reply) {
-    MarkSuccess(reply:, id:, attempts:, now_ms:, token:)
+    MarkSuccess(reply:, id:, attempts:, now_ms:, token:, deadline_ms:)
   })
 }
 
@@ -1748,8 +1962,18 @@ pub fn call_mark_retry(
   now_ms: Int,
   token: Int,
 ) -> Result(Int, sqlight.Error) {
+  let deadline_ms = clock.now_ms() + call_timeout_ms
   try_call(store.subject, call_timeout_ms, fn(reply) {
-    MarkRetry(reply:, id:, attempts:, next_attempt_at:, error:, now_ms:, token:)
+    MarkRetry(
+      reply:,
+      id:,
+      attempts:,
+      next_attempt_at:,
+      error:,
+      now_ms:,
+      token:,
+      deadline_ms:,
+    )
   })
 }
 
@@ -1761,8 +1985,9 @@ pub fn call_mark_dead(
   now_ms: Int,
   token: Int,
 ) -> Result(Int, sqlight.Error) {
+  let deadline_ms = clock.now_ms() + call_timeout_ms
   try_call(store.subject, call_timeout_ms, fn(reply) {
-    MarkDead(reply:, id:, attempts:, error:, now_ms:, token:)
+    MarkDead(reply:, id:, attempts:, error:, now_ms:, token:, deadline_ms:)
   })
 }
 
@@ -1771,26 +1996,38 @@ pub fn call_reap_stale(
   cutoff_ms: Int,
   now_ms: Int,
 ) -> Result(Int, sqlight.Error) {
+  let deadline_ms = clock.now_ms() + call_timeout_ms
   try_call(store.subject, call_timeout_ms, fn(reply) {
-    ReapStale(reply:, cutoff_ms:, now_ms:)
+    ReapStale(reply:, cutoff_ms:, now_ms:, deadline_ms:)
   })
 }
 
 /// 宛先別 stale 閾値で reaper を実行する。thresholds は
 /// `#(destination, threshold_ms)`、設定に無い宛先は fallback_ms を使う。
+/// claim_deadline_ms がある行はそちらを優先する。
 pub fn call_reap_stale_with_thresholds(
   store: Store,
   thresholds: List(#(String, Int)),
   fallback_ms: Int,
   now_ms: Int,
 ) -> Result(Int, sqlight.Error) {
+  let deadline_ms = clock.now_ms() + call_timeout_ms
   try_call(store.subject, call_timeout_ms, fn(reply) {
-    ReapStaleWithThresholds(reply:, thresholds:, fallback_ms:, now_ms:)
+    ReapStaleWithThresholds(
+      reply:,
+      thresholds:,
+      fallback_ms:,
+      now_ms:,
+      deadline_ms:,
+    )
   })
 }
 
 pub fn call_list_dead(store: Store) -> Result(List(Delivery), sqlight.Error) {
-  try_call(store.subject, call_timeout_ms, ListDead)
+  let deadline_ms = clock.now_ms() + call_timeout_ms
+  try_call(store.subject, call_timeout_ms, fn(reply) {
+    ListDead(reply:, deadline_ms:)
+  })
 }
 
 pub fn call_retry_dead(
@@ -1798,8 +2035,9 @@ pub fn call_retry_dead(
   id: String,
   now_ms: Int,
 ) -> Result(Int, sqlight.Error) {
+  let deadline_ms = clock.now_ms() + call_timeout_ms
   try_call(store.subject, call_timeout_ms, fn(reply) {
-    RetryDead(reply:, id:, now_ms:)
+    RetryDead(reply:, id:, now_ms:, deadline_ms:)
   })
 }
 
@@ -1807,7 +2045,10 @@ pub fn call_delete_dead(
   store: Store,
   id: String,
 ) -> Result(Int, sqlight.Error) {
-  try_call(store.subject, call_timeout_ms, fn(reply) { DeleteDead(reply:, id:) })
+  let deadline_ms = clock.now_ms() + call_timeout_ms
+  try_call(store.subject, call_timeout_ms, fn(reply) {
+    DeleteDead(reply:, id:, deadline_ms:)
+  })
 }
 
 pub fn call_prune(
@@ -1815,8 +2056,9 @@ pub fn call_prune(
   now_ms: Int,
   retention: Retention,
 ) -> Result(PruneCounts, sqlight.Error) {
+  let deadline_ms = clock.now_ms() + call_timeout_ms
   try_call(store.subject, call_timeout_ms, fn(reply) {
-    Prune(reply:, now_ms:, retention:)
+    Prune(reply:, now_ms:, retention:, deadline_ms:)
   })
 }
 
@@ -1825,8 +2067,9 @@ pub fn call_prune_dry_run(
   now_ms: Int,
   retention: Retention,
 ) -> Result(PruneCounts, sqlight.Error) {
+  let deadline_ms = clock.now_ms() + call_timeout_ms
   try_call(store.subject, call_timeout_ms, fn(reply) {
-    PruneDryRun(reply:, now_ms:, retention:)
+    PruneDryRun(reply:, now_ms:, retention:, deadline_ms:)
   })
 }
 
@@ -1838,17 +2081,24 @@ pub fn call_prune_batch(
   retention: Retention,
   limit: Int,
 ) -> Result(PruneBatchOutcome, sqlight.Error) {
+  let deadline_ms = clock.now_ms() + call_timeout_ms
   try_call(store.subject, call_timeout_ms, fn(reply) {
-    PruneBatch(reply:, now_ms:, retention:, limit:)
+    PruneBatch(reply:, now_ms:, retention:, limit:, deadline_ms:)
   })
 }
 
 pub fn call_pending_count(store: Store) -> Result(Int, sqlight.Error) {
-  try_call(store.subject, call_timeout_ms, PendingCount)
+  let deadline_ms = clock.now_ms() + call_timeout_ms
+  try_call(store.subject, call_timeout_ms, fn(reply) {
+    PendingCount(reply:, deadline_ms:)
+  })
 }
 
 pub fn call_ping(store: Store) -> Result(Nil, sqlight.Error) {
-  try_call(store.subject, call_timeout_ms, Ping)
+  let deadline_ms = clock.now_ms() + call_timeout_ms
+  try_call(store.subject, call_timeout_ms, fn(reply) {
+    Ping(reply:, deadline_ms:)
+  })
 }
 
 fn handle(
@@ -1895,44 +2145,118 @@ fn drain_accept_messages(
   }
 }
 
+type AcceptEntry {
+  AcceptEntry(
+    reply: Subject(Result(List(Delivery), sqlight.Error)),
+    item: AcceptItem,
+    deadline_ms: Int,
+  )
+}
+
 fn commit_accept_batch(
   conn: sqlight.Connection,
   messages: List(Message),
 ) -> sqlight.Connection {
-  let replies =
+  let entries =
     list.map(messages, fn(message) {
       case message {
-        Accept(reply:, event:, destinations:, payloads:, now_ms:, delivery_ids:) -> #(
-          reply,
-          AcceptItem(event:, destinations:, payloads:, now_ms:, delivery_ids:),
-        )
+        Accept(
+          reply:,
+          event:,
+          destinations:,
+          payloads:,
+          now_ms:,
+          delivery_ids:,
+          deadline_ms:,
+        ) ->
+          AcceptEntry(
+            reply:,
+            item: AcceptItem(
+              event:,
+              destinations:,
+              payloads:,
+              now_ms:,
+              delivery_ids:,
+            ),
+            deadline_ms:,
+          )
         _ -> panic as "non-accept message in accept batch"
       }
     })
-  let items = list.map(replies, fn(pair) { pair.1 })
-  case accept_many(conn, items) {
-    Ok(results) -> {
-      reply_accept_results(replies, results)
-      conn
-    }
-    Error(error) -> {
-      list.each(replies, fn(pair) { process.send(pair.0, Error(error)) })
-      conn
+  let now = clock.now_ms()
+  // 期限切れ項目はトランザクション前に除外し、BusyTimeout を個別に返す。
+  let #(expired, active) =
+    list.fold(entries, #([], []), fn(acc, entry) {
+      case entry.deadline_ms <= now {
+        True -> #([entry, ..acc.0], acc.1)
+        False -> #(acc.0, [entry, ..acc.1])
+      }
+    })
+  let expired = list.reverse(expired)
+  let active = list.reverse(active)
+  list.each(expired, fn(entry) {
+    process.send(entry.reply, Error(timeout_error()))
+  })
+  case active {
+    [] -> conn
+    _ -> {
+      let items = list.map(active, fn(entry) { entry.item })
+      let replies = list.map(active, fn(entry) { entry.reply })
+      case accept_many(conn, items) {
+        Ok(results) -> {
+          reply_accept_results(replies, results)
+          conn
+        }
+        Error(error) -> {
+          list.each(replies, fn(reply) { process.send(reply, Error(error)) })
+          conn
+        }
+      }
     }
   }
 }
 
 fn reply_accept_results(
-  replies: List(#(Subject(Result(List(Delivery), sqlight.Error)), AcceptItem)),
+  replies: List(Subject(Result(List(Delivery), sqlight.Error))),
   results: List(Result(List(Delivery), sqlight.Error)),
 ) -> Nil {
   case replies, results {
     [], _ -> Nil
-    [#(reply, _), ..rest_replies], [result, ..rest_results] -> {
+    [reply, ..rest_replies], [result, ..rest_results] -> {
       process.send(reply, result)
       reply_accept_results(rest_replies, rest_results)
     }
     _, [] -> Nil
+  }
+}
+
+fn timeout_error() -> sqlight.Error {
+  sqlight.SqlightError(sqlight.BusyTimeout, "storage call timeout", -1)
+}
+
+fn is_expired(deadline_ms: Int) -> Bool {
+  clock.now_ms() >= deadline_ms
+}
+
+fn serve_result(
+  deadline_ms: Int,
+  reply: Subject(Result(value, sqlight.Error)),
+  run: fn() -> Result(value, sqlight.Error),
+) -> Nil {
+  case is_expired(deadline_ms) {
+    True -> process.send(reply, Error(timeout_error()))
+    False -> process.send(reply, run())
+  }
+}
+
+fn serve_event_result(
+  deadline_ms: Int,
+  reply: Subject(Result(value, EventReadError)),
+  run: fn() -> Result(value, EventReadError),
+) -> Nil {
+  case is_expired(deadline_ms) {
+    True -> process.send(reply, Error(EventUnavailable(timeout_error())))
+    False -> process.send(reply, run())
   }
 }
 
@@ -1941,9 +2265,16 @@ fn handle_message(
   message: Message,
 ) -> sqlight.Connection {
   case message {
-    Accept(reply:, event:, destinations:, payloads:, now_ms:, delivery_ids:) ->
-      process.send(
-        reply,
+    Accept(
+      reply:,
+      event:,
+      destinations:,
+      payloads:,
+      now_ms:,
+      delivery_ids:,
+      deadline_ms:,
+    ) ->
+      serve_result(deadline_ms, reply, fn() {
         accept_with_payloads(
           conn,
           event,
@@ -1951,54 +2282,105 @@ fn handle_message(
           payloads,
           now_ms,
           delivery_ids,
-        ),
-      )
-    AcceptMany(reply:, items:) -> process.send(reply, accept_many(conn, items))
-    GetEvent(reply:, id:) -> process.send(reply, get_event(conn, id))
-    GetEventBody(reply:, id:) -> process.send(reply, get_event_body(conn, id))
-    ClaimDue(reply:, now_ms:, limit:) ->
-      process.send(reply, claim_due(conn, now_ms, limit))
-    MarkSuccess(reply:, id:, attempts:, now_ms:, token:) ->
-      process.send(reply, mark_success(conn, id, attempts, now_ms, token))
-    MarkRetry(reply:, id:, attempts:, next_attempt_at:, error:, now_ms:, token:) ->
-      process.send(
-        reply,
-        mark_retry(conn, id, attempts, next_attempt_at, error, now_ms, token),
-      )
-    MarkDead(reply:, id:, attempts:, error:, now_ms:, token:) ->
-      process.send(reply, mark_dead(conn, id, attempts, error, now_ms, token))
-    ReapStale(reply:, cutoff_ms:, now_ms:) ->
-      process.send(reply, reap_stale_delivering(conn, cutoff_ms, now_ms))
-    ReapStaleWithThresholds(reply:, thresholds:, fallback_ms:, now_ms:) ->
-      process.send(
-        reply,
+        )
+      })
+    AcceptMany(reply:, items:, deadline_ms:) ->
+      serve_result(deadline_ms, reply, fn() { accept_many(conn, items) })
+    GetEvent(reply:, id:, deadline_ms:) ->
+      serve_event_result(deadline_ms, reply, fn() { get_event(conn, id) })
+    GetEventBody(reply:, id:, deadline_ms:) ->
+      serve_event_result(deadline_ms, reply, fn() { get_event_body(conn, id) })
+    ClaimDue(
+      reply:,
+      now_ms:,
+      limit:,
+      deadlines:,
+      fallback_deadline_ms:,
+      deadline_ms:,
+    ) ->
+      serve_result(deadline_ms, reply, fn() {
+        case fallback_deadline_ms {
+          Some(fallback) ->
+            claim_due_with_deadlines(conn, now_ms, limit, deadlines, fallback)
+          None -> claim_due(conn, now_ms, limit)
+        }
+      })
+    MarkSuccess(reply:, id:, attempts:, now_ms:, token:, deadline_ms:) ->
+      serve_result(deadline_ms, reply, fn() {
+        mark_success(conn, id, attempts, now_ms, token)
+      })
+    MarkRetry(
+      reply:,
+      id:,
+      attempts:,
+      next_attempt_at:,
+      error:,
+      now_ms:,
+      token:,
+      deadline_ms:,
+    ) ->
+      serve_result(deadline_ms, reply, fn() {
+        mark_retry(conn, id, attempts, next_attempt_at, error, now_ms, token)
+      })
+    MarkDead(reply:, id:, attempts:, error:, now_ms:, token:, deadline_ms:) ->
+      serve_result(deadline_ms, reply, fn() {
+        mark_dead(conn, id, attempts, error, now_ms, token)
+      })
+    ReapStale(reply:, cutoff_ms:, now_ms:, deadline_ms:) ->
+      serve_result(deadline_ms, reply, fn() {
+        reap_stale_delivering(conn, cutoff_ms, now_ms)
+      })
+    ReapStaleWithThresholds(
+      reply:,
+      thresholds:,
+      fallback_ms:,
+      now_ms:,
+      deadline_ms:,
+    ) ->
+      serve_result(deadline_ms, reply, fn() {
         reap_stale_delivering_with_thresholds(
           conn,
           thresholds,
           fallback_ms,
           now_ms,
-        ),
-      )
-    ListDead(reply:) -> process.send(reply, list_dead(conn))
-    RetryDead(reply:, id:, now_ms:) ->
-      process.send(reply, retry_dead(conn, id, now_ms))
-    DeleteDead(reply:, id:) -> process.send(reply, delete_dead(conn, id))
-    Prune(reply:, now_ms:, retention:) ->
-      process.send(reply, prune(conn, now_ms, retention))
-    PruneDryRun(reply:, now_ms:, retention:) ->
-      process.send(reply, prune_dry_run(conn, now_ms, retention))
-    PruneBatch(reply:, now_ms:, retention:, limit:) ->
-      process.send(reply, prune_batch(conn, now_ms, retention, limit))
-    PendingCount(reply:) -> process.send(reply, count_pending(conn))
-    Ping(reply:) -> process.send(reply, ping(conn))
-    ReadStatus(reply:) -> process.send(reply, status_snapshot(conn))
-    ListEvents(reply:, source:, event_type:, limit:) ->
-      process.send(reply, list_events(conn, source, event_type, limit))
-    ListEventDeliveries(reply:, event_id:) ->
-      process.send(reply, list_event_deliveries(conn, event_id))
-    ListDeliveries(reply:, status:, destination:, limit:) ->
-      process.send(reply, list_deliveries(conn, status, destination, limit))
-    GetDelivery(reply:, id:) -> process.send(reply, get_delivery(conn, id))
+        )
+      })
+    ListDead(reply:, deadline_ms:) ->
+      serve_result(deadline_ms, reply, fn() { list_dead(conn) })
+    RetryDead(reply:, id:, now_ms:, deadline_ms:) ->
+      serve_result(deadline_ms, reply, fn() { retry_dead(conn, id, now_ms) })
+    DeleteDead(reply:, id:, deadline_ms:) ->
+      serve_result(deadline_ms, reply, fn() { delete_dead(conn, id) })
+    Prune(reply:, now_ms:, retention:, deadline_ms:) ->
+      serve_result(deadline_ms, reply, fn() { prune(conn, now_ms, retention) })
+    PruneDryRun(reply:, now_ms:, retention:, deadline_ms:) ->
+      serve_result(deadline_ms, reply, fn() {
+        prune_dry_run(conn, now_ms, retention)
+      })
+    PruneBatch(reply:, now_ms:, retention:, limit:, deadline_ms:) ->
+      serve_result(deadline_ms, reply, fn() {
+        prune_batch(conn, now_ms, retention, limit)
+      })
+    PendingCount(reply:, deadline_ms:) ->
+      serve_result(deadline_ms, reply, fn() { count_pending(conn) })
+    Ping(reply:, deadline_ms:) ->
+      serve_result(deadline_ms, reply, fn() { ping(conn) })
+    ReadStatus(reply:, deadline_ms:) ->
+      serve_result(deadline_ms, reply, fn() { status_snapshot(conn) })
+    ListEvents(reply:, source:, event_type:, limit:, deadline_ms:) ->
+      serve_result(deadline_ms, reply, fn() {
+        list_events(conn, source, event_type, limit)
+      })
+    ListEventDeliveries(reply:, event_id:, deadline_ms:) ->
+      serve_result(deadline_ms, reply, fn() {
+        list_event_deliveries(conn, event_id)
+      })
+    ListDeliveries(reply:, status:, destination:, limit:, deadline_ms:) ->
+      serve_result(deadline_ms, reply, fn() {
+        list_deliveries(conn, status, destination, limit)
+      })
+    GetDelivery(reply:, id:, deadline_ms:) ->
+      serve_result(deadline_ms, reply, fn() { get_delivery(conn, id) })
   }
   conn
 }
@@ -2351,7 +2733,10 @@ pub fn get_delivery(
 pub fn call_status_snapshot(
   store: Store,
 ) -> Result(StatusSnapshot, sqlight.Error) {
-  try_call(store.subject, call_timeout_ms, fn(reply) { ReadStatus(reply:) })
+  let deadline_ms = clock.now_ms() + call_timeout_ms
+  try_call(store.subject, call_timeout_ms, fn(reply) {
+    ReadStatus(reply:, deadline_ms:)
+  })
 }
 
 pub fn call_list_events(
@@ -2360,8 +2745,9 @@ pub fn call_list_events(
   event_type: Option(String),
   limit: Int,
 ) -> Result(List(Event), sqlight.Error) {
+  let deadline_ms = clock.now_ms() + call_timeout_ms
   try_call(store.subject, call_timeout_ms, fn(reply) {
-    ListEvents(reply:, source:, event_type:, limit:)
+    ListEvents(reply:, source:, event_type:, limit:, deadline_ms:)
   })
 }
 
@@ -2369,8 +2755,9 @@ pub fn call_list_event_deliveries(
   store: Store,
   event_id: String,
 ) -> Result(List(Delivery), sqlight.Error) {
+  let deadline_ms = clock.now_ms() + call_timeout_ms
   try_call(store.subject, call_timeout_ms, fn(reply) {
-    ListEventDeliveries(reply:, event_id:)
+    ListEventDeliveries(reply:, event_id:, deadline_ms:)
   })
 }
 
@@ -2380,8 +2767,9 @@ pub fn call_list_deliveries(
   destination: Option(String),
   limit: Int,
 ) -> Result(List(Delivery), sqlight.Error) {
+  let deadline_ms = clock.now_ms() + call_timeout_ms
   try_call(store.subject, call_timeout_ms, fn(reply) {
-    ListDeliveries(reply:, status:, destination:, limit:)
+    ListDeliveries(reply:, status:, destination:, limit:, deadline_ms:)
   })
 }
 
@@ -2389,7 +2777,8 @@ pub fn call_get_delivery(
   store: Store,
   id: String,
 ) -> Result(Delivery, sqlight.Error) {
+  let deadline_ms = clock.now_ms() + call_timeout_ms
   try_call(store.subject, call_timeout_ms, fn(reply) {
-    GetDelivery(reply:, id:)
+    GetDelivery(reply:, id:, deadline_ms:)
   })
 }

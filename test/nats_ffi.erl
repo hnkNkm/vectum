@@ -8,6 +8,10 @@
     start_max_payload/1,
     start_no_pong/0,
     start_publish_error/0,
+    start_ping_reply/1,
+    start_ping_reply_parts/2,
+    start_ping_reply_parts/3,
+    start_permission_error/2,
     stop/1,
     publish/3,
     publish_with_reply/4,
@@ -57,6 +61,24 @@ start_no_pong() ->
 
 start_publish_error() ->
     start_with(0, protocol_error).
+
+start_ping_reply(Bin) when is_binary(Bin) ->
+    start_with(0, {ping_reply, Bin}).
+
+start_ping_reply_parts(First, Second)
+  when is_binary(First), is_binary(Second) ->
+    start_with(0, {ping_reply_parts, First, Second}).
+
+start_ping_reply_parts(First, Second, Third)
+  when is_binary(First), is_binary(Second), is_binary(Third) ->
+    start_with(0, {ping_reply_parts, First, Second, Third}).
+
+%% Deny PUBLISH on Subject with a subject-scoped permissions -ERR while
+%% allowing other subjects. CloseAfter=true simulates a server that closes
+%% the connection after sending the error (before any PONG).
+start_permission_error(Subject, CloseAfter)
+  when is_binary(Subject), is_boolean(CloseAfter) ->
+    start_with(0, {permission_error, Subject, CloseAfter}).
 
 start_with(ListenPort, Mode) ->
     ensure_table(),
@@ -437,6 +459,21 @@ handle_client_ping(Sock, protocol_error) ->
         Sock, <<"-ERR 'Unknown Protocol Operation'\r\n">>
     ),
     ok;
+handle_client_ping(Sock, {ping_reply, Bin}) ->
+    _ = gen_tcp:send(Sock, Bin),
+    ok;
+handle_client_ping(Sock, {ping_reply_parts, First, Second}) ->
+    _ = gen_tcp:send(Sock, First),
+    timer:sleep(60),
+    _ = gen_tcp:send(Sock, Second),
+    ok;
+handle_client_ping(Sock, {ping_reply_parts, First, Second, Third}) ->
+    _ = gen_tcp:send(Sock, First),
+    timer:sleep(60),
+    _ = gen_tcp:send(Sock, Second),
+    timer:sleep(60),
+    _ = gen_tcp:send(Sock, Third),
+    ok;
 handle_client_ping(Sock, _Mode) ->
     _ = gen_tcp:send(Sock, <<"PONG\r\n">>),
     ok.
@@ -447,8 +484,28 @@ start_pub(Sock, Main, Subject, SizeBin, Rest, Subs, Mode) ->
             case byte_size(Rest) >= Size + 2 of
                 true ->
                     <<Payload:Size/binary, _CRLF:2/binary, Tail/binary>> = Rest,
-                    Main ! {published, self(), Subject, Payload},
-                    parse_client(Sock, Main, Tail, undefined, Subs, Mode);
+                    case Mode of
+                        {permission_error, Denied, CloseAfter}
+                            when Subject =:= Denied ->
+                            ErrLine = iolist_to_binary([
+                                <<"-ERR 'Permissions Violation for Publish to \"">>,
+                                Subject,
+                                <<"\"'\r\n">>
+                            ]),
+                            _ = gen_tcp:send(Sock, ErrLine),
+                            case CloseAfter of
+                                true ->
+                                    Main ! {conn_closed, self()},
+                                    _ = gen_tcp:close(Sock),
+                                    exit(normal);
+                                false ->
+                                    parse_client(Sock, Main, Tail, undefined,
+                                                 Subs, Mode)
+                            end;
+                        _ ->
+                            Main ! {published, self(), Subject, Payload},
+                            parse_client(Sock, Main, Tail, undefined, Subs, Mode)
+                    end;
                 false ->
                     {Rest, {Subject, Size}, Subs}
             end;

@@ -572,9 +572,8 @@ pub fn manager_mqtt_shared_identity_applies_per_request_qos_and_retain_test() {
   let saved = save_globals()
   let port = mqtt_start()
   let broker = mqtt_broker(port)
-  let extra = "qos = 1\nretain = true\nclient_id = \"shared\"\nkeepalive = 30\n"
-  let extra0 =
-    "qos = 0\nretain = false\nclient_id = \"shared\"\nkeepalive = 30\n"
+  let extra = "qos = 1\nretain = true\nkeepalive = 30\n"
+  let extra0 = "qos = 0\nretain = false\nkeepalive = 30\n"
   let cfg =
     parse_config(
       mqtt_dest("a", broker, "shared/a", extra, 1000)
@@ -582,32 +581,12 @@ pub fn manager_mqtt_shared_identity_applies_per_request_qos_and_retain_test() {
     )
   let manager = start_manager(cfg)
   let auth = config.MqttNoAuth
-  let key = mqtt_key_for(broker, auth, Some("shared"), 30)
+  let key = mqtt_key_for(broker, auth, None, 30)
   assert wait_until(fn() { map_has_key_alive(key) && map_size() == 1 }, 2000)
   let out_a =
-    mqtt_outgoing(
-      broker,
-      "shared/a",
-      "one",
-      1,
-      True,
-      Some("shared"),
-      30,
-      auth,
-      1000,
-    )
+    mqtt_outgoing(broker, "shared/a", "one", 1, True, None, 30, auth, 1000)
   let out_b =
-    mqtt_outgoing(
-      broker,
-      "shared/b",
-      "two",
-      0,
-      False,
-      Some("shared"),
-      30,
-      auth,
-      1000,
-    )
+    mqtt_outgoing(broker, "shared/b", "two", 0, False, None, 30, auth, 1000)
   assert destination_connections.send(out_a) == delivery.Published
   assert destination_connections.send(out_b) == delivery.Published
   let conns = mqtt_connections(port)
@@ -617,7 +596,13 @@ pub fn manager_mqtt_shared_identity_applies_per_request_qos_and_retain_test() {
   mqtt_stop(port)
   restore_globals(saved)
   assert conns == 1
-  assert connects == [#("shared", "", "", 30, True)]
+  let assert [connect] = connects
+  let #(client_id, username, password, keepalive, clean) = connect
+  assert string.starts_with(client_id, "vectum-dst-")
+  assert username == ""
+  assert password == ""
+  assert keepalive == 30
+  assert clean == True
   assert published
     == [
       #("shared/a", "one", 1, True, 1),
@@ -1249,4 +1234,32 @@ pub fn production_wrapper_mqtt_timeout_contract_test() {
   assert string.contains(logs, "\"error\":\"timeout\"")
   assert string.contains(logs, broker)
   assert string.contains(logs, "out/events")
+}
+
+@external(erlang, "source_test_ffi", "suspend")
+fn suspend(pid: process.Pid) -> Nil
+
+@external(erlang, "source_test_ffi", "resume")
+fn resume(pid: process.Pid) -> Nil
+
+@external(erlang, "process_ffi", "message_queue_len")
+fn message_queue_len(pid: process.Pid) -> Int
+
+/// session_pids がタイムアウトしても Error/遅延返信が呼出側メールボックスに
+/// 残らず、[] を返すこと。
+pub fn session_pids_timeout_discards_late_reply_test() {
+  let saved = save_globals()
+  let baseline = message_queue_len(process.self())
+  let cfg = parse_config("")
+  let manager = start_manager(cfg)
+  let assert Ok(manager_pid) = destination_connections.current_manager_pid()
+  suspend(manager_pid)
+  assert destination_manager.session_pids(manager) == []
+  resume(manager_pid)
+  // 再開後に manager が遅延応答を処理し終えるのを次の RPC で同期する。
+  assert destination_manager.session_pids(manager) == []
+  process.sleep(30)
+  assert message_queue_len(process.self()) == baseline
+  stop_manager(manager)
+  restore_globals(saved)
 }

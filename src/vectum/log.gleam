@@ -34,6 +34,19 @@ fn record_drop() -> Nil
 @external(erlang, "vectum_log_ffi", "take_dropped")
 fn take_dropped() -> Int
 
+@external(erlang, "vectum_log_ffi", "queue_count")
+fn queue_count() -> Int
+
+@external(erlang, "vectum_log_ffi", "dropped_count")
+fn dropped_count() -> Int
+
+@external(erlang, "vectum_ffi", "monotonic_ms")
+fn monotonic_ms() -> Int
+
+/// 同期書き出し/configure が旧非同期キューを待つ上限。logger が停止・
+/// suspend されていてもここで打ち切り、呼び出し側をブロックし続けない。
+const sync_drain_timeout_ms = 200
+
 @external(erlang, "vectum_log_ffi", "worker_get")
 fn worker_get() -> Result(
   #(process.Subject(log_worker.Message), process.Pid),
@@ -49,7 +62,18 @@ pub fn clear_worker() -> Nil
 
 /// `[log]` 設定を適用する。ホットリロードからも呼ばれる。
 /// 既存の予約カウンタは維持する(処理中のレコードの解放と整合させるため)。
+/// async→sync の切替時は、旧 async キューを先に排水して新規同期レコードが
+/// 追い越さないようにする(worker が停止/suspend 中なら上限時間で打ち切り、
+/// 後続の同期書き出し・flush が順序を保って排水する)。
 pub fn configure(config: LogConfig) -> Nil {
+  let #(_, was_async, _) = config_get()
+  case was_async && !config.async {
+    True -> {
+      let _ = drain_sync_backlog(sync_drain_timeout_ms)
+      Nil
+    }
+    False -> Nil
+  }
   configure_external(level_rank(config.level), config.async, config.queue_limit)
 }
 
@@ -87,56 +111,117 @@ fn emit_async(
   fields: List(#(String, String)),
   queue_limit: Int,
 ) -> Nil {
-  case worker_get() {
-    Error(_) -> write_fallback(level, fields)
-    Ok(#(subject, pid)) ->
-      case worker_alive(pid) {
-        False -> write_fallback(level, fields)
-        True ->
-          case try_reserve(queue_limit) {
-            False -> record_drop()
+  case async_configured() {
+    False -> write_sync(level, fields)
+    True ->
+      case worker_get() {
+        Error(_) -> write_fallback(level, fields)
+        Ok(#(subject, pid)) ->
+          case worker_alive(pid) {
+            False -> write_fallback(level, fields)
             True ->
-              // 予約直後にワーカーが死んだ場合は枠を返して同期出力へ倒す。
-              case worker_alive(pid) {
-                False -> {
-                  release()
-                  write_fallback(level, fields)
-                }
-                True -> {
-                  let time = clock.now_rfc3339()
-                  let dropped = take_dropped()
-                  process.send(
-                    subject,
-                    log_worker.Record(
-                      level: level_name(level),
-                      time:,
-                      fields:,
-                      dropped:,
-                    ),
-                  )
-                  Nil
-                }
+              case try_reserve(queue_limit) {
+                False ->
+                  case async_configured() {
+                    True -> record_drop()
+                    False -> write_sync(level, fields)
+                  }
+                True ->
+                  // 予約直後に設定が同期へ切り替わった場合は枠を返して
+                  // 同期出力へ倒す。非同期のままなら、予約後にワーカーが
+                  // 死んでいれば同じく枠を返してフォールバックする。
+                  case async_configured() {
+                    False -> {
+                      release()
+                      write_sync(level, fields)
+                    }
+                    True ->
+                      case worker_alive(pid) {
+                        False -> {
+                          release()
+                          write_fallback(level, fields)
+                        }
+                        True -> {
+                          let time = clock.now_rfc3339()
+                          let dropped = take_dropped()
+                          process.send(
+                            subject,
+                            log_worker.Record(
+                              level: level_name(level),
+                              time:,
+                              fields:,
+                              dropped:,
+                            ),
+                          )
+                          Nil
+                        }
+                      }
+                  }
               }
           }
       }
   }
 }
 
+fn async_configured() -> Bool {
+  let #(_, async, _) = config_get()
+  async
+}
+
 fn write_sync(level: LogLevel, fields: List(#(String, String))) -> Nil {
-  log_worker.write_line(level_name(level), clock.now_rfc3339(), fields)
+  let time = clock.now_rfc3339()
+  case queue_count() > 0 {
+    False -> {
+      emit_pending_drops()
+      log_worker.write_line(level_name(level), time, fields)
+    }
+    True ->
+      case drain_sync_backlog(sync_drain_timeout_ms) {
+        True -> {
+          emit_pending_drops()
+          log_worker.write_line(level_name(level), time, fields)
+        }
+        False ->
+          case live_worker() {
+            Ok(#(subject, _pid)) ->
+              enqueue_sync_record(subject, level, time, fields)
+            Error(_) -> log_worker.write_line(level_name(level), time, fields)
+          }
+      }
+  }
+}
+
+/// Old async records are already queued in the logger worker mailbox. If the
+/// worker cannot drain within timeout_ms (e.g. suspended), enqueue the new
+/// synchronous record behind them through the same worker so it cannot
+/// overtake the backlog; flush then drains everything in FIFO order.
+fn enqueue_sync_record(
+  subject: process.Subject(log_worker.Message),
+  level: LogLevel,
+  time: String,
+  fields: List(#(String, String)),
+) -> Nil {
+  let _ = try_reserve(2_147_483_647)
+  let dropped = take_dropped()
+  process.send(
+    subject,
+    log_worker.Record(level: level_name(level), time:, fields:, dropped:),
+  )
+  Nil
 }
 
 fn write_fallback(level: LogLevel, fields: List(#(String, String))) -> Nil {
   write_sync(level, fields)
 }
 
-/// 非同期ログをフラッシュする。同期モードでは何もせず True。
-/// 非同期モードでは Flush 要求を送り、呼出プロセスがそれ以前に送った
-/// レコードの処理完了を timeout_ms まで待つ。logger 不在/死亡/タイムアウトは
-/// 未出力のドロップ集計を同期出力して False を返す(ブロックは timeout 以内)。
+/// 非同期ログをフラッシュする。非同期モードでは Flush 要求を送り、呼出
+/// プロセスがそれ以前に送ったレコードの処理完了を timeout_ms まで待つ。
+/// 同期モードでも旧非同期キューが残っていれば worker が生きている限り
+/// Flush で排水する。保留が無い/worker 不要のときは追加依存なしで True。
+/// logger 不在/死亡/タイムアウトは未出力のドロップ集計を同期出力して
+/// False を返す(非同期モードではブロックは timeout 以内)。
 pub fn flush(timeout_ms: Int) -> Bool {
   case config_get() {
-    #(_, False, _) -> True
     #(_, True, _) ->
       case worker_get() {
         Error(_) -> flush_unavailable()
@@ -145,6 +230,110 @@ pub fn flush(timeout_ms: Int) -> Bool {
             False -> flush_unavailable()
             True -> flush_worker(subject, pid, timeout_ms)
           }
+      }
+    #(_, False, _) -> flush_sync(timeout_ms)
+  }
+}
+
+fn flush_sync(timeout_ms: Int) -> Bool {
+  case queue_count() > 0 {
+    False -> {
+      emit_pending_drops()
+      True
+    }
+    True -> {
+      let deadline = monotonic_ms() + int.max(timeout_ms, 0)
+      case live_worker() {
+        Error(_) -> {
+          emit_pending_drops()
+          False
+        }
+        Ok(#(subject, pid)) ->
+          case flush_worker(subject, pid, remaining_ms(deadline)) {
+            False -> False
+            True ->
+              case wait_queue_empty(pid, deadline) {
+                True -> {
+                  emit_pending_drops()
+                  True
+                }
+                False -> {
+                  emit_pending_drops()
+                  False
+                }
+              }
+          }
+      }
+    }
+  }
+}
+
+/// Drain any old async reservations via the worker if it is alive. A Flush
+/// barrier only proves that records already delivered to the mailbox were
+/// processed; a producer preempted between try_reserve and process.send(Record)
+/// can still hold a reservation that the barrier overtook. Keep waiting
+/// (bounded by timeout_ms) until queue_count reaches 0 so the delayed record
+/// is written before any synchronous line. Emits pending drop summaries itself
+/// when the worker is missing/dead. Never blocks longer than timeout_ms.
+fn drain_sync_backlog(timeout_ms: Int) -> Bool {
+  case queue_count() > 0 || dropped_count() > 0 {
+    False -> True
+    True -> {
+      let deadline = monotonic_ms() + int.max(timeout_ms, 0)
+      case live_worker() {
+        Error(_) -> {
+          emit_pending_drops()
+          queue_count() == 0
+        }
+        Ok(#(subject, pid)) ->
+          case flush_worker(subject, pid, remaining_ms(deadline)) {
+            False -> False
+            True ->
+              case wait_queue_empty(pid, deadline) {
+                True -> True
+                False -> {
+                  emit_pending_drops()
+                  False
+                }
+              }
+          }
+      }
+    }
+  }
+}
+
+fn wait_queue_empty(pid: process.Pid, deadline_ms: Int) -> Bool {
+  case queue_count() == 0 {
+    True -> True
+    False ->
+      case worker_alive(pid) {
+        False -> False
+        True ->
+          case monotonic_ms() >= deadline_ms {
+            True -> False
+            False -> {
+              process.sleep(5)
+              wait_queue_empty(pid, deadline_ms)
+            }
+          }
+      }
+  }
+}
+
+fn remaining_ms(deadline_ms: Int) -> Int {
+  int.max(deadline_ms - monotonic_ms(), 0)
+}
+
+fn live_worker() -> Result(
+  #(process.Subject(log_worker.Message), process.Pid),
+  Nil,
+) {
+  case worker_get() {
+    Error(_) -> Error(Nil)
+    Ok(#(subject, pid)) ->
+      case worker_alive(pid) {
+        True -> Ok(#(subject, pid))
+        False -> Error(Nil)
       }
   }
 }

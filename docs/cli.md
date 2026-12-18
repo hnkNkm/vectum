@@ -32,7 +32,7 @@ vectum prune [--dry-run] [--json] [--progress] --config router.toml
 | `dead list` | dead letter を一覧する |
 | `dead retry` | 指定 Delivery を `pending` に戻し、`attempts` を 0 にする |
 | `dead delete` | 指定 Delivery を削除する |
-| `prune` | `[retention]` の保持日数を過ぎた succeeded / dead_letter の Delivery と孤児 Event を削除する。`--dry-run` は削除せず件数だけ表示する。`--json` は 1 行 JSON、`--progress` はライブ実行の累計を stderr に出力する(#111) |
+| `prune` | `[retention]` の保持日数を過ぎた succeeded / dead_letter の Delivery と孤児 Event を削除する。`--dry-run` は書き込みをせず件数だけ表示する(読み取り専用ストアを使い migrate / WAL 設定 / 新規 DB 作成も行わない。checkpoint 済み DB は `immutable=1` で sidecar を作成せず、活動 WAL は `mode=ro` で最新内容を読む)。`--json` は 1 行 JSON、`--progress` はライブ実行の累計を stderr に出力する(#111) |
 
 `--config` を省略すると `VECTUM_CONFIG`、それが無ければ `router.toml`。
 
@@ -52,16 +52,32 @@ vectum prune [--dry-run] [--json] [--progress] --config router.toml
 
 ## 読み取り専用コマンド (#31)
 
-`status` / `events` / `deliveries` は **状態を変更しない**。SQLite を URI の
-`mode=ro` で読み取り専用接続し、migrate (WAL 設定や CREATE TABLE) を実行せず
-SELECT だけを行う (#82)。そのため通常の停止状態の DB では、DB ファイル (444) と
-ディレクトリ (555) に書き込み権限がなくても参照できる（WAL モードで `-wal` /
-`-journal` が無い場合は SQLite の `immutable=1` にフォールバックする）。
+`status` / `events` / `deliveries` は **状態を変更しない**。SQLite を読み取り専用接続
+(`storage.start_readonly` / `connect_readonly`)で開き、migrate (WAL 設定や CREATE TABLE) を
+実行せず SELECT だけを行う (#82)。接続先の状態に応じて次のようにオープンする:
 
-サーバー稼働中など `-wal` が残っている場合は SQLite が `-shm` / `-wal` への
-アクセスを必要とするため、それらを作成・更新できない環境では読み取り専用
-オープンが失敗する。DB の状態を変える `dead retry` / `dead delete` は従来どおり
-書き込み可能な接続と migrate を使う。
+- 非空の `-wal` / `-shm` / `-journal` が無い checkpoint 済み DB は
+  `mode=ro&immutable=1` で開く。SQLite は `-wal` / `-shm` /
+  `-journal` を作成せず、DB ファイルとディレクトリの状態を変えない。そのため停止後の
+  読み取り専用 DB (444)・ディレクトリ (555) でも参照できる。
+- 非空の `-wal` がある(未 checkpoint の commit 済みデータがある)、`-shm` が非空、
+  または非空の `-journal` がある場合は `mode=ro` で開く。WAL に残る
+  commit 済みデータを失わずに読むためで、SQLite は `-shm` を必要に応じて利用・作成する
+  ことがある。そのためサーバー稼働中など WAL が活動中の DB は、sidecar を作成・更新
+  できない読み取り専用ディレクトリでは `mode=ro` オープンが失敗し得る(非空の `-wal` /
+  `-journal` が無い場合に限り `immutable=1` へフォールバックする)。
+
+DB の状態を変える `dead retry` / `dead delete` は従来どおり書き込み可能な接続と migrate を
+使う。
+
+`prune --dry-run` も同じ読み取り専用ストア(`storage.start_readonly`)を使う。
+migrate・`journal_mode` 設定・新規 DB 作成を行わないため、旧スキーマ DB でも列や
+journal_mode を変更せずに件数を返し、DB ファイルが存在しない場合は読み取り専用
+オープンのエラーで終了して DB / WAL / SHM / journal を作成しない。checkpoint 済みの DB では
+`immutable=1` により sidecar も作成せず、DB/ディレクトリのファイル状態を変えない。
+活動中の WAL/journal がある場合は `mode=ro` で最新の commit 済み内容を読み、必要なら既存の
+`-wal` / `-shm` を利用する(SHM の作成が必要な環境では書き込み可能なディレクトリが要る)。
+live prune は従来どおり migrate 済みの書き込み可能なストアを使う。
 
 `--config` は `dead` 系と同じく位置を問わず使え、`--flag=value` 形式も受け付ける。
 
@@ -146,6 +162,14 @@ d-4	evt-3	audit	retry_scheduled	3	1770000100000	1770000090000	1770000000000	1770
 コマンドごとに「列定義 + データ行」の構造で組み立てている
 (`src/vectum/cli.gleam` の `format_*`)。
 
+TSV の文字列フィールドは制御文字を可逆なバックスラッシュ表記へエスケープする:
+`\` は `\\`、タブは `\t`、LF は `\n`、CR は `\r`、その他の C0(0x00–0x1F)・DEL(0x7F)・
+C1(0x80–0x9F)は `\xNN`(16 進 2 桁、例 `\x1B`)。通常の印字可能文字はそのまま出力する。
+対象は `events list` / `events show` の Event と Delivery 列、`deliveries list|show`、
+`dead list` の `id` / `event_id` / `destination` / `last_error`、`events replay` の
+`original_event_id` / `event_id` / `destination` / `delivery_id`。ヘッダ行、数値列、
+status 名は対象外。
+
 `events list` / `events show` の Delivery 一覧 / `deliveries list` は件数 0 のとき
 それぞれ `no events` / `no deliveries` と表示する。`dead list` は
 `no dead-letter deliveries` と表示する。
@@ -200,19 +224,28 @@ audit	0190f0e0-4444-7777-8888-dddddddddddd
 ## prune (#30)
 
 `[retention]` の保持日数を過ぎた terminal な行を削除する。`--dry-run` を
-付けると削除せずに削除対象の件数だけを表示する。`--dry-run` は
-`BEGIN DEFERRED` の読み取りトランザクションで `SELECT COUNT(*)` のみを実行し、
-DELETE も write lock も取らない(#101)。そのためサーバー稼働中や別接続が
+付けると削除せずに削除対象の件数だけを表示する。`--dry-run` は読み取り専用
+ストア(`storage.start_readonly`)を使い、migrate・WAL 設定・新規 DB 作成を行わない。
+DB ファイルが存在しない場合は読み取り専用オープン失敗としてエラー終了し、
+DB / WAL / SHM / journal を新規作成しない。checkpoint 済み DB は `mode=ro&immutable=1` で
+開いて sidecar を作成せず、DB/ディレクトリのファイル状態も変えない。活動中の WAL/journal が
+ある場合は `mode=ro` で最新の commit 済み内容を読み、必要に応じて既存の `-wal` / `-shm` を
+利用する(SHM 作成が必要な書き込み不可ディレクトリでは失敗し得る)。旧スキーマ DB でも列や
+`journal_mode` を変更せず、checkpoint 済みなら読み取り専用 DB (444)・ディレクトリ (555) でも
+動作する。
+件数取得は `BEGIN DEFERRED` の読み取りトランザクションで `SELECT COUNT(*)` のみを
+実行し(成功時は commit、エラー時のみ rollback)、DELETE も write lock も取らない(#101)。そのためサーバー稼働中や別接続が
 `BEGIN IMMEDIATE` を保持中でも、`busy_timeout` 内で待機して成功する
 (取得できなければ BUSY)。件数は READ スナップショット時点のコミット済み状態に
 基づき、protected status(`pending` / `delivering` / `retry_scheduled`)や
 `events_days = 0` の扱いを含め live prune と同じ判定になるが、並行書き込み中は
 実行時点が異なるため live prune の結果とずれ得る。`pending` / `delivering` /
-`retry_scheduled` は決して削除しない。live 削除は自動 prune と同じ 500 行の
-有界バッチ(`storage.prune_batch_size`)を `more == false` までループし、各バッチで
-「Delivery → 孤児になった Event」の順に独立したトランザクションで実行する(#106)。
-成功時の出力形式と件数は従来どおり。途中で storage エラーが発生した場合は、
-先行バッチでコミット済みの削除が残り、exit 1 とともに
+`retry_scheduled` は決して削除しない。live prune は従来どおり書き込み可能な
+ストアで、自動 prune と同じ 500 行の有界バッチ(`storage.prune_batch_size`)を
+`more == false` までループし、各バッチで「Delivery → 孤児になった Event」の順に
+独立したトランザクションで実行する(#106)。成功時の出力形式と件数は従来どおり。
+途中で storage エラーが発生した場合は、先行バッチでコミット済みの削除が残り、
+exit 1 とともに
 `failed to prune (partially deleted X deliveries and Y events): ...`
 (X は成功・dead_letter Delivery の合計、Y は Event)を表示する。冪等なので
 再実行で残りを削除できる。

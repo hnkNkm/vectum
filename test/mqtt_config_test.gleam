@@ -720,3 +720,113 @@ pub fn mqtt_source_rejects_retain_test() {
     })
   })
 }
+
+pub fn mqtt_explicit_client_id_must_be_unique_per_broker_test() {
+  let source = fn(
+    name: String,
+    broker: String,
+    client_id_line: String,
+    extra: String,
+  ) {
+    "[[sources]]\nname = \""
+    <> name
+    <> "\"\ntype = \"mqtt\"\nbroker = \""
+    <> broker
+    <> "\"\ntopic = \"a/#\"\ntype_fixed = \"ping\"\n"
+    <> client_id_line
+    <> extra
+  }
+  let destination = fn(name: String, broker: String, client_id_line: String) {
+    "[[destinations]]\nname = \""
+    <> name
+    <> "\"\ntype = \"mqtt\"\nbroker = \""
+    <> broker
+    <> "\"\ntopic = \"out/events\"\n"
+    <> client_id_line
+  }
+  let broker_a = "mqtt://127.0.0.1:1883"
+  let broker_b = "mqtt://127.0.0.1:1884"
+  let shared = "client_id = \"shared-client\"\n"
+
+  let assert_conflict = fn(toml: String, first: String, second: String) {
+    let assert Error(config.ConfigError(messages)) =
+      config.parse_with(toml, no_env)
+    assert list.any(messages, fn(message) {
+      string.contains(message, first)
+      && string.contains(message, second)
+      && string.contains(message, "client_id")
+    })
+    assert list.all(messages, fn(message) {
+      !string.contains(message, "src-secret")
+    })
+  }
+
+  // source-source(keepalive / credentials が違っても同じ broker + client_id は衝突)
+  let duplicate_sources =
+    source(
+      "s1",
+      broker_a,
+      shared,
+      "keepalive = 30\nusername = \"alice\"\npassword = \"src-secret\"\n",
+    )
+    <> source("s2", broker_a, shared, "keepalive = 60\n")
+  assert_conflict(duplicate_sources, "source s1", "source s2")
+
+  // source-destination
+  let duplicate_source_destination =
+    source("s1", broker_a, shared, "") <> destination("d1", broker_a, shared)
+  assert_conflict(duplicate_source_destination, "source s1", "destination d1")
+
+  // destination-destination
+  let duplicate_destinations =
+    destination("d1", broker_a, shared) <> destination("d2", broker_a, shared)
+  assert_conflict(duplicate_destinations, "destination d1", "destination d2")
+
+  // 実行時 parse_broker が同じ接続先に解決する表記違いも衝突する:
+  // 既定ポート省略/明示、host の大小文字、許容される trailing `/`。
+  let duplicate_alias_default_port =
+    source("s1", "mqtt://127.0.0.1", shared, "")
+    <> destination("d1", "mqtt://127.0.0.1:1883", shared)
+  assert_conflict(duplicate_alias_default_port, "source s1", "destination d1")
+
+  let duplicate_alias_mqtts_default_port =
+    destination("d1", "mqtts://broker.example", shared)
+    <> destination("d2", "mqtts://broker.example:8883", shared)
+  assert_conflict(
+    duplicate_alias_mqtts_default_port,
+    "destination d1",
+    "destination d2",
+  )
+
+  let duplicate_alias_host_case =
+    source("s1", "mqtt://BROKER.Example:1883", shared, "")
+    <> source("s2", "mqtt://broker.example:1883", shared, "")
+  assert_conflict(duplicate_alias_host_case, "source s1", "source s2")
+
+  let duplicate_alias_trailing_slash =
+    source("s1", "mqtt://127.0.0.1:1883/", shared, "")
+    <> destination("d1", "mqtt://127.0.0.1:1883", shared)
+  assert_conflict(duplicate_alias_trailing_slash, "source s1", "destination d1")
+
+  // 衝突しないケース: 別 broker、別 client_id、明示 vs 未指定、
+  // 未指定同士の複数接続、client_id の大文字小文字違い、
+  // mqtt と mqtts の別トランスポート、別 host。
+  let allowed = [
+    source("s1", broker_a, shared, "") <> destination("d1", broker_b, shared),
+    source("s1", broker_a, "client_id = \"a-node\"\n", "")
+      <> destination("d1", broker_a, "client_id = \"b-node\"\n"),
+    source("s1", broker_a, shared, "") <> destination("d1", broker_a, ""),
+    source("s1", broker_a, "", "")
+      <> source("s2", broker_a, "", "")
+      <> destination("d1", broker_a, ""),
+    source("s1", broker_a, "client_id = \"Node\"\n", "")
+      <> destination("d1", broker_a, "client_id = \"node\"\n"),
+    source("s1", "mqtt://127.0.0.1:1883", shared, "")
+      <> destination("d1", "mqtts://127.0.0.1:1883", shared),
+    source("s1", "mqtt://127.0.0.1:1883", shared, "")
+      <> destination("d1", "mqtt://127.0.0.2:1883", shared),
+  ]
+  list.each(allowed, fn(toml) {
+    let assert Ok(_) = config.parse_with(toml, no_env)
+  })
+}

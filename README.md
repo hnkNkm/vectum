@@ -12,7 +12,7 @@ Amazon EventBridge の完全互換実装ではありません。Kafka / RabbitMQ
 
 ## 特徴 (v0.1)
 
-- HTTP Ingress (`POST /events/:source`)
+- HTTP Ingress (`POST /events/:source`、厳密な `Content-Length` フレーミング)
 - HTTP Destination (POST)
 - NATS Source / Destination Adapter (Core NATS、subject 購読 / publish、再接続・再購読、#34)
 - MQTT Source / Destination Adapter (MQTT 3.1.1、QoS 0/1、topic 購読 / publish、retain、再接続・再購読、#33)
@@ -26,11 +26,14 @@ Amazon EventBridge の完全互換実装ではありません。Kafka / RabbitMQ
 - Basic Replay(保存済み Event の clone / 現行ルート再評価、`vectum events replay`、#32)
 - SQLite 永続化 (外部 DB 不要)
 - HMAC / Bearer Token 認証（Source の受信検証 / Destination への付与。併用時は AND）
-- 自動 retention / 手動 prune (`vectum prune`、#30。手動 prune も 500 行バッチ、`--dry-run` は書き込みロックを取らず件数のみ確認、#106。`--json` / `--progress` 出力に対応、#111)
-- SIGHUP による設定 Hot Reload(#40、RootSupervisor 配下の supervised reloader)
-- `[log]` によるログレベル設定と有界キュー非同期ロギング(#110)
+- 自動 retention / 手動 prune (`vectum prune`、#30。手動 prune も 500 行バッチ、`--dry-run` は読み取り専用ストアで migrate / WAL 設定 / 新規 DB 作成も行わず件数のみ確認、checkpoint 済み DB は immutable で sidecar を作成せず、#106。`--json` / `--progress` 出力に対応、#111)
+- SIGHUP による設定 Hot Reload(#40、RootSupervisor 配下の supervised reloader、ack 待ち・未登録/死亡/ack 前死亡時の 1 回再試行)
+- `[log]` によるログレベル設定と有界キュー非同期ロギング(#110、emit 時の async 再確認、async→sync 切替時の 200ms 排水・Flush/queue_count ポーリングと順序維持)
+- 厳格な設定検証(RFC 7230 HTTP ヘッダ名、HTTP Destination URL の host/port、正規化 broker 同一性に基づく MQTT 明示 client_id の一意性、retention 上限)
+- Storage RPC の 10 秒期限・使い捨てリレーによる遅延応答破棄と、claim 期限ベースの reaper
+- CLI TSV 出力の可逆制御文字エスケープ
 - HTTP Destination の keep-alive 接続再利用と SQLite 運用クエリの索引化
-- NATS / MQTT Source の送信側バックプレッシャー(high=128 / low=64)とソケット送信タイムアウト
+- NATS / MQTT Source の送信側バックプレッシャー(high=128 / low=64)、MQTT 一時停止中の keepalive 継続・resume 時の基準リセット、ソケット送信タイムアウト
 - Prometheus 互換メトリクス(バックグラウンド失敗カウンタと `retention_prune_in_flight` gauge を含む、#111)
 - TOML 設定と CLI
 - オフライン / 閉域網で運用可能
@@ -100,7 +103,7 @@ vectum deliveries show <delivery-id> --config router.toml
 vectum prune [--dry-run] [--json] [--progress] --config router.toml
 ```
 
-`dead retry` は対象の `dead_letter` Delivery を同じ Event ID のまま再試行し、`events replay` は保存済み Event を新しい Event ID で clone して現行ルートで再配送します(`events replay` は元の Event / Delivery を変更しません)。`vectum prune` は `--json`(1 行 JSON 出力)と `--progress`(ライブ実行の累計を stderr へ)にも対応します。詳細は [docs/cli.md](./docs/cli.md)。
+`dead retry` は対象の `dead_letter` Delivery を同じ Event ID のまま再試行し、`events replay` は保存済み Event を新しい Event ID で clone して現行ルートで再配送します(`events replay` は元の Event / Delivery を変更しません)。`vectum prune` は `--json`(1 行 JSON 出力)と `--progress`(ライブ実行の累計を stderr へ)にも対応します。詳細は [docs/cli.md](./docs/cli.md)。`prune --dry-run` は読み取り専用接続のみを使い migrate / WAL 設定 / 新規 DB 作成も行いません。TSV 出力の文字列フィールドは制御文字を可逆エスケープします(`\`→`\\`, tab→`\t`, LF→`\n`, CR→`\r`, その他 C0/DEL/C1→`\xNN`)。
 
 開発中は `gleam run --` の後に同じサブコマンドを渡せます。
 
@@ -161,9 +164,9 @@ async = false       # true で有界キュー + supervised logger worker
 queue_limit = 1024  # 1..65536
 ```
 
-起動時に設定全体を検証し、不正があればプロセスを終了します。`[log]` は省略可能で、既定は従来どおり同期出力・`info` です。`async = true` ではキュー満杯時に drop-new とし、`log_dropped` でドロップ件数を通知します。詳細は [docs/configuration.md](./docs/configuration.md) / [docs/observability.md](./docs/observability.md) を参照してください。
+起動時に設定全体を検証し、不正があればプロセスを終了します。`[log]` は省略可能で、既定は従来どおり同期出力・`info` です。`async = true` ではキュー満杯時に drop-new とし、`log_dropped` でドロップ件数を通知します。`emit_async` は予約前後・送信前に async 設定を再確認し、`async` から同期への変更時は旧非同期キューを最大 200ms 排水(Flush barrier と `queue_count()==0` ポーリング)して順序を保ちます(producer が最終確認後 200ms 超停止する場合の順序逆転は既知の残差)。設定検証では `hmac_header` / `type_from_header` を RFC 7230 の HTTP ヘッダ名に限定し、HMAC と Bearer の両有効時に `hmac_header = Authorization` を Source / Destination とも拒否、HTTP Destination URL の非空 host と port 1〜65535、正規化 broker(scheme/host 小文字化・既定 port 補完・末尾 `/` 無視、mqtt/mqtts 区別)上の MQTT 明示 `client_id` 一意性、`[retention]` の 0〜100,000,000 日を検査します。エラー文言に secret 値は含めません。詳細は [docs/configuration.md](./docs/configuration.md) / [docs/observability.md](./docs/observability.md) を参照してください。
 
-サーバー稼働中は SIGHUP で起動時の設定ファイルを再読み込みできます(#40)。新しい設定を完全に検証してから atomic に切り替え、不正な設定や変更不可設定(`server.host` / `server.port` / `storage.path`)の変更では旧設定を維持します。`[log]` の変更も成功した reload から適用されます(#110)。詳細は [docs/configuration.md](./docs/configuration.md) / [docs/operations.md](./docs/operations.md) を参照してください。
+サーバー稼働中は SIGHUP で起動時の設定ファイルを再読み込みできます(#40)。新しい設定を完全に検証してから atomic に切り替え、不正な設定や変更不可設定(`server.host` / `server.port` / `storage.path`)の変更では旧設定を維持します。SIGHUP の reload は最大 1000ms ack を待ち、reloader が未登録・死亡中か ack 前に落ちた場合は 50ms 後に 1 回だけ再試行します(ack タイムアウトは再試行しません)。`[log]` の変更も成功した reload から適用されます(#110)。詳細は [docs/configuration.md](./docs/configuration.md) / [docs/operations.md](./docs/operations.md) を参照してください。
 
 > Source の `path` で受信パスを指定できます(未指定時は `/events/<name>`)。
 
@@ -184,7 +187,7 @@ broker = "nats://127.0.0.1:4222"
 subject = "out.events"
 ```
 
-NATS Adapter は Core NATS (JetStream なし) を対象とし、切断時は自動再接続・再購読します。NATS Source は受信メッセージを最大 32 件 / 4 MiB / 2 ms の batch で永続化し、NATS Destination は接続 identity ごとの永続 session で多重化して配送します(#107,#109)。NATS 接続や worker の障害は HTTP Ingress / Dispatcher / Storage を止めず、`NatsManager` / `DestinationManager` が隔離して再起動します。詳細は [docs/configuration.md](./docs/configuration.md) / [docs/ingress.md](./docs/ingress.md) / [docs/delivery.md](./docs/delivery.md) を参照してください。
+NATS Adapter は Core NATS (JetStream なし) を対象とし、切断時は自動再接続・再購読します。NATS Source は受信メッセージを最大 32 件 / 4 MiB / 2 ms の batch で永続化し、NATS Destination は接続 identity ごとの永続 session で多重化して配送します(#107,#109)。NATS 接続や worker の障害は HTTP Ingress / Dispatcher / Storage を止めず、`NatsManager` / `DestinationManager` が隔離して再起動します。NATS Destination の接続確立後の subject-scoped publish permission エラーは最古の未確認 publish のみ失敗させ session は継続し、handshake 認証失敗は failed_permanent、active 接続の接続レベル認証エラーは再接続で再試行されます。詳細は [docs/configuration.md](./docs/configuration.md) / [docs/ingress.md](./docs/ingress.md) / [docs/delivery.md](./docs/delivery.md) を参照してください。
 
 MQTT Adapter は `type = "mqtt"` で外部 Broker (Mosquitto / EMQX 等) に接続します (MQTT 3.1.1、QoS 0/1 のみ。QoS 2 / MQTT 5 / MQTT プロトコルとしての persistent session (clean session=false) / Will は対象外。Vectum 側の宛先永続接続セッションは実装済み)。Source の topic は wildcard (`+` / 最終 `#`)、destination の topic は concrete のみで、認証は `username` + `password_env` を推奨し、broker URL への credentials 埋め込みは拒否されます。
 
@@ -206,7 +209,7 @@ qos = 1
 retain = false
 ```
 
-MQTT Source は切断時に自動再接続・再購読し、QoS 1 の PUBACK は永続化 (または恒久的な拒否の確定) 後に返します。受信した QoS 2 / 予約 QoS 3 の PUBLISH や、上限を超える非 PUBLISH フレームはプロトコルエラーとして切断・再接続します。Source metadata には `mqtt.topic` / `mqtt.qos` / `mqtt.retain` が入ります。MQTT Source も source batch で永続化します(#109)。MQTT Destination は接続 identity ごとの永続 session で配送し、QoS 1 で PUBACK、QoS 0 で PINGREQ/PINGRESP 確認後に成功扱いとし、認証・権限エラーは即 dead-letter、それ以外の接続/timeout は retry ポリシーに従います(#107)。MQTT 接続や worker の障害は HTTP Ingress / Dispatcher / Storage / NATS Adapter を止めず、`MqttManager` / `DestinationManager` が隔離して再起動します。詳細は [docs/configuration.md](./docs/configuration.md) / [docs/ingress.md](./docs/ingress.md) / [docs/delivery.md](./docs/delivery.md) を参照してください。
+MQTT Source は切断時に自動再接続・再購読し、QoS 1 の PUBACK は永続化 (または恒久的な拒否の確定) 後に返します。受信した QoS 2 / 予約 QoS 3 の PUBLISH や、上限を超える非 PUBLISH フレームはプロトコルエラーとして切断・再接続します。Source metadata には `mqtt.topic` / `mqtt.qos` / `mqtt.retain` が入ります。MQTT Source も source batch で永続化します(#109)。clean session のため、Stop / ManagerDown / hot reload / shutdown / storage 利用不可 / persist 失敗で ACK しなかった QoS 1 PUBLISH や pending batch は失われ得て、broker による再配信は保証されません(at-most-once 的な既知の制限。graceful shutdown では最大 2 ms 分の pending が破棄されます)。MQTT プロトコルとしての persistent session (clean session=false) は対象外です。MQTT Destination は接続 identity ごとの永続 session で配送し、QoS 1 で PUBACK、QoS 0 で PINGREQ/PINGRESP 確認後に成功扱いとし、認証・権限エラーは即 dead-letter、それ以外の接続/timeout は retry ポリシーに従います(#107)。MQTT 接続や worker の障害は HTTP Ingress / Dispatcher / Storage / NATS Adapter を止めず、`MqttManager` / `DestinationManager` が隔離して再起動します。詳細は [docs/configuration.md](./docs/configuration.md) / [docs/ingress.md](./docs/ingress.md) / [docs/delivery.md](./docs/delivery.md) を参照してください。
 
 ## HTTP API
 
@@ -222,11 +225,14 @@ MQTT Source は切断時に自動再接続・再購読し、QoS 1 の PUBACK は
 受信時の `4xx`:
 
 - `404` Unknown Source
-- `400` Invalid JSON / Missing Event Type
+- `400` Invalid JSON / Missing Event Type / Invalid Content-Length / Invalid Transfer-Encoding / 読み取り不能な body
 - `401` HMAC / Bearer 検証失敗
-- `413` Payload Size Exceeded
+- `411` Length Required(`Content-Length` 欠落)
+- `413` Payload Size Exceeded(上限超過 / `chunked` を含む `Transfer-Encoding`)
 - `415` Invalid Content-Type
 - `422` Event Transformation 失敗 / 同一 Destination への異なる変換結果の衝突
+
+HTTP POST は `Content-Length` が必須です。空・非数値・負数・0・カンマ区切りの複数値は `400 invalid content-length`、欠落は `411 length required`、上限超過や `chunked` を含む `Transfer-Encoding` は `413 payload size exceeded`、`chunked` を含まない `Transfer-Encoding` は `400 invalid transfer-encoding`、宣言長と実際の body の不一致(既にバッファ済みの余剰バイトを含む)や切り詰めは `400` で、500 にはなりません。重複 `Content-Length` ヘッダは Mist 6.0.3 の同名ヘッダ last-wins 畳み込みにより最後の値だけが検証されるため、同じ値の重複や最後の値が検証と body 長に一致する衝突重複は受理され得る既知の残差です。フレーミング段階のエラー応答は `connection: close` を付け、未読 body や遅延・pipelined な次リクエストを処理しません。
 
 Destination へは共通 Envelope(transform 設定時は変換後 Envelope)を POST し、次のヘッダを付与します。
 
@@ -237,7 +243,7 @@ Content-Type: application/json
 User-Agent: vectum/0.1.0
 ```
 
-配送保証は **at-least-once** です。HTTP Destination の Consumer は `X-Event-Id`、NATS / MQTT Destination の Consumer は Envelope の `id` で重複排除できます。NATS / MQTT Destination は接続 identity ごとの永続 session で多重化し、成功は NATS PING/PONG barrier、MQTT QoS 1 PUBACK / QoS 0 PINGREQ/PINGRESP barrier で確認します。再接続中・timeout・protocol error は retry、認証・権限エラーや server の `max_payload` 超過・MQTT CONNACK 4/5 は即 dead-letter です。Core NATS 自体は永続化・Ack を持たないため、NATS Destination の配送は Vectum の受理・再試行で保証し、retry や timeout により重複が起こり得ます。MQTT QoS 1 の retry も重複し得る at-least-once、QoS 0 は broker 層で at-most-once で、retained message の扱いは接続先 Broker に従います。Basic Replay は新しい Event ID を作る非冪等な操作で、実行のたびに追加の Delivery を作るため、繰り返すと重複配送になり得ます(replay 元は metadata の `replayed_from` で追跡できます)。
+配送保証は **at-least-once** です。HTTP Destination の Consumer は `X-Event-Id`、NATS / MQTT Destination の Consumer は Envelope の `id` で重複排除できます。NATS / MQTT Destination は接続 identity ごとの永続 session で多重化し、成功は NATS PING/PONG barrier、MQTT QoS 1 PUBACK / QoS 0 PINGREQ/PINGRESP barrier で確認します。再接続中・timeout・protocol error は retry、handshake 認証エラーや server の `max_payload` 超過・MQTT CONNACK 4/5 は即 dead-letter です(NATS 接続確立後の subject-scoped publish permission `-ERR` は最古の未確認 publish のみ即 dead-letter、その他の active `-ERR` は retry)。Core NATS 自体は永続化・Ack を持たないため、NATS Destination の配送は Vectum の受理・再試行で保証し、retry や timeout により重複が起こり得ます。MQTT QoS 1 の retry も重複し得る at-least-once、QoS 0 は broker 層で at-most-once で、retained message の扱いは接続先 Broker に従います。at-least-once は SQLite に永続化された受理済み Event / Delivery の配送に適用され、timeout・再送・reaper による再配送の重複は想定内です(MQTT Source の clean-session 取り込み制限は上記のとおり)。Basic Replay は新しい Event ID を作る非冪等な操作で、実行のたびに追加の Delivery を作るため、繰り返すと重複配送になり得ます(replay 元は metadata の `replayed_from` で追跡できます)。
 
 ## 開発
 
