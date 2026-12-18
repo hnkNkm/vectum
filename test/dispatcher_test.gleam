@@ -24,6 +24,24 @@ import vectum/storage
 @external(erlang, "log_capture_ffi", "capture")
 fn capture_output(body: fn() -> Nil) -> String
 
+@external(erlang, "log_capture_ffi", "await_log")
+fn await_log(pattern: String, timeout_ms: Int) -> Bool
+
+@external(erlang, "vectum_ffi", "spawn_pending_started")
+fn pending_spawn_started() -> Nil
+
+@external(erlang, "vectum_ffi", "spawn_pending_finished")
+fn pending_spawn_finished() -> Nil
+
+@external(erlang, "vectum_ffi", "register_prune_worker")
+fn register_prune_worker() -> Bool
+
+@external(erlang, "vectum_ffi", "unregister_prune_worker")
+fn unregister_prune_worker() -> Nil
+
+@external(erlang, "runtime_ffi", "send_raw")
+fn send_raw_reply(subject: process.Subject(a), message: b) -> Nil
+
 fn base(timeout_ms: Int, destinations: List(config.Destination)) -> Config {
   Config(
     server: ServerConfig("127.0.0.1", 8080, 1024),
@@ -185,8 +203,18 @@ pub fn panicked_worker_releases_slot_test() {
   // send が panic するワーカーでも枠を解放する(guarded 実行)。
   // panic は即時なので +2 の瞬間は観測できない。枠が漏れた場合は
   // 直後の claim が 0 件になるか、最後まで baseline に戻らず assert が失敗する
+  let pending_base = shutdown.pending_spawns()
   let assert Ok(2) =
     dispatcher.tick(parsed, store, m, fn(_outgoing) { panic as "boom" })
+
+  // spawn 予約の払い出しと panic による枠解放を待つ。
+  wait_until(
+    fn() {
+      shutdown.active_workers() == baseline
+      && shutdown.pending_spawns() == pending_base
+    },
+    3000,
+  )
 
   // 枠が戻っているため、残り 1 件を通常どおり処理できる
   let assert Ok(1) =
@@ -573,4 +601,376 @@ pub fn dispatcher_prunes_on_startup_and_records_logs_and_metrics_test() {
   process.unlink(m_pid)
   process.kill(m_pid)
   remove_db(path)
+}
+
+// ---------------------------------------------------------------------------
+// Prune lifecycle / task tracking / shutdown / capacity regressions
+// ---------------------------------------------------------------------------
+
+type SavedRegistry {
+  SavedRegistry(
+    store: Result(storage.Store, Nil),
+    metrics: Result(metrics.Metrics, Nil),
+  )
+}
+
+fn save_registry() -> SavedRegistry {
+  SavedRegistry(store: registry.get_store(), metrics: registry.get_metrics())
+}
+
+fn restore_registry(saved: SavedRegistry) -> Nil {
+  case saved.store {
+    Ok(store) -> registry.put_store(store)
+    Error(_) -> Nil
+  }
+  case saved.metrics {
+    Ok(m) -> registry.put_metrics(m)
+    Error(_) -> Nil
+  }
+  Nil
+}
+
+fn save_shutdown() -> Bool {
+  let saved = shutdown.is_shutting_down()
+  shutdown.set_shutting_down(False)
+  saved
+}
+
+fn restore_shutdown(saved: Bool) -> Nil {
+  shutdown.set_shutting_down(saved)
+}
+
+fn fast_send(_outgoing: delivery.Outgoing) -> delivery.SendResult {
+  delivery.Status(200, None)
+}
+
+fn kill_actor_pid(pid: process.Pid) -> Nil {
+  process.unlink(pid)
+  process.kill(pid)
+  Nil
+}
+
+fn kill_actor_subject(subject: process.Subject(a)) -> Nil {
+  case process.subject_owner(subject) {
+    Ok(pid) -> kill_actor_pid(pid)
+    Error(_) -> Nil
+  }
+  Nil
+}
+
+/// fake Store として振る舞うテストプロセス subject。ClaimDue は空で返し、
+/// 最初の PruneBatch の reply subject を返す。
+fn await_prune_batch_reply(
+  store_subject: process.Subject(storage.Message),
+  timeout_ms: Int,
+) -> process.Subject(Result(storage.PruneBatchOutcome, sqlight.Error)) {
+  case process.receive(store_subject, timeout_ms) {
+    Ok(storage.ClaimDue(reply:, ..)) -> {
+      process.send(reply, Ok([]))
+      await_prune_batch_reply(store_subject, timeout_ms)
+    }
+    Ok(storage.ReapStale(reply:, ..)) -> {
+      process.send(reply, Ok(0))
+      await_prune_batch_reply(store_subject, timeout_ms)
+    }
+    Ok(storage.PruneBatch(reply:, ..)) -> reply
+    Ok(_) -> panic as "unexpected storage message while awaiting prune batch"
+    Error(_) -> panic as "timed out waiting for prune batch"
+  }
+}
+
+/// deadline まで ClaimDue に応答しつつ、PruneBatch が来ないことを確認する。
+fn drain_without_prune(
+  store_subject: process.Subject(storage.Message),
+  deadline_ms: Int,
+) -> Bool {
+  let remaining = deadline_ms - clock.now_ms()
+  case remaining <= 0 {
+    True -> True
+    False ->
+      case process.receive(store_subject, remaining) {
+        Ok(storage.ClaimDue(reply:, ..)) -> {
+          process.send(reply, Ok([]))
+          drain_without_prune(store_subject, deadline_ms)
+        }
+        Ok(storage.ReapStale(reply:, ..)) -> {
+          process.send(reply, Ok(0))
+          drain_without_prune(store_subject, deadline_ms)
+        }
+        Ok(storage.PruneBatch(..)) -> False
+        Ok(_) -> drain_without_prune(store_subject, deadline_ms)
+        Error(_) -> True
+      }
+  }
+}
+
+fn register_prune_in_child() -> Bool {
+  let reply = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      let registered = register_prune_worker()
+      case registered {
+        True -> unregister_prune_worker()
+        False -> Nil
+      }
+      process.send(reply, registered)
+      Nil
+    })
+  process.receive(reply, 2000) == Ok(True)
+}
+
+/// prune worker の登録名は単一実行を保証し、プロセス終了で自動解放される。
+pub fn prune_worker_registration_rejects_second_and_releases_on_exit_test() {
+  let ready = process.new_subject()
+  let release = process.new_subject()
+  let holder =
+    process.spawn_unlinked(fn() {
+      let registered = register_prune_worker()
+      process.send(ready, registered)
+      let _ = process.receive(release, 5000)
+      Nil
+    })
+  let assert Ok(True) = process.receive(ready, 2000)
+  assert register_prune_in_child() == False
+  assert process.is_alive(holder)
+  process.kill(holder)
+  wait_until(fn() { !process.is_alive(holder) }, 2000)
+  wait_until(fn() { register_prune_in_child() }, 2000)
+  assert register_prune_in_child() == True
+}
+
+/// dispatcher 再起動で旧 prune worker が継続中でも二重起動せず、旧 worker は
+/// そのまま完了して active_tasks を解放する。
+pub fn prune_worker_singleton_survives_dispatcher_restart_test() {
+  let saved_registry = save_registry()
+  let saved_shutdown = save_shutdown()
+  let baseline = shutdown.active_tasks()
+  let store_subject = process.new_subject()
+  let fake_store = storage.Store(store_subject)
+  let assert Ok(m) = metrics.start()
+  registry.put_store(fake_store)
+  registry.put_metrics(m)
+  let cfg = retention_dispatch_cfg(":memory:")
+
+  let logs =
+    capture_output(fn() {
+      let assert Ok(actor.Started(pid1, ..)) =
+        dispatcher.start_supervised(cfg, fast_send)
+      let reply1 = await_prune_batch_reply(store_subject, 4000)
+      assert shutdown.active_tasks() == baseline + 1
+      kill_actor_pid(pid1)
+      wait_until(fn() { !process.is_alive(pid1) }, 2000)
+
+      // 再起動後: 旧 worker が登録名を保持しているため新 worker は重複起動しない
+      let assert Ok(actor.Started(pid2, ..)) =
+        dispatcher.start_supervised(cfg, fast_send)
+      assert drain_without_prune(store_subject, clock.now_ms() + 700)
+      assert shutdown.active_tasks() == baseline + 1
+      assert register_prune_in_child() == False
+
+      // 旧 worker にバッチ完了を返すと旧 worker が完了し枠を解放する
+      process.send(
+        reply1,
+        Ok(storage.PruneBatchOutcome(
+          counts: storage.PruneCounts(succeeded: 1, dead_letter: 0, events: 0),
+          more: False,
+        )),
+      )
+      wait_until(fn() { shutdown.active_tasks() == baseline }, 3000)
+      assert shutdown.active_tasks() == baseline
+      wait_until(fn() { register_prune_in_child() }, 3000)
+      assert register_prune_in_child() == True
+      kill_actor_pid(pid2)
+      Nil
+    })
+
+  assert string.contains(logs, "retention_pruned")
+  assert !string.contains(logs, "retention_prune_failed")
+  kill_actor_subject(m.subject)
+  restore_registry(saved_registry)
+  restore_shutdown(saved_shutdown)
+}
+
+/// shutdown フラグが立つと prune はバッチ境界で中断し、部分件数ログと
+/// コミット済み分のメトリクスを記録してタスク枠を解放する。
+pub fn prune_stops_between_batches_when_shutting_down_test() {
+  let saved_registry = save_registry()
+  let saved_shutdown = save_shutdown()
+  let baseline = shutdown.active_tasks()
+  let store_subject = process.new_subject()
+  let fake_store = storage.Store(store_subject)
+  let assert Ok(m) = metrics.start()
+  registry.put_store(fake_store)
+  registry.put_metrics(m)
+  let cfg = retention_dispatch_cfg(":memory:")
+
+  let logs =
+    capture_output(fn() {
+      let assert Ok(actor.Started(pid, ..)) =
+        dispatcher.start_supervised(cfg, fast_send)
+      let reply = await_prune_batch_reply(store_subject, 4000)
+      assert shutdown.active_tasks() == baseline + 1
+      // 1 バッチ目が実行中に shutdown が開始された状況を作る。
+      shutdown.set_shutting_down(True)
+      process.send(
+        reply,
+        Ok(storage.PruneBatchOutcome(
+          counts: storage.PruneCounts(succeeded: 2, dead_letter: 1, events: 1),
+          more: True,
+        )),
+      )
+      wait_until(fn() { shutdown.active_tasks() == baseline }, 3000)
+      assert shutdown.active_tasks() == baseline
+      wait_until(
+        fn() {
+          case metrics.snapshot(m) {
+            Ok(snap) ->
+              snap.retention_deleted_deliveries == 3
+              && snap.retention_deleted_events == 1
+            Error(_) -> False
+          }
+        },
+        3000,
+      )
+      // 中断後は次バッチを要求しない(shutdown 中なので tick も claim しない)
+      assert drain_without_prune(store_subject, clock.now_ms() + 300)
+      kill_actor_pid(pid)
+      Nil
+    })
+
+  assert string.contains(logs, "retention_prune_interrupted")
+  assert string.contains(logs, "\"succeeded\":\"2\"")
+  assert string.contains(logs, "\"dead_letter\":\"1\"")
+  assert string.contains(logs, "\"events\":\"1\"")
+  assert !string.contains(logs, "retention_pruned")
+  kill_actor_subject(m.subject)
+  restore_registry(saved_registry)
+  restore_shutdown(saved_shutdown)
+}
+
+/// prune worker が panic しても task 枠と登録名を解放し、失敗ログを出して
+/// dispatcher に PruneFailed を返す。
+pub fn prune_worker_panic_releases_task_and_logs_failure_test() {
+  let saved_registry = save_registry()
+  let saved_shutdown = save_shutdown()
+  let baseline = shutdown.active_tasks()
+  let store_subject = process.new_subject()
+  let fake_store = storage.Store(store_subject)
+  let assert Ok(m) = metrics.start()
+  registry.put_store(fake_store)
+  registry.put_metrics(m)
+  let cfg = retention_dispatch_cfg(":memory:")
+
+  let logs =
+    capture_output(fn() {
+      let assert Ok(actor.Started(pid, ..)) =
+        dispatcher.start_supervised(cfg, fast_send)
+      let reply = await_prune_batch_reply(store_subject, 4000)
+      assert shutdown.active_tasks() == baseline + 1
+      send_raw_reply(reply, "unexpected reply")
+      wait_until(fn() { shutdown.active_tasks() == baseline }, 3000)
+      assert shutdown.active_tasks() == baseline
+      assert await_log("prune worker panicked", 2000)
+      kill_actor_pid(pid)
+      Nil
+    })
+
+  assert string.contains(logs, "retention_prune_failed")
+  assert string.contains(logs, "prune worker panicked")
+  assert !string.contains(logs, "retention_pruned")
+  kill_actor_subject(m.subject)
+  restore_registry(saved_registry)
+  restore_shutdown(saved_shutdown)
+}
+
+/// 一時失敗後の再試行マーカーは 1 時間後ではなく 60 秒後に due になる。
+pub fn prune_failure_schedules_retry_sooner_test() {
+  let retention = storage.Retention(7, 0, 0)
+  let now = 10_000_000
+  let failed = dispatcher.retention_marker_after(dispatcher.PruneFailed, now)
+  assert dispatcher.prune_due(
+      retention,
+      now + dispatcher.prune_retry_interval_ms - 1,
+      failed,
+    )
+    == False
+  assert dispatcher.prune_due(
+      retention,
+      now + dispatcher.prune_retry_interval_ms,
+      failed,
+    )
+    == True
+  let completed =
+    dispatcher.retention_marker_after(dispatcher.PruneCompleted, now)
+  assert dispatcher.prune_due(
+      retention,
+      now + retention_interval_ms - 1,
+      completed,
+    )
+    == False
+  assert dispatcher.prune_due(retention, now + retention_interval_ms, completed)
+    == True
+  let interrupted =
+    dispatcher.retention_marker_after(dispatcher.PruneInterrupted, now)
+  assert dispatcher.prune_due(
+      retention,
+      now + retention_interval_ms - 1,
+      interrupted,
+    )
+    == False
+  let skipped = dispatcher.retention_marker_after(dispatcher.PruneSkipped, now)
+  assert dispatcher.prune_due(
+      retention,
+      now + retention_interval_ms - 1,
+      skipped,
+    )
+    == False
+}
+
+/// shutdown 中は reaper を実行しない。
+pub fn reap_due_is_disabled_during_shutdown_test() {
+  assert dispatcher.reap_due(False, 10_000, 0) == True
+  assert dispatcher.reap_due(False, 9999, 0) == False
+  assert dispatcher.reap_due(True, 10_000, 0) == False
+  assert dispatcher.reap_due(True, 100_000_000, 0) == False
+}
+
+/// 同時実行の空き枠計算は実行中 worker に加えて spawn 予約も差し引く。
+pub fn tick_capacity_subtracts_pending_spawns_test() {
+  let active_base = shutdown.active_workers()
+  let pending_base = shutdown.pending_spawns()
+  let assert Ok(parsed0) = config.parse_with(cap_toml, fn(_) { Error(Nil) })
+  let parsed = Config(..parsed0, concurrency: active_base + pending_base + 2)
+  let assert Ok(store) = storage.start(":memory:")
+  let assert Ok(m) = metrics.start()
+  let assert Ok([_, _]) =
+    storage.call_accept(
+      store,
+      evt("evt-cap-pending"),
+      ["a", "b"],
+      clock.now_ms(),
+      ["cap-p1", "cap-p2"],
+    )
+
+  pending_spawn_started()
+  let first = dispatcher.tick(parsed, store, m, slow_send)
+  pending_spawn_finished()
+  assert first == Ok(1)
+  wait_until(
+    fn() {
+      shutdown.active_workers() == active_base
+      && shutdown.pending_spawns() == pending_base
+    },
+    3000,
+  )
+  let second = dispatcher.tick(parsed, store, m, fast_send)
+  assert second == Ok(1)
+  wait_until(
+    fn() {
+      shutdown.active_workers() == active_base
+      && shutdown.pending_spawns() == pending_base
+    },
+    3000,
+  )
+  let assert Ok(0) = storage.call_pending_count(store)
 }

@@ -86,6 +86,68 @@ pub fn worker_counter_counts_up_and_down_test() {
   restore_flag(saved)
 }
 
+/// 非同期タスク(自動 prune 等)も drain 対象として数え、終了で解放されること。
+pub fn task_counter_counts_and_blocks_drain_test() {
+  let saved = reset_global_state()
+  wait_until(fn() { shutdown.draining_complete() }, 3000)
+  let before = shutdown.active_tasks()
+  shutdown.task_started()
+  shutdown.task_started()
+  assert shutdown.active_tasks() == before + 2
+  assert shutdown.draining_complete() == False
+  shutdown.task_finished()
+  shutdown.task_finished()
+  assert shutdown.active_tasks() == before
+  wait_until(fn() { shutdown.draining_complete() }, 3000)
+  assert shutdown.draining_complete() == True
+  restore_flag(saved)
+}
+
+/// panic してもガードの after でタスク枠が解放されること。
+/// dispatcher の prune ワーカーは run_guarded_value の after で task_finished を呼ぶ。
+pub fn task_guard_releases_on_panic_test() {
+  let saved = reset_global_state()
+  wait_until(fn() { shutdown.draining_complete() }, 3000)
+  let before = shutdown.active_tasks()
+  let started = process.new_subject()
+  let done = process.new_subject()
+  let _pid =
+    process.spawn_unlinked(fn() {
+      shutdown.task_started()
+      // 受信用 subject はこの子プロセスが所有する必要がある。
+      let release = process.new_subject()
+      let _ =
+        run_guarded_value(
+          fn() {
+            process.send(started, release)
+            let _ = process.receive(release, 2000)
+            panic as "task boom"
+          },
+          fn() { shutdown.task_finished() },
+        )
+      process.send(done, Nil)
+      Nil
+    })
+  let assert Ok(release) = process.receive(started, 2000)
+  assert shutdown.active_tasks() == before + 1
+  assert shutdown.draining_complete() == False
+  process.send(release, Nil)
+  let assert Ok(Nil) = process.receive(done, 2000)
+  assert shutdown.active_tasks() == before
+  wait_until(fn() { shutdown.draining_complete() }, 3000)
+  assert shutdown.draining_complete() == True
+  restore_flag(saved)
+}
+
+/// init() は既存のタスクカウンタ参照を壊さずに事前初期化する。
+pub fn init_preserves_task_counter_test() {
+  let saved = reset_global_state()
+  let before = shutdown.active_tasks()
+  shutdown.init()
+  assert shutdown.active_tasks() == before
+  restore_flag(saved)
+}
+
 /// F5: spawn 予約から worker_started までの間も drain 待ちの対象になる。
 /// pending_spawns が残っている間は draining_complete が False になり、
 /// ワーカーが予約を実行中カウンタへ引き継ぐと解放される。
@@ -158,6 +220,9 @@ fn env_set(name: String, value: String) -> Nil
 
 @external(erlang, "vectum_ffi", "unset_env")
 fn env_unset(name: String) -> Nil
+
+@external(erlang, "vectum_ffi", "run_guarded_value")
+fn run_guarded_value(body: fn() -> a, after: fn() -> Nil) -> Result(a, Nil)
 
 /// #68d: グローバル状態の隔離。停止フラグを保存・復元し、
 /// grace 環境変数の残留を掃除する。
