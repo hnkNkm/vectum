@@ -10,6 +10,7 @@
     start_publish_error/0,
     start_ping_reply/1,
     start_ping_reply_parts/2,
+    start_ping_reply_parts/3,
     start_permission_error/2,
     stop/1,
     publish/3,
@@ -67,6 +68,10 @@ start_ping_reply(Bin) when is_binary(Bin) ->
 start_ping_reply_parts(First, Second)
   when is_binary(First), is_binary(Second) ->
     start_with(0, {ping_reply_parts, First, Second}).
+
+start_ping_reply_parts(First, Second, Third)
+  when is_binary(First), is_binary(Second), is_binary(Third) ->
+    start_with(0, {ping_reply_parts, First, Second, Third}).
 
 %% Deny PUBLISH on Subject with a subject-scoped permissions -ERR while
 %% allowing other subjects. CloseAfter=true simulates a server that closes
@@ -461,6 +466,13 @@ handle_client_ping(Sock, {ping_reply_parts, First, Second}) ->
     _ = gen_tcp:send(Sock, First),
     timer:sleep(60),
     _ = gen_tcp:send(Sock, Second),
+    ok;
+handle_client_ping(Sock, {ping_reply_parts, First, Second, Third}) ->
+    _ = gen_tcp:send(Sock, First),
+    timer:sleep(60),
+    _ = gen_tcp:send(Sock, Second),
+    timer:sleep(60),
+    _ = gen_tcp:send(Sock, Third),
     ok;
 handle_client_ping(Sock, _Mode) ->
     _ = gen_tcp:send(Sock, <<"PONG\r\n">>),

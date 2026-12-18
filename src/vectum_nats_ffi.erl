@@ -453,11 +453,27 @@ should_pause_parse(St) ->
     maps:get(paused_check, St, false)
         andalso vectum_transport_ffi:source_should_pause(maps:get(owner, St)).
 
+%% A complete control line may be at most ?MAX_LINE_BYTES before CRLF.
+%% While CRLF is incomplete, allow an exact-max line whose CR is trailing
+%% and waiting for its LF (buffer size MAX+1 ending in \r). Any other buffer
+%% beyond the limit is an oversized line.
+control_line_too_long(Buf) ->
+    Size = byte_size(Buf),
+    case Size > ?MAX_LINE_BYTES of
+        false ->
+            false;
+        true ->
+            case Size =:= ?MAX_LINE_BYTES + 1 of
+                true -> binary:last(Buf) =/= $\r;
+                false -> true
+            end
+    end.
+
 parse_one(St) ->
     Buf = maps:get(buf, St),
     case binary:match(Buf, <<"\r\n">>) of
         nomatch ->
-            case byte_size(Buf) > ?MAX_LINE_BYTES of
+            case control_line_too_long(Buf) of
                 true -> {error, <<"protocol: control line too long">>};
                 false -> {more, St}
             end;
@@ -698,7 +714,7 @@ recv_line(Tr, Sock, Buf, Deadline) ->
             Rest = binary:part(Buf, Pos + 2, byte_size(Buf) - Pos - 2),
             {ok, Line, Rest};
         nomatch ->
-            case byte_size(Buf) > ?MAX_LINE_BYTES of
+            case control_line_too_long(Buf) of
                 true ->
                     {error, {retryable, <<"protocol: control line too long">>}};
                 false ->
@@ -1101,7 +1117,7 @@ parse_session_lines(St) ->
     Buf = maps:get(buf, St),
     case binary:match(Buf, <<"\r\n">>) of
         nomatch ->
-            case byte_size(Buf) > ?MAX_LINE_BYTES of
+            case control_line_too_long(Buf) of
                 true -> {error, <<"protocol: control line too long">>};
                 false -> {ok, St}
             end;

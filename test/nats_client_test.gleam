@@ -27,6 +27,13 @@ fn server_start_publish_error() -> Int
 @external(erlang, "nats_ffi", "start_ping_reply_parts")
 fn server_start_ping_reply_parts(first: String, second: String) -> Int
 
+@external(erlang, "nats_ffi", "start_ping_reply_parts")
+fn server_start_ping_reply_parts3(
+  first: String,
+  second: String,
+  third: String,
+) -> Int
+
 @external(erlang, "nats_ffi", "send_raw")
 fn server_send_raw(port: Int, bin: String) -> Nil
 
@@ -632,6 +639,49 @@ pub fn publish_control_line_size_limit_applies_when_crlf_buffered_test() {
   server_stop(bad_port)
   assert bad_result
     == Error(publish_error.Retryable("protocol: control line too long"))
+}
+
+pub fn source_exact_max_control_line_with_split_crlf_is_accepted_test() {
+  flush_nats_events()
+  let port = server_start()
+  let max_line = "INFO " <> repeat_binary("a", 1_048_576 - 5)
+  let assert Ok(pid) =
+    nats_ffi.source_start(
+      broker(port),
+      "",
+      "",
+      "",
+      "events.>",
+      "",
+      1024,
+      process.self(),
+    )
+  assert wait_until(fn() { server_active_connections(port) == 1 }, 3000)
+  let assert #("connected", _broker, _, _, _) = receive_nats_event(3000)
+
+  let _ = server_send_raw(port, max_line)
+  process.sleep(40)
+  let _ = server_send_raw(port, "\r")
+  process.sleep(40)
+  let _ = server_send_raw(port, "\n")
+  let _ = server_send_ping(port)
+  assert wait_until(fn() { server_pongs(port) >= 1 }, 3000)
+  assert server_active_connections(port) == 1
+  assert server_connections(port) == 1
+
+  nats_ffi.source_close(pid)
+  assert wait_until(fn() { !nats_ffi.source_is_alive(pid) }, 2000)
+  server_stop(port)
+  flush_nats_events()
+}
+
+pub fn publish_exact_max_control_line_with_split_crlf_is_accepted_test() {
+  let max_line = "INFO " <> repeat_binary("a", 1_048_576 - 5)
+  let port = server_start_ping_reply_parts3(max_line, "\r", "\nPONG\r\n")
+  let result =
+    nats_ffi.publish(broker(port), "", "", "", "out.events", "{}", 3000)
+  server_stop(port)
+  assert result == Ok(Nil)
 }
 
 fn wait_until(cond: fn() -> Bool, timeout_ms: Int) -> Bool {
