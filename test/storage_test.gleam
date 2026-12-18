@@ -1444,3 +1444,545 @@ pub fn migrate_is_idempotent_and_preserves_payloads_test() {
   assert old.payload == None
   assert fresh.payload == Some("{\"keep\":true}")
 }
+
+// ---- I/O performance workstream: schema indexes, dynamic ops queries ----
+
+fn index_names(conn: sqlight.Connection) -> List(String) {
+  let assert Ok(rows) =
+    sqlight.query(
+      "select name from sqlite_master where type = 'index'",
+      on: conn,
+      with: [],
+      expecting: {
+        use name <- decode.field(0, decode.string)
+        decode.success(name)
+      },
+    )
+  list.sort(rows, by: string.compare)
+}
+
+pub fn ops_query_indexes_exist_and_legacy_migrate_is_idempotent_test() {
+  use conn <- with_db
+  let fresh = index_names(conn)
+  list.each(
+    [
+      "idx_events_source_received_at",
+      "idx_events_type_received_at",
+      "idx_deliveries_destination_updated_at",
+      "idx_deliveries_updated_at",
+    ],
+    fn(name) {
+      assert list.contains(fresh, name)
+    },
+  )
+
+  // payload 列も追加索引も無い旧 DB: migrate で索引が作られ、再実行しても
+  // 同じ索引集合のまま冪等に成功し、既存行も読める。
+  let assert Ok(legacy) = storage.connect(":memory:")
+  let assert Ok(Nil) = sqlight.exec(old_deliveries_schema, legacy)
+  let ev = sample_event("evt-legacy-index")
+  let assert Ok(_) =
+    sqlight.query(
+      "insert into events
+       (id, source, event_type, timestamp, received_at, payload, metadata)
+       values (?, 'github', 'push', '2026-01-01T00:00:00.000Z', 1000,
+               '{\"ref\":\"main\"}', '{}')",
+      on: legacy,
+      with: [sqlight.text(ev.id)],
+      expecting: decode.success(Nil),
+    )
+  insert_old_delivery_row(legacy, "legacy-d", "evt-legacy-index")
+  let before = index_names(legacy)
+  assert !list.contains(before, "idx_events_source_received_at")
+  assert !list.contains(before, "idx_events_type_received_at")
+  assert !list.contains(before, "idx_deliveries_destination_updated_at")
+  assert !list.contains(before, "idx_deliveries_updated_at")
+
+  let assert Ok(Nil) = storage.migrate(legacy)
+  let migrated = index_names(legacy)
+  list.each(
+    [
+      "idx_events_source_received_at",
+      "idx_events_type_received_at",
+      "idx_deliveries_destination_updated_at",
+      "idx_deliveries_updated_at",
+    ],
+    fn(name) {
+      assert list.contains(migrated, name)
+    },
+  )
+  let assert Ok(Nil) = storage.migrate(legacy)
+  assert index_names(legacy) == migrated
+
+  let assert Ok([event]) =
+    storage.list_events(legacy, Some("github"), Some("push"), 10)
+  assert event.id == "evt-legacy-index"
+  let assert Ok([old]) = storage.list_deliveries(legacy, None, Some("ci"), 10)
+  assert old.id == "legacy-d"
+}
+
+fn query_plan(
+  conn: sqlight.Connection,
+  sql: String,
+  args: List(sqlight.Value),
+) -> List(String) {
+  let assert Ok(rows) =
+    sqlight.query(
+      "explain query plan " <> sql,
+      on: conn,
+      with: args,
+      expecting: {
+        use detail <- decode.field(3, decode.string)
+        decode.success(detail)
+      },
+    )
+  rows
+}
+
+fn plan_uses_index(details: List(String), name: String) -> Bool {
+  list.any(details, fn(detail) { string.contains(detail, name) })
+}
+
+fn plan_has_temp_sort(details: List(String)) -> Bool {
+  list.any(details, fn(detail) { string.contains(detail, "TEMP B-TREE") })
+}
+
+pub fn ops_list_filter_combinations_order_limit_and_indexes_test() {
+  use conn <- with_db
+  accept_at(conn, "e-1", "github", "push", "ci", 1000)
+  accept_at(conn, "e-2", "github", "pull_request", "audit", 2000)
+  accept_at(conn, "e-3", "gitlab", "push", "ci", 3000)
+  accept_at(conn, "e-4", "gitlab", "push", "ci", 4000)
+
+  // events: 4 通りのフィルタ + limit を新しい順で確認
+  let assert Ok(rows) = storage.list_events(conn, None, None, 3)
+  assert list.map(rows, fn(e) { e.id }) == ["e-4", "e-3", "e-2"]
+  let assert Ok(rows) = storage.list_events(conn, Some("gitlab"), None, 1)
+  assert list.map(rows, fn(e) { e.id }) == ["e-4"]
+  let assert Ok(rows) = storage.list_events(conn, None, Some("push"), 2)
+  assert list.map(rows, fn(e) { e.id }) == ["e-4", "e-3"]
+  let assert Ok(rows) =
+    storage.list_events(conn, Some("github"), Some("push"), 10)
+  assert list.map(rows, fn(e) { e.id }) == ["e-1"]
+  let assert Ok([]) = storage.list_events(conn, Some("github"), Some("push"), 0)
+  // フィルタ値は SQL に埋め込まずバインドする
+  let assert Ok([]) =
+    storage.list_events(conn, Some("github' or '1'='1"), None, 10)
+  let assert Ok([]) = storage.list_events(conn, None, Some("push' --"), 10)
+
+  // deliveries: e-1 succeeded / e-2 retry_scheduled / e-3 dead_letter /
+  // e-4 pending にし、status/destination の全組み合わせと limit を確認
+  let assert Ok([c1]) = storage.claim_due(conn, 1000, 1)
+  assert c1.id == "e-1-d"
+  let assert Ok(1) = storage.mark_success(conn, c1.id, 1, 1500, c1.updated_at)
+  let assert Ok([c2]) = storage.claim_due(conn, 2000, 1)
+  assert c2.id == "e-2-d"
+  let assert Ok(1) =
+    storage.mark_retry(conn, c2.id, 1, 9000, "timeout", 2500, c2.updated_at)
+  let assert Ok([c3]) = storage.claim_due(conn, 3000, 1)
+  assert c3.id == "e-3-d"
+  let assert Ok(1) =
+    storage.mark_dead(conn, c3.id, 8, "boom", 3500, c3.updated_at)
+
+  let assert Ok(all) = storage.list_deliveries(conn, None, None, 10)
+  assert list.map(all, fn(d) { d.id }) == ["e-4-d", "e-3-d", "e-2-d", "e-1-d"]
+  let assert Ok(pending) =
+    storage.list_deliveries(conn, Some(storage.Pending), None, 10)
+  assert list.map(pending, fn(d) { d.id }) == ["e-4-d"]
+  let assert Ok(pending_ci) =
+    storage.list_deliveries(conn, Some(storage.Pending), Some("ci"), 10)
+  assert list.map(pending_ci, fn(d) { d.id }) == ["e-4-d"]
+  let assert Ok(succeeded_ci) =
+    storage.list_deliveries(conn, Some(storage.Succeeded), Some("ci"), 10)
+  assert list.map(succeeded_ci, fn(d) { d.id }) == ["e-1-d"]
+  let assert Ok([]) =
+    storage.list_deliveries(conn, Some(storage.Succeeded), Some("audit"), 10)
+  let assert Ok(retry_audit) =
+    storage.list_deliveries(
+      conn,
+      Some(storage.RetryScheduled),
+      Some("audit"),
+      10,
+    )
+  assert list.map(retry_audit, fn(d) { d.id }) == ["e-2-d"]
+  let assert Ok([]) =
+    storage.list_deliveries(conn, Some(storage.RetryScheduled), Some("ci"), 10)
+  let assert Ok(dead) =
+    storage.list_deliveries(conn, Some(storage.DeadLetter), None, 1)
+  assert list.map(dead, fn(d) { d.id }) == ["e-3-d"]
+  let assert Ok([]) =
+    storage.list_deliveries(conn, Some(storage.Delivering), None, 10)
+  let assert Ok(ci_limited) = storage.list_deliveries(conn, None, Some("ci"), 2)
+  assert list.map(ci_limited, fn(d) { d.id }) == ["e-4-d", "e-3-d"]
+  let assert Ok([]) =
+    storage.list_deliveries(conn, None, Some("ci' or '1'='1"), 10)
+  let assert Ok([]) =
+    storage.list_deliveries(conn, Some(storage.Pending), Some("ci"), 0)
+
+  // 索引を使い、ORDER BY のための一時ソートをしない
+  let events_all_plan =
+    query_plan(conn, "select id from events order by received_at desc limit ?", [
+      sqlight.int(10),
+    ])
+  assert plan_uses_index(events_all_plan, "idx_events_received_at")
+  assert !plan_has_temp_sort(events_all_plan)
+  let events_source_plan =
+    query_plan(
+      conn,
+      "select id from events where source = ?
+       order by received_at desc limit ?",
+      [sqlight.text("github"), sqlight.int(10)],
+    )
+  assert plan_uses_index(events_source_plan, "idx_events_source_received_at")
+  assert !plan_has_temp_sort(events_source_plan)
+  let events_type_plan =
+    query_plan(
+      conn,
+      "select id from events where event_type = ?
+       order by received_at desc limit ?",
+      [sqlight.text("push"), sqlight.int(10)],
+    )
+  assert plan_uses_index(events_type_plan, "idx_events_type_received_at")
+  assert !plan_has_temp_sort(events_type_plan)
+  let events_both_plan =
+    query_plan(
+      conn,
+      "select id from events where source = ? and event_type = ?
+       order by received_at desc limit ?",
+      [sqlight.text("github"), sqlight.text("push"), sqlight.int(10)],
+    )
+  assert plan_uses_index(events_both_plan, "idx_events_source_received_at")
+    || plan_uses_index(events_both_plan, "idx_events_type_received_at")
+  assert !plan_has_temp_sort(events_both_plan)
+
+  let deliveries_all_plan =
+    query_plan(
+      conn,
+      "select id from deliveries order by updated_at desc limit ?",
+      [sqlight.int(10)],
+    )
+  assert plan_uses_index(deliveries_all_plan, "idx_deliveries_updated_at")
+  assert !plan_has_temp_sort(deliveries_all_plan)
+  let deliveries_status_plan =
+    query_plan(
+      conn,
+      "select id from deliveries where status = ?
+       order by updated_at desc limit ?",
+      [sqlight.text("pending"), sqlight.int(10)],
+    )
+  assert plan_uses_index(
+    deliveries_status_plan,
+    "idx_deliveries_status_updated_at",
+  )
+  assert !plan_has_temp_sort(deliveries_status_plan)
+  let deliveries_destination_plan =
+    query_plan(
+      conn,
+      "select id from deliveries where destination = ?
+       order by updated_at desc limit ?",
+      [sqlight.text("ci"), sqlight.int(10)],
+    )
+  assert plan_uses_index(
+    deliveries_destination_plan,
+    "idx_deliveries_destination_updated_at",
+  )
+  assert !plan_has_temp_sort(deliveries_destination_plan)
+  let deliveries_both_plan =
+    query_plan(
+      conn,
+      "select id from deliveries where status = ? and destination = ?
+       order by updated_at desc limit ?",
+      [sqlight.text("pending"), sqlight.text("ci"), sqlight.int(10)],
+    )
+  assert plan_uses_index(
+      deliveries_both_plan,
+      "idx_deliveries_status_updated_at",
+    )
+    || plan_uses_index(
+      deliveries_both_plan,
+      "idx_deliveries_destination_updated_at",
+    )
+  assert !plan_has_temp_sort(deliveries_both_plan)
+}
+
+pub fn filtered_list_queries_propagate_decode_errors_test() {
+  use conn <- with_db
+  insert_raw_event(conn, "evt-bad-filtered", "{bad", "{}")
+  let assert Error(_) =
+    storage.list_events(conn, Some("github"), Some("push"), 10)
+
+  insert_event_at(conn, "evt-ok-filtered", 1000)
+  insert_delivery_at(
+    conn,
+    "del-bad-filtered",
+    "evt-ok-filtered",
+    "ci",
+    "bogus",
+    1500,
+  )
+  let assert Error(_) = storage.list_deliveries(conn, None, Some("ci"), 10)
+}
+
+// ---- I/O performance workstream: prune dry-run parity and locking ----
+
+fn with_seeded_db(
+  seed: fn(sqlight.Connection) -> a,
+  run: fn(sqlight.Connection) -> Nil,
+) -> Nil {
+  let assert Ok(conn) = storage.connect(":memory:")
+  let assert Ok(Nil) = storage.migrate(conn)
+  let _ = seed(conn)
+  run(conn)
+  let assert Ok(Nil) = sqlight.close(conn)
+  Nil
+}
+
+fn assert_prune_dry_run_parity(
+  conn: sqlight.Connection,
+  now_ms: Int,
+  retention: storage.Retention,
+  expected: storage.PruneCounts,
+) -> Nil {
+  let assert Ok(dry) = storage.prune_dry_run(conn, now_ms, retention)
+  assert dry == expected
+  let assert Ok(dry_again) = storage.prune_dry_run(conn, now_ms, retention)
+  assert dry_again == dry
+  let assert Ok(live) = storage.prune(conn, now_ms, retention)
+  assert live == dry
+  let assert Ok(empty) = storage.prune(conn, now_ms, retention)
+  assert empty == storage.PruneCounts(succeeded: 0, dead_letter: 0, events: 0)
+  Nil
+}
+
+pub fn prune_dry_run_matches_live_prune_across_scenarios_test() {
+  let now = 100 * day_ms
+  let ago = fn(days: Int) { now - days * day_ms }
+  let retention =
+    storage.Retention(succeeded_days: 10, dead_letter_days: 30, events_days: 20)
+
+  with_seeded_db(seed_prune_db, fn(conn) {
+    assert_prune_dry_run_parity(
+      conn,
+      now,
+      retention,
+      storage.PruneCounts(succeeded: 2, dead_letter: 1, events: 3),
+    )
+  })
+
+  // terminal Delivery の削除で Event が孤児になる組み合わせを含む
+  with_seeded_db(
+    fn(conn) {
+      insert_event_at(conn, "e-orphan-by-succ", ago(30))
+      insert_delivery_at(
+        conn,
+        "d-orphan-by-succ",
+        "e-orphan-by-succ",
+        "ci",
+        "succeeded",
+        ago(15),
+      )
+      insert_event_at(conn, "e-remain-by-pending", ago(30))
+      insert_delivery_at(
+        conn,
+        "d-remain-by-succ",
+        "e-remain-by-pending",
+        "ci",
+        "succeeded",
+        ago(15),
+      )
+      insert_delivery_at(
+        conn,
+        "d-remain-by-pending",
+        "e-remain-by-pending",
+        "audit",
+        "pending",
+        ago(50),
+      )
+      insert_event_at(conn, "e-dead-new", ago(30))
+      insert_delivery_at(
+        conn,
+        "d-dead-new-orphan",
+        "e-dead-new",
+        "ci",
+        "dead_letter",
+        ago(25),
+      )
+      insert_event_at(conn, "e-orphan-by-dead", ago(30))
+      insert_delivery_at(
+        conn,
+        "d-orphan-by-dead",
+        "e-orphan-by-dead",
+        "ci",
+        "dead_letter",
+        ago(40),
+      )
+      insert_event_at(conn, "e-fresh-succ", ago(5))
+      insert_delivery_at(
+        conn,
+        "d-fresh-succ",
+        "e-fresh-succ",
+        "ci",
+        "succeeded",
+        ago(15),
+      )
+      insert_event_at(conn, "e-old-orphan", ago(50))
+      insert_event_at(conn, "e-edge-orphan", ago(20))
+    },
+    fn(conn) {
+      assert_prune_dry_run_parity(
+        conn,
+        now,
+        retention,
+        storage.PruneCounts(succeeded: 3, dead_letter: 1, events: 3),
+      )
+      let assert Ok(pending) = storage.get_delivery(conn, "d-remain-by-pending")
+      assert pending.status == storage.Pending
+      let assert Ok(_) = storage.get_event(conn, "e-remain-by-pending")
+      let assert Ok(_) = storage.get_event(conn, "e-edge-orphan")
+      let assert Ok(_) = storage.get_event(conn, "e-fresh-succ")
+      Nil
+    },
+  )
+
+  // 混在 cutoff: succeeded 5 日 / dead_letter 50 日 / events 10 日
+  let mixed =
+    storage.Retention(succeeded_days: 5, dead_letter_days: 50, events_days: 10)
+  with_seeded_db(
+    fn(conn) {
+      insert_event_at(conn, "m-e1", ago(20))
+      insert_delivery_at(conn, "m-d1", "m-e1", "ci", "succeeded", ago(10))
+      insert_event_at(conn, "m-e2", ago(12))
+      insert_delivery_at(conn, "m-d2", "m-e2", "ci", "dead_letter", ago(60))
+      insert_event_at(conn, "m-e3", ago(8))
+      insert_delivery_at(conn, "m-d3", "m-e3", "ci", "succeeded", ago(10))
+      insert_event_at(conn, "m-e4", ago(20))
+      insert_delivery_at(conn, "m-d4-s", "m-e4", "ci", "succeeded", ago(10))
+      insert_delivery_at(
+        conn,
+        "m-d4-d",
+        "m-e4",
+        "audit",
+        "dead_letter",
+        ago(60),
+      )
+      insert_event_at(conn, "m-e5", ago(20))
+      insert_delivery_at(conn, "m-d5", "m-e5", "ci", "dead_letter", ago(30))
+      insert_event_at(conn, "m-e6", ago(15))
+    },
+    fn(conn) {
+      assert_prune_dry_run_parity(
+        conn,
+        now,
+        mixed,
+        storage.PruneCounts(succeeded: 3, dead_letter: 2, events: 4),
+      )
+    },
+  )
+}
+
+pub fn prune_dry_run_with_events_days_zero_matches_live_test() {
+  let now = 100 * day_ms
+  let ago = fn(days: Int) { now - days * day_ms }
+  let retention =
+    storage.Retention(succeeded_days: 10, dead_letter_days: 0, events_days: 0)
+  with_seeded_db(
+    fn(conn) {
+      insert_event_at(conn, "z-succ", ago(50))
+      insert_delivery_at(conn, "z-d-succ", "z-succ", "ci", "succeeded", ago(40))
+      insert_event_at(conn, "z-dead", ago(50))
+      insert_delivery_at(
+        conn,
+        "z-d-dead",
+        "z-dead",
+        "ci",
+        "dead_letter",
+        ago(40),
+      )
+      insert_event_at(conn, "z-orphan", ago(50))
+      insert_event_at(conn, "z-open", ago(50))
+      insert_delivery_at(
+        conn,
+        "z-d-retry",
+        "z-open",
+        "ci",
+        "retry_scheduled",
+        ago(40),
+      )
+    },
+    fn(conn) {
+      assert_prune_dry_run_parity(
+        conn,
+        now,
+        retention,
+        storage.PruneCounts(succeeded: 1, dead_letter: 0, events: 0),
+      )
+      // events_days=0 なので孤児 Event も terminal 削除後の Event も残る
+      let assert Ok(events) = storage.list_events(conn, None, None, 100)
+      let ids = list.map(events, fn(e) { e.id })
+      assert list.contains(ids, "z-succ")
+      assert list.contains(ids, "z-dead")
+      assert list.contains(ids, "z-orphan")
+      assert list.contains(ids, "z-open")
+      let assert Ok([retry]) =
+        storage.list_deliveries(conn, Some(storage.RetryScheduled), None, 10)
+      assert retry.id == "z-d-retry"
+    },
+  )
+}
+
+pub fn prune_dry_run_all_disabled_is_zero_test() {
+  use conn <- with_db
+  seed_prune_db(conn)
+  let retention =
+    storage.Retention(succeeded_days: 0, dead_letter_days: 0, events_days: 0)
+  let assert Ok(dry) = storage.prune_dry_run(conn, 100 * day_ms, retention)
+  assert dry == storage.PruneCounts(succeeded: 0, dead_letter: 0, events: 0)
+  let assert Ok(live) = storage.prune(conn, 100 * day_ms, retention)
+  assert live == dry
+}
+
+pub fn prune_dry_run_succeeds_while_writer_holds_lock_test() {
+  let path = "tmp/vectum-prune-dryrun-lock-test.db"
+  let _ = simplifile.create_directory("tmp")
+  remove_db(path)
+  let now = 100 * day_ms
+  let ago = fn(days: Int) { now - days * day_ms }
+
+  let assert Ok(conn) = storage.connect(path)
+  let assert Ok(Nil) = storage.migrate(conn)
+  insert_event_at(conn, "l-succ", ago(50))
+  insert_delivery_at(conn, "l-d-succ", "l-succ", "ci", "succeeded", ago(40))
+  insert_event_at(conn, "l-orphan", ago(60))
+
+  let assert Ok(writer) = storage.connect(path)
+  // dry-run 側の busy_timeout を短くし、write lock を取ろうとすれば
+  // すぐ SQLITE_BUSY になるようにする。
+  let assert Ok(Nil) = sqlight.exec("pragma busy_timeout = 50", conn)
+  let assert Ok(Nil) = sqlight.exec("pragma busy_timeout = 50", writer)
+  let assert Ok(Nil) = sqlight.exec("begin immediate", writer)
+  let assert Ok(_) =
+    sqlight.query(
+      "insert into events
+       (id, source, event_type, timestamp, received_at, payload, metadata)
+       values ('l-uncommitted', 'github', 'push', 't', ?, '{}', '{}')",
+      on: writer,
+      with: [sqlight.int(now)],
+      expecting: decode.success(Nil),
+    )
+
+  let retention =
+    storage.Retention(succeeded_days: 10, dead_letter_days: 30, events_days: 20)
+  let assert Ok(dry) = storage.prune_dry_run(conn, now, retention)
+  // 未コミットの writer 行は見えず、commit 済みの削除対象だけを数える
+  assert dry == storage.PruneCounts(succeeded: 1, dead_letter: 0, events: 2)
+
+  let assert Ok(Nil) = sqlight.exec("rollback", writer)
+  let assert Ok(Nil) = sqlight.close(writer)
+  // dry-run は書き込んでいない
+  let assert Ok(events) = storage.list_events(conn, None, None, 10)
+  assert list.map(events, fn(e) { e.id }) == ["l-succ", "l-orphan"]
+  let assert Ok(live) = storage.prune(conn, now, retention)
+  assert live == dry
+  let assert Ok(Nil) = sqlight.close(conn)
+  remove_db(path)
+}

@@ -200,6 +200,20 @@ create index if not exists idx_events_received_at
 
 create index if not exists idx_deliveries_status_updated_at
   on deliveries(status, updated_at);
+
+-- 運用 CLI の一覧クエリ用。指定されたフィルタと updated_at/received_at 順を
+-- 索引で賄う。既存 DB でも migrate のたびに冪等に作成される。
+create index if not exists idx_events_source_received_at
+  on events(source, received_at);
+
+create index if not exists idx_events_type_received_at
+  on events(event_type, received_at);
+
+create index if not exists idx_deliveries_destination_updated_at
+  on deliveries(destination, updated_at);
+
+create index if not exists idx_deliveries_updated_at
+  on deliveries(updated_at);
 "
 
 pub fn connect(path: String) -> Result(sqlight.Connection, sqlight.Error) {
@@ -216,7 +230,7 @@ pub fn connect_readonly(
   case sqlight.open(readonly_uri(path)) {
     Error(error) -> Error(error)
     Ok(conn) ->
-      case probe_readonly(conn) {
+      case prepare_readonly(conn) {
         Ok(_) -> Ok(conn)
         Error(probe_error) -> {
           let _ = sqlight.close(conn)
@@ -235,7 +249,7 @@ fn open_immutable_readonly(
   case sqlight.open(immutable_uri(path)) {
     Error(error) -> Error(error)
     Ok(conn) ->
-      case probe_readonly(conn) {
+      case prepare_readonly(conn) {
         Ok(_) -> Ok(conn)
         Error(error) -> {
           let _ = sqlight.close(conn)
@@ -243,6 +257,12 @@ fn open_immutable_readonly(
         }
       }
   }
+}
+
+/// read-only 接続にも busy_timeout を設定してロック待ちの挙動を揃える。
+fn prepare_readonly(conn: sqlight.Connection) -> Result(Nil, sqlight.Error) {
+  use _ <- result.try(sqlight.exec("pragma busy_timeout = 5000", conn))
+  probe_readonly(conn)
 }
 
 /// WAL の shared-memory/インデックスを開くには書き込み権限が要る場合がある。
@@ -407,17 +427,6 @@ fn in_transaction(
       Error(error)
     }
   }
-}
-
-/// dry-run 用。body の結果に関わらずトランザクションを rollback して返す。
-fn in_rolled_back_transaction(
-  conn: sqlight.Connection,
-  body: fn() -> Result(a, sqlight.Error),
-) -> Result(a, sqlight.Error) {
-  use _ <- result.try(sqlight.exec("begin immediate", conn))
-  let outcome = body()
-  let _ = sqlight.exec("rollback", conn)
-  outcome
 }
 
 /// 同一 destination は最初の 1 件だけを残す。payload も位置対応で一緒に畳む。
@@ -811,14 +820,151 @@ pub fn prune(
   in_transaction(conn, fn() { prune_in_tx(conn, now_ms, retention) })
 }
 
-/// prune と同じ削除判定を実行して件数だけ返し、トランザクションは
-/// ロールバックする(dry-run)。どの行も変更しない。
+/// prune と同じ削除判定を SELECT COUNT(*) だけで集計し、件数だけ返す
+/// (dry-run)。deferred の読み取りトランザクションを使い、DELETE も
+/// write lock も取らないため、サーバ稼働中の write を妨げない。
 pub fn prune_dry_run(
   conn: sqlight.Connection,
   now_ms: Int,
   retention: Retention,
 ) -> Result(PruneCounts, sqlight.Error) {
-  in_rolled_back_transaction(conn, fn() { prune_in_tx(conn, now_ms, retention) })
+  in_read_transaction(conn, fn() {
+    prune_dry_run_in_tx(conn, now_ms, retention)
+  })
+}
+
+/// 読み取り専用の deferred トランザクション。最初の SELECT でスナップショットを
+/// 固定し、commit/rollback で解放する。書込みは行わない。
+fn in_read_transaction(
+  conn: sqlight.Connection,
+  body: fn() -> Result(a, sqlight.Error),
+) -> Result(a, sqlight.Error) {
+  use _ <- result.try(sqlight.exec("begin deferred", conn))
+  case body() {
+    Ok(value) ->
+      case sqlight.exec("commit", conn) {
+        Ok(_) -> Ok(value)
+        Error(error) -> {
+          let _ = sqlight.exec("rollback", conn)
+          Error(error)
+        }
+      }
+    Error(error) -> {
+      let _ = sqlight.exec("rollback", conn)
+      Error(error)
+    }
+  }
+}
+
+fn prune_dry_run_in_tx(
+  conn: sqlight.Connection,
+  now_ms: Int,
+  retention: Retention,
+) -> Result(PruneCounts, sqlight.Error) {
+  let Retention(succeeded_days:, dead_letter_days:, events_days:) = retention
+  let succeeded_cutoff = now_ms - succeeded_days * ms_per_day
+  let dead_letter_cutoff = now_ms - dead_letter_days * ms_per_day
+  let events_cutoff = now_ms - events_days * ms_per_day
+  use succeeded <- result.try(case succeeded_days > 0 {
+    True -> count_old_deliveries(conn, Succeeded, succeeded_cutoff)
+    False -> Ok(0)
+  })
+  use dead_letter <- result.try(case dead_letter_days > 0 {
+    True -> count_old_deliveries(conn, DeadLetter, dead_letter_cutoff)
+    False -> Ok(0)
+  })
+  // 実際の prune は Delivery を消した後に孤児 Event を消す。dry-run では
+  // 削除対象の terminal Delivery を「残らないもの」として数える。
+  use events <- result.try(case events_days > 0 {
+    True ->
+      count_orphan_events_after_prune(
+        conn,
+        events_cutoff,
+        case succeeded_days > 0 {
+          True -> Some(succeeded_cutoff)
+          False -> None
+        },
+        case dead_letter_days > 0 {
+          True -> Some(dead_letter_cutoff)
+          False -> None
+        },
+      )
+    False -> Ok(0)
+  })
+  Ok(PruneCounts(succeeded:, dead_letter:, events:))
+}
+
+fn count_old_deliveries(
+  conn: sqlight.Connection,
+  status: DeliveryStatus,
+  cutoff_ms: Int,
+) -> Result(Int, sqlight.Error) {
+  count_rows(
+    conn,
+    "select count(*) from deliveries where status = ? and updated_at < ?",
+    [sqlight.text(status_name(status)), sqlight.int(cutoff_ms)],
+  )
+}
+
+/// events_cutoff より古く、prune 対象の terminal Delivery を除いた後に
+/// 参照する Delivery が 1 件も残らない Event を数える。
+fn count_orphan_events_after_prune(
+  conn: sqlight.Connection,
+  events_cutoff: Int,
+  succeeded_cutoff: Option(Int),
+  dead_letter_cutoff: Option(Int),
+) -> Result(Int, sqlight.Error) {
+  let conditions: List(String) = []
+  let args: List(sqlight.Value) = []
+  let #(conditions, args) = case succeeded_cutoff {
+    Some(cutoff) -> #(
+      ["(deliveries.status = 'succeeded' and deliveries.updated_at < ?)"],
+      [sqlight.int(cutoff)],
+    )
+    None -> #(conditions, args)
+  }
+  let #(conditions, args) = case dead_letter_cutoff {
+    Some(cutoff) -> #(
+      list.append(conditions, [
+        "(deliveries.status = 'dead_letter' and deliveries.updated_at < ?)",
+      ]),
+      list.append(args, [sqlight.int(cutoff)]),
+    )
+    None -> #(conditions, args)
+  }
+  let sql = case conditions {
+    [] ->
+      "select count(*) from events
+       where events.received_at < ?
+         and not exists (
+           select 1 from deliveries
+           where deliveries.event_id = events.id
+         )"
+    _ -> "select count(*) from events
+       where events.received_at < ?
+         and not exists (
+           select 1 from deliveries
+           where deliveries.event_id = events.id
+             and not (" <> string.join(conditions, " or ") <> "))"
+  }
+  count_rows(conn, sql, [sqlight.int(events_cutoff), ..args])
+}
+
+fn count_rows(
+  conn: sqlight.Connection,
+  sql: String,
+  args: List(sqlight.Value),
+) -> Result(Int, sqlight.Error) {
+  use rows <- result.try(
+    sqlight.query(sql, on: conn, with: args, expecting: {
+      use count <- decode.field(0, decode.int)
+      decode.success(count)
+    }),
+  )
+  case rows {
+    [count] -> Ok(count)
+    _ -> Ok(0)
+  }
 }
 
 fn prune_in_tx(
@@ -1056,11 +1202,15 @@ fn prepare_rw(path: String) -> Result(sqlight.Connection, sqlight.Error) {
   }
 }
 
+/// 既存 DB のマイグレーション(索引作成含む)が大きい環境でも初期化が
+/// タイムアウトしないよう 10 秒待つ。
+const init_timeout_ms = 10_000
+
 fn start_actor(
   path: String,
   prepare: fn(String) -> Result(sqlight.Connection, sqlight.Error),
 ) -> Result(actor.Started(Store), actor.StartError) {
-  actor.new_with_initialiser(2000, fn(subject) {
+  actor.new_with_initialiser(init_timeout_ms, fn(subject) {
     case prepare(path) {
       Error(error) -> Error(string.inspect(error))
       Ok(conn) -> {
@@ -1073,6 +1223,10 @@ fn start_actor(
   |> actor.on_message(handle)
   |> actor.start
 }
+
+/// SQLite の busy_timeout (5000ms) より大きい呼び出しタイムアウト。
+/// WAL のロック待ちで storage 呼び出しが busy_timeout より先に切れないようにする。
+const call_timeout_ms = 10_000
 
 /// process.call は応答なし・先方死で panic するため、監視付き select で待つ。
 /// 応答本体の型を問わない `await_call` に輸送失敗を切り出し、既存呼出側は
@@ -1166,7 +1320,7 @@ pub fn call_accept_with_payloads(
   now_ms: Int,
   delivery_ids: List(String),
 ) -> Result(List(Delivery), sqlight.Error) {
-  try_call(store.subject, 5000, fn(reply) {
+  try_call(store.subject, call_timeout_ms, fn(reply) {
     Accept(reply:, event:, destinations:, payloads:, now_ms:, delivery_ids:)
   })
 }
@@ -1175,7 +1329,11 @@ pub fn call_get_event(
   store: Store,
   id: String,
 ) -> Result(Event, EventReadError) {
-  case await_call(store.subject, 5000, fn(reply) { GetEvent(reply:, id:) }) {
+  case
+    await_call(store.subject, call_timeout_ms, fn(reply) {
+      GetEvent(reply:, id:)
+    })
+  {
     Ok(Ok(event)) -> Ok(event)
     Ok(Error(error)) -> Error(error)
     Error(error) -> Error(EventUnavailable(call_failure_to_sqlight(error)))
@@ -1187,7 +1345,9 @@ pub fn call_claim_due(
   now_ms: Int,
   limit: Int,
 ) -> Result(List(Delivery), sqlight.Error) {
-  try_call(store.subject, 5000, fn(reply) { ClaimDue(reply:, now_ms:, limit:) })
+  try_call(store.subject, call_timeout_ms, fn(reply) {
+    ClaimDue(reply:, now_ms:, limit:)
+  })
 }
 
 pub fn call_mark_success(
@@ -1197,7 +1357,7 @@ pub fn call_mark_success(
   now_ms: Int,
   token: Int,
 ) -> Result(Int, sqlight.Error) {
-  try_call(store.subject, 5000, fn(reply) {
+  try_call(store.subject, call_timeout_ms, fn(reply) {
     MarkSuccess(reply:, id:, attempts:, now_ms:, token:)
   })
 }
@@ -1211,7 +1371,7 @@ pub fn call_mark_retry(
   now_ms: Int,
   token: Int,
 ) -> Result(Int, sqlight.Error) {
-  try_call(store.subject, 5000, fn(reply) {
+  try_call(store.subject, call_timeout_ms, fn(reply) {
     MarkRetry(reply:, id:, attempts:, next_attempt_at:, error:, now_ms:, token:)
   })
 }
@@ -1224,7 +1384,7 @@ pub fn call_mark_dead(
   now_ms: Int,
   token: Int,
 ) -> Result(Int, sqlight.Error) {
-  try_call(store.subject, 5000, fn(reply) {
+  try_call(store.subject, call_timeout_ms, fn(reply) {
     MarkDead(reply:, id:, attempts:, error:, now_ms:, token:)
   })
 }
@@ -1234,13 +1394,13 @@ pub fn call_reap_stale(
   cutoff_ms: Int,
   now_ms: Int,
 ) -> Result(Int, sqlight.Error) {
-  try_call(store.subject, 5000, fn(reply) {
+  try_call(store.subject, call_timeout_ms, fn(reply) {
     ReapStale(reply:, cutoff_ms:, now_ms:)
   })
 }
 
 pub fn call_list_dead(store: Store) -> Result(List(Delivery), sqlight.Error) {
-  try_call(store.subject, 5000, ListDead)
+  try_call(store.subject, call_timeout_ms, ListDead)
 }
 
 pub fn call_retry_dead(
@@ -1248,14 +1408,16 @@ pub fn call_retry_dead(
   id: String,
   now_ms: Int,
 ) -> Result(Int, sqlight.Error) {
-  try_call(store.subject, 5000, fn(reply) { RetryDead(reply:, id:, now_ms:) })
+  try_call(store.subject, call_timeout_ms, fn(reply) {
+    RetryDead(reply:, id:, now_ms:)
+  })
 }
 
 pub fn call_delete_dead(
   store: Store,
   id: String,
 ) -> Result(Int, sqlight.Error) {
-  try_call(store.subject, 5000, fn(reply) { DeleteDead(reply:, id:) })
+  try_call(store.subject, call_timeout_ms, fn(reply) { DeleteDead(reply:, id:) })
 }
 
 pub fn call_prune(
@@ -1263,7 +1425,9 @@ pub fn call_prune(
   now_ms: Int,
   retention: Retention,
 ) -> Result(PruneCounts, sqlight.Error) {
-  try_call(store.subject, 5000, fn(reply) { Prune(reply:, now_ms:, retention:) })
+  try_call(store.subject, call_timeout_ms, fn(reply) {
+    Prune(reply:, now_ms:, retention:)
+  })
 }
 
 pub fn call_prune_dry_run(
@@ -1271,7 +1435,7 @@ pub fn call_prune_dry_run(
   now_ms: Int,
   retention: Retention,
 ) -> Result(PruneCounts, sqlight.Error) {
-  try_call(store.subject, 5000, fn(reply) {
+  try_call(store.subject, call_timeout_ms, fn(reply) {
     PruneDryRun(reply:, now_ms:, retention:)
   })
 }
@@ -1284,17 +1448,17 @@ pub fn call_prune_batch(
   retention: Retention,
   limit: Int,
 ) -> Result(PruneBatchOutcome, sqlight.Error) {
-  try_call(store.subject, 5000, fn(reply) {
+  try_call(store.subject, call_timeout_ms, fn(reply) {
     PruneBatch(reply:, now_ms:, retention:, limit:)
   })
 }
 
 pub fn call_pending_count(store: Store) -> Result(Int, sqlight.Error) {
-  try_call(store.subject, 5000, PendingCount)
+  try_call(store.subject, call_timeout_ms, PendingCount)
 }
 
 pub fn call_ping(store: Store) -> Result(Nil, sqlight.Error) {
-  try_call(store.subject, 5000, Ping)
+  try_call(store.subject, call_timeout_ms, Ping)
 }
 
 fn handle(
@@ -1580,29 +1744,38 @@ pub fn oldest_open(
   }
 }
 
-/// received_at の新しい順。絞り込みは SQL NULL で無効化する
-/// (`? is null or source = ?`)。
+/// received_at の新しい順。指定されたフィルタだけを述語に含む SQL を組み立て、
+/// 値はすべてプレースホルダにバインドする(索引を使える形にする)。
 pub fn list_events(
   conn: sqlight.Connection,
   source: Option(String),
   event_type: Option(String),
   limit: Int,
 ) -> Result(List(Event), sqlight.Error) {
-  sqlight.query(
-    "select id, source, event_type, timestamp, payload, metadata
-     from events
-     where (? is null or source = ?)
-       and (? is null or event_type = ?)
+  let predicates = case source {
+    Some(_) -> ["source = ?"]
+    None -> []
+  }
+  let predicates = case event_type {
+    Some(_) -> list.append(predicates, ["event_type = ?"])
+    None -> predicates
+  }
+  let args = case source {
+    Some(value) -> [sqlight.text(value)]
+    None -> []
+  }
+  let args = case event_type {
+    Some(value) -> list.append(args, [sqlight.text(value)])
+    None -> args
+  }
+  let sql = "select id, source, event_type, timestamp, payload, metadata
+     from events" <> where_clause(predicates) <> "
      order by received_at desc
-     limit ?",
+     limit ?"
+  sqlight.query(
+    sql,
     on: conn,
-    with: [
-      sqlight.nullable(sqlight.text, source),
-      sqlight.nullable(sqlight.text, source),
-      sqlight.nullable(sqlight.text, event_type),
-      sqlight.nullable(sqlight.text, event_type),
-      sqlight.int(limit),
-    ],
+    with: list.append(args, [sqlight.int(limit)]),
     expecting: event_row_decoder(),
   )
 }
@@ -1631,25 +1804,41 @@ pub fn list_deliveries(
   destination: Option(String),
   limit: Int,
 ) -> Result(List(Delivery), sqlight.Error) {
-  let status_text = option.map(status, status_name)
-  sqlight.query(
+  let predicates = case status {
+    Some(_) -> ["status = ?"]
+    None -> []
+  }
+  let predicates = case destination {
+    Some(_) -> list.append(predicates, ["destination = ?"])
+    None -> predicates
+  }
+  let args = case status {
+    Some(value) -> [sqlight.text(status_name(value))]
+    None -> []
+  }
+  let args = case destination {
+    Some(value) -> list.append(args, [sqlight.text(value)])
+    None -> args
+  }
+  let sql =
     "select id, event_id, destination, status, attempts, next_attempt_at,
             last_attempt_at, last_error, created_at, updated_at
-     from deliveries
-     where (? is null or status = ?)
-       and (? is null or destination = ?)
+     from deliveries" <> where_clause(predicates) <> "
      order by updated_at desc
-     limit ?",
+     limit ?"
+  sqlight.query(
+    sql,
     on: conn,
-    with: [
-      sqlight.nullable(sqlight.text, status_text),
-      sqlight.nullable(sqlight.text, status_text),
-      sqlight.nullable(sqlight.text, destination),
-      sqlight.nullable(sqlight.text, destination),
-      sqlight.int(limit),
-    ],
+    with: list.append(args, [sqlight.int(limit)]),
     expecting: delivery_decoder(),
   )
+}
+
+fn where_clause(predicates: List(String)) -> String {
+  case predicates {
+    [] -> ""
+    _ -> " where " <> string.join(predicates, " and ")
+  }
 }
 
 /// 存在しない ID は Notfound の Error(get_event と同じ流儀)。
@@ -1675,7 +1864,7 @@ pub fn get_delivery(
 pub fn call_status_snapshot(
   store: Store,
 ) -> Result(StatusSnapshot, sqlight.Error) {
-  try_call(store.subject, 5000, fn(reply) { ReadStatus(reply:) })
+  try_call(store.subject, call_timeout_ms, fn(reply) { ReadStatus(reply:) })
 }
 
 pub fn call_list_events(
@@ -1684,7 +1873,7 @@ pub fn call_list_events(
   event_type: Option(String),
   limit: Int,
 ) -> Result(List(Event), sqlight.Error) {
-  try_call(store.subject, 5000, fn(reply) {
+  try_call(store.subject, call_timeout_ms, fn(reply) {
     ListEvents(reply:, source:, event_type:, limit:)
   })
 }
@@ -1693,7 +1882,7 @@ pub fn call_list_event_deliveries(
   store: Store,
   event_id: String,
 ) -> Result(List(Delivery), sqlight.Error) {
-  try_call(store.subject, 5000, fn(reply) {
+  try_call(store.subject, call_timeout_ms, fn(reply) {
     ListEventDeliveries(reply:, event_id:)
   })
 }
@@ -1704,7 +1893,7 @@ pub fn call_list_deliveries(
   destination: Option(String),
   limit: Int,
 ) -> Result(List(Delivery), sqlight.Error) {
-  try_call(store.subject, 5000, fn(reply) {
+  try_call(store.subject, call_timeout_ms, fn(reply) {
     ListDeliveries(reply:, status:, destination:, limit:)
   })
 }
@@ -1713,5 +1902,7 @@ pub fn call_get_delivery(
   store: Store,
   id: String,
 ) -> Result(Delivery, sqlight.Error) {
-  try_call(store.subject, 5000, fn(reply) { GetDelivery(reply:, id:) })
+  try_call(store.subject, call_timeout_ms, fn(reply) {
+    GetDelivery(reply:, id:)
+  })
 }
