@@ -200,8 +200,15 @@ audit	0190f0e0-4444-7777-8888-dddddddddddd
 ## prune (#30)
 
 `[retention]` の保持日数を過ぎた terminal な行を削除する。`--dry-run` を
-付けると削除せずに削除対象の件数だけを表示する。`pending` / `delivering` /
-`retry_scheduled` は決して削除しない。削除は 1 トランザクションで
+付けると削除せずに削除対象の件数だけを表示する。`--dry-run` は
+`BEGIN DEFERRED` の読み取りトランザクションで `SELECT COUNT(*)` のみを実行し、
+DELETE も write lock も取らない(#101)。そのためサーバー稼働中や別接続が
+`BEGIN IMMEDIATE` を保持中でも、`busy_timeout` 内で待機して成功する
+(取得できなければ BUSY)。件数は READ スナップショット時点のコミット済み状態に
+基づき、protected status(`pending` / `delivering` / `retry_scheduled`)や
+`events_days = 0` の扱いを含め live prune と同じ判定になるが、並行書き込み中は
+実行時点が異なるため live prune の結果とずれ得る。`pending` / `delivering` /
+`retry_scheduled` は決して削除しない。live 削除は 1 トランザクションで
 「Delivery → 孤児になった Event」の順に実行される(自動 prune は
 dispatcher が有界バッチに分割して実行する)。
 
@@ -238,7 +245,10 @@ deleted 3 deliveries and 3 events
 - 値が必要なフラグの値が省略された場合 (例:
   `events show --source --config router.toml`) は Usage エラー (exit 2) になる。
 - 大量データでも全件読み込まないよう、list 系は必ず `LIMIT` 付きの
-  parameterized query で読む。
+  parameterized query で読む。`events list` / `deliveries list` は指定フィルタだけを
+  含む動的 SQL を組み立て、対応する索引(`idx_events_source_received_at` /
+  `idx_events_type_received_at` / `idx_deliveries_destination_updated_at` /
+  `idx_deliveries_updated_at`)で絞り込み・並び替えを行う(#101)。
 - 出力の時刻は生の epoch ミリ秒。人間向け整形は将来の表示層の課題。
 
 `dead retry` は `attempts` を 0 に戻す。再配送は `[delivery].max_attempts` 分の backoff を最初からやり直す。

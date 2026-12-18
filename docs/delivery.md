@@ -23,6 +23,8 @@ timeout_ms = 5000
 - Destination に HMAC がある場合は `hmac_header`（既定 `X-Vectum-Signature`）
 - Destination に Bearer Token がある場合は `authorization: Bearer <token>`（RFC 6750、#38）
 
+HTTP Destination の配送は inets httpc の既定プロファイル経由で、接続を keep-alive で再利用する(#101)。既定プロファイルには初回のみ `{ipfamily, inet6fb4}` と `{max_sessions, 16}` を設定し、per-request の `socket_opts` は渡さない(per-request `socket_opts` があると httpc が persistent connection を無効化して `Connection: close` を送るため)。`max_sessions=16` は dispatcher の既定並列度 8 を賄う。HTTP サーバが `Connection: close` を返す場合は従来どおりリクエストごとに新規接続になる。`autoretry=0`、`autoredirect=false`、タイムアウト、`Retry-After` パース、HTTPS の証明書/ホスト名検証は per-request のまま変更しない。接続の再利用は同一 HTTP/1.1 ホスト(スキーム・ホスト・ポート)単位で行われる。
+
 ### NATS Destination (#34)
 
 ```toml
@@ -51,7 +53,12 @@ subject は設定された concrete subject。HMAC / Bearer / HTTP ヘッダは�
 - server の `-ERR` が認証・権限違反の場合や、publish body が server の
   `max_payload` を超える場合は再試行しても回復しない permanent error として
   即 dead-letter にする
-- timeout は Destination の `timeout_ms`、省略時は `[delivery].timeout_ms`
+- timeout は Destination の `timeout_ms`、省略時は `[delivery].timeout_ms`。接続・
+  各送信・受信をこの残り時間で統一下限し、送信は都度残り予算を `send_timeout` に
+  再設定する(#103)
+- 送信タイムアウトは型付き `Timeout` / `Retryable` として retry 対象になる。エラー
+  終了時は `linger {true, 0}` + 短い `send_timeout` の abortive close で未送信バッファ
+  待ちの close ハングを避ける(成功時は graceful close)
 - retry / `dead retry` は保存済み payload snapshot をそのまま再 publish する。
   重複が起こり得るため Consumer は Envelope の `id` で冪等処理することを推奨
 - JetStream (永続化 / Ack / consumer group) は対象外
@@ -85,7 +92,12 @@ password_env = "MQTT_PASSWORD"
   `max_attempts` に従う)
 - `CONNACK` の認証・権限エラー(return code 4 / 5)は permanent error として即
   dead-letter にする。return code 1〜3 や接続断は retry 対象
-- timeout は Destination の `timeout_ms`、省略時は `[delivery].timeout_ms`
+- timeout は Destination の `timeout_ms`、省略時は `[delivery].timeout_ms`。接続・
+  各送信・受信をこの残り時間で統一下限し、送信は都度残り予算を `send_timeout` に
+  再設定する(#103)
+- 送信タイムアウトは型付き `Timeout` / `Retryable` として retry 対象になる。エラー
+  終了時は `linger {true, 0}` + 短い `send_timeout` の abortive close で未送信バッファ
+  待ちの close ハングを避ける(成功時は graceful close)
 - retry / `dead retry` は保存済み payload snapshot をそのまま再 publish する。QoS 1 の
   timeout・接続断・再送は重複を起こし得る(at-least-once)。Consumer は Envelope の
   `id` で冪等処理することを推奨する
@@ -154,7 +166,7 @@ retry 対象 (408 / 429 / 5xx) の応答に有効な `Retry-After` ヘッダが�
 - ヘッダなし・空/空白のみ・不正・形式不明 (malformed) は従来どおり exponential backoff + equal jitter にフォールバックする (FFI はクラッシュせず `None` を返す)
 - httpc の透過リトライ (autoretry) は無効のまま (F1)。Retry-After の再送判断はすべて vectum のポリシー層に一元化されている
 
-並列数は `concurrency`(既定 8)。実行中ワーカー数がこの上限を超えないよう、dispatcher は空き枠分だけ SQLite から due Delivery を claim する(Destination 単位の Supervisor ではなく共有 worker pool)。
+並列数は `concurrency`(既定 8)。dispatcher の空き枠は `concurrency - (active_workers + pending_spawns)` で計算し(負なら 0)、実行中ワーカーと spawn 予約を合わせて上限を超えないよう、空き枠分だけ SQLite から due Delivery を claim する(Destination 単位の Supervisor ではなく共有 worker pool)。
 
 ## Dead Letter
 
@@ -168,7 +180,7 @@ pending → delivering → succeeded
                    └→ dead_letter
 ```
 
-起動時は `delivering` を `pending` に戻す。加えて実行中も dispatcher が定期的に滞留 `delivering` を掃す(reaper)。`updated_at` が「実効タイムアウトの最大値 ×2(最低 10 秒)」より古い delivering は `pending` に戻り、自動的に再配送される。実効タイムアウトは HTTP / NATS / MQTT の全 Destination の `timeout_ms`(未指定は `[delivery].timeout_ms`)の最大値を使う。ワーカーのクラッシュ等で失われた配送の検出手段。再開された数は `deliveries_reaped_total` メトリクスと `delivery_reaped` ログで観測できる。
+起動時は `delivering` を `pending` に戻す。加えて実行中も dispatcher が定期的に滞留 `delivering` を掃す(reaper)。`updated_at` が「実効タイムアウトの最大値 ×2(最低 10 秒)」より古い delivering は `pending` に戻り、自動的に再配送される。実効タイムアウトは HTTP / NATS / MQTT の全 Destination の `timeout_ms`(未指定は `[delivery].timeout_ms`)の最大値を使う。ワーカーのクラッシュ等で失われた配送の検出手段。再開された数は `deliveries_reaped_total` メトリクスと `delivery_reaped` ログで観測できる。shutdown 中は reaper を実行せず、新たな stale の再開を行わない(#102)。
 
 HTTP と NATS と MQTT の Destination は同じ Route に混在させて fan-out できる。配送試行は
 Destination 種別に応じて `delivery.send` が HTTP POST / NATS PUB / MQTT PUBLISH を選ぶ。

@@ -132,6 +132,12 @@ vectum prune --config router.toml
 
 サーバー稼働中でも WAL モードで並行実行できる(busy timeout 内に待機)。
 
+`--dry-run` は `BEGIN DEFERRED` の読み取りトランザクションで `SELECT COUNT(*)` のみを
+実行し、DELETE も write lock も取らない(#101)。別接続が `BEGIN IMMEDIATE` を保持中でも
+`busy_timeout` 内で待機して成功する(取得できなければ BUSY)。件数は READ スナップショット
+時点のコミット済み状態に基づき、protected status や `events_days = 0` の扱いを含め live
+prune と同じ判定になるが、並行書き込み中は実行時点が異なるため結果がずれ得る。
+
 ```toml
 [retention]
 succeeded_days = 7
@@ -189,7 +195,7 @@ SIGTERM / SIGINT を受けると次の順で停止する。
 3. 実行中の配送ワーカーと spawn 予約 (`pending_spawns`)、非同期タスク (`active_tasks`。自動 prune ワーカー等)、in-flight POST 受付の完了を待つ。猶予は既定 10 秒(`VECTUM_SHUTDOWN_GRACE_MS` で変更可)
 4. 猶予を過ぎたら強制終了する。未完了 Delivery は次回起動時の復旧で再開される
 
-`shutdown_started` ログには `active_workers` / `pending_spawns` /
+`shutdown_started` ログには `grace_ms` / `active_workers` / `pending_spawns` /
 `active_accepts` / `active_tasks` を記録する。
 
 in-flight の `POST /events` は受付時に数えられ、猶予内なら `call_accept` の commit まで待つ。猶予を過ぎた受付は中断され、書きかけの更新はジャーナルによりロールバックされ、次回起動時の復旧で再開される。
@@ -223,6 +229,14 @@ LB や orchestrator は `/ready` を drain・再起動判定に使い、`/health
 - `source_start` (FFI 接続プロセスの起動) が連続失敗した場合は 250ms〜5000ms の capped
   backoff で再試行し、成功で失敗状態をリセットする。失敗時は `nats_error` ログを出し、
   確立済み接続プロセスの終了検知は即時再起動する(#99)
+- 送信側バックプレッシャー(#103): owner worker のメールボックス長が high=128 以上になると
+  接続プロセスは `{active, once}` の再設定を止めてソケット読み取りを一時停止する。worker は
+  各 Raw イベント処理後(デコード破棄を含む)に resume を送り、キューが low=64 以下になって
+  から再開する。一時停止中もソケットバッファ/パーサ状態を保持して FIFO とメッセージ損失
+  ゼロを維持し、stop / owner 死亡 / `max_bytes` 変更 / keepalive PING 送信は継続する。
+  broker からの切断通知や PING/PONG 応答の処理は低水位到達まで遅延し得る
+- ソース接続の TCP/TLS には `send_timeout`(既定 5000ms)+ `send_timeout_close` を設定し、
+  送信タイムアウト時は abortive close で接続を畳む(#103)
 - broker 障害や NATS worker の kill は HTTP Ingress / Dispatcher / Storage を止めない。
   NatsManager が worker を再起動し、`/health`・`/ready`・`/metrics` と HTTP POST は
   通常どおり応答する。NATS 接続状態は `/ready` には含めない(readiness は受付・DB のみ)
@@ -262,6 +276,15 @@ LB や orchestrator は `/ready` を drain・再起動判定に使い、`/health
 - `source_start` (FFI 接続プロセスの起動) が連続失敗した場合は 250ms〜5000ms の capped
   backoff で再試行し、成功で失敗状態をリセットする。失敗時は `mqtt_error` ログを出し、
   確立済み接続プロセスの終了検知は即時再起動する(#99)
+- 送信側バックプレッシャー(#103): owner worker のメールボックス長が high=128 以上になると
+  接続プロセスは `{active, once}` の再設定を止めてソケット読み取りを一時停止する。worker は
+  各 Raw イベント処理後(デコード破棄を含む)に resume を送り、キューが low=64 以下になって
+  から再開する。一時停止中もソケットバッファ/パーサ状態を保持して FIFO とメッセージ損失
+  ゼロを維持し、stop / owner 死亡 / `max_bytes` 変更 / `mqtt_ack` / keepalive タイマーは
+  処理する。broker からの切断通知や PINGRESP の処理は低水位到達まで遅延し得るため、一時
+  停止中は outstanding PINGREQ のタイムアウトを抑止し、必要な PINGREQ は送り続ける
+- ソース接続の TCP/TLS には `send_timeout`(既定 5000ms)+ `send_timeout_close` を設定し、
+  送信タイムアウト時は abortive close で接続を畳む(#103)
 - broker 障害や MQTT worker の kill は HTTP Ingress / Dispatcher / Storage / NATS Adapter を
   止めない。MqttManager が worker を再起動し、`/health`・`/ready`・`/metrics` と HTTP POST は
   通常どおり応答する。MQTT 接続状態は `/ready` には含めない(readiness は受付・DB のみ)

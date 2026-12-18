@@ -69,6 +69,12 @@ NATS / MQTT Adapter は RootSupervisor の restart intensity から隔離され�
 
 Dispatcher の空き枠計算は実行中ワーカー数(`active_workers`)に加えて spawn 予約(`pending_spawns`)も差し引き、shutdown 中は reaper と新規 prune 開始を停止する。自動 prune は登録名で単一実行に制限された unlinked worker がバッチごとに実行し、`active_tasks` として shutdown の drain に含まれる。shutdown 中はバッチ境界で中断し、一時失敗時は 60 秒後に再試行する。
 
+HTTP Destination の配送は `vectum_httpc_ffi` 経由の inets httpc で、既定プロファイルに初回のみ `{ipfamily, inet6fb4}` と `{max_sessions, 16}` を設定し、per-request の `socket_opts` を渡さないことで HTTP/1.1 keep-alive(接続再利用)を有効にする(#101)。dispatcher の既定並列度 8 を賄うため `max_sessions=16`(httpc 既定 2)とする。サーバが `Connection: close` を返す場合はリクエストごとに新規接続し、`autoretry=0` / `autoredirect=false` / タイムアウト / `Retry-After` / HTTPS の証明書・ホスト名検証は per-request のまま変えない。
+
+`storage` は SQLite の直列化境界として、retention 用索引に加えて運用 CLI の一覧クエリ用索引(`idx_events_source_received_at` / `idx_events_type_received_at` / `idx_deliveries_destination_updated_at` / `idx_deliveries_updated_at`)を migrate で冪等に作成し、`list_events` / `list_deliveries` をフィルタ条件に応じた動的 SQL + プレースホルダバインドにする(#101)。`prune_dry_run` は `BEGIN DEFERRED` の読み取りスナップショットで `SELECT COUNT(*)` のみを行い、DELETE も write lock も取らない。Storage actor の初期化・呼び出しタイムアウトはともに 10 秒で、読み取り専用接続にも `busy_timeout=5000` を設定する。
+
+NATS / MQTT Source の接続プロセスは owner worker のメールボックス長を監視し、high watermark (128) 以上で `{active, once}` の再設定を止めて受信を一時停止し、worker が各 Raw イベント処理後(厳密デコード破棄を含む)に `resume` を送り、low watermark (64) 以下で再開する(#103)。一時停止中もソケットバッファ/パーサ状態と FIFO 順序を保持し、stop / owner DOWN / `max_bytes` 変更 / MQTT `mqtt_ack` / keepalive は処理する。TCP/TLS 接続には `send_timeout`(Source 既定 5000ms)と `send_timeout_close` を設定し、宛先 publish は `timeout_ms` の残り予算を各送信に反映する。エラー終了時は `linger {true, 0}` + 短い `send_timeout` で abortive close する。
+
 Destination 単位の Supervisor ではなく、共有 worker pool + SQLite claim を採用している。詳細は [decisions.md](./decisions.md)。
 
 ある worker のクラッシュは他 Destination の claim を止めない。Storage / Metrics / Dispatcher が落ちた場合は Supervisor が再起動する(既定の許容は 5 秒あたり 10 回)。超過すると Supervisor 自身が終了するためプロセス全体が停止する(単一ノード前提)。
@@ -112,6 +118,8 @@ Event Transformation(#35) は `transform` の純関数と `route.plan_deliveries
 
 NATS Destination は `delivery.NatsOutgoing` として配送され、Dispatcher worker が 1 回の試行ごとに接続 → INFO → CONNECT → PUB → PING/PONG 確認 → 切断を行う。成功は `Published`、timeout は `TimedOut`、接続/プロトコルエラーは retry 対象、認証・権限エラーや server の `max_payload` 超過は permanent failure として即 dead-letter になる。publish FFI の失敗は `publish_error.PublishError` (`Timeout` / `Permanent` / `Retryable`) として delivery へ渡され、既存の `last_error` / ログ文言を維持したまま分類される。Core NATS 自体は永続化も Ack も持たないため、Vectum の at-least-once 保証は「受理済み Event を dead-letter になるまで再試行する」ことで実現し、再送時の重複は Consumer が Envelope の `id` で冪等処理する前提。
 
+NATS Source の接続プロセスも共通の owner-mailbox バックプレッシャー(high=128 / low=64)と socket 送信タイムアウト / abortive close を適用する(#103)。一時停止中も stop / owner DOWN / `max_bytes` / keepalive PING 送信を処理し、broker 切断や PONG 応答は低水位到達まで遅延し得る。
+
 ## MQTT Adapter (#33)
 
 `src/vectum_mqtt_ffi.erl` は外部依存なしの最小 MQTT 3.1.1 クライアント(Erlang `gen_tcp`/`ssl`)。CONNECT / CONNACK / SUBSCRIBE / SUBACK / PUBLISH / PUBACK / PINGREQ / PINGRESP / DISCONNECT を扱い、部分・連結 TCP フレームをストリーム解析する。QoS 0/1 のみ対応し、QoS 2 は設定エラーかつ受信時はプロトコルエラーとして切断する。予約 QoS 3 の PUBLISH と上限超過の非 PUBLISH フレームもプロトコルエラーとして切断・再接続する。Source の接続プロセスは clean session で接続し、設定 QoS で購読して、切断時は capped backoff (500ms〜5000ms) で再接続・再購読する。keepalive 間隔で PINGREQ を送り、PINGRESP が返らなければ再接続する。接続プロセスの owner が死んだ場合はソケットを閉じて終了する。
@@ -120,4 +128,4 @@ NATS Destination は `delivery.NatsOutgoing` として配送され、Dispatcher 
 
 MQTT Destination は `delivery.MqttOutgoing` として配送され、1 回の試行ごとに接続 → CONNECT → CONNACK → PUBLISH → (QoS 1 は PUBACK、QoS 0 は PINGREQ/PINGRESP) → DISCONNECT → 切断を行う。body は HTTP / NATS と同じく保存済み transform snapshot(無ければ Envelope)。`retain` 設定は PUBLISH の retain フラグへ反映する。publish FFI の失敗は NATS と共通の `publish_error.PublishError` (`Timeout` / `Permanent` / `Retryable`) で delivery へ渡される。成功は `Published`、timeout は `TimedOut`、接続/プロトコルエラーは retry 対象、CONNACK の認証・権限エラー(return code 4/5)は `PermanentFailure` として即 dead-letter になる。MQTT 3.1.1 は broker 側の永続化を前提にしないため、配信保証は Vectum の受理・再試行による at-least-once で、QoS 1 の retry による重複は Consumer が Envelope の `id` で冪等処理する前提。QoS 0 は broker 層で at-most-once、retained message の保存・配信は接続先 broker の挙動に従う。
 
-MQTT Source は `MqttManager` 配下で source ごとに unlinked worker として起動され、live config の追加・削除・broker/topic/qos/credentials 変更を 200ms 間隔の照合で反映する。broker 障害・worker kill は HTTP Ingress / Dispatcher / Storage / NATS Adapter に影響せず、manager が capped backoff で worker を再起動する。`mqtts://` はシステム CA での `verify_peer` + ホスト名検証を行い、TLS 検証はテスト用 TLS 終端プロキシとテスト CA 注入で自動テストしている(詳細は [security.md](./security.md) / [decisions.md](./decisions.md))。
+MQTT Source は `MqttManager` 配下で source ごとに unlinked worker として起動され、live config の追加・削除・broker/topic/qos/credentials 変更を 200ms 間隔の照合で反映する。broker 障害・worker kill は HTTP Ingress / Dispatcher / Storage / NATS Adapter に影響せず、manager が capped backoff で worker を再起動する。`mqtts://` はシステム CA での `verify_peer` + ホスト名検証を行い、TLS 検証はテスト用 TLS 終端プロキシとテスト CA 注入で自動テストしている(詳細は [security.md](./security.md) / [decisions.md](./decisions.md))。MQTT Source も共通の owner-mailbox バックプレッシャー(high=128 / low=64)を適用し、一時停止中も stop / owner DOWN / `max_bytes` / `mqtt_ack` / keepalive を処理する。outstanding PINGREQ のタイムアウトは一時停止中は抑止する(#103)。
