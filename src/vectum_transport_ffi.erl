@@ -2,12 +2,16 @@
 -export([
     parse_broker/3,
     connect_broker/2,
+    connect_broker/3,
     connect_tls/3,
+    connect_tls/4,
     sock_send/3,
+    sock_send_deadline/4,
     sock_recv/4,
     sock_setopts/3,
     sock_close/2,
     close_sock/2,
+    close_sock_abortive/2,
     sock_send_state/2,
     sock_recv_state/3,
     sock_setopts_state/2,
@@ -18,8 +22,14 @@
     publish_sock_error/1,
     source_close/1,
     source_set_max_bytes/2,
+    source_resume/1,
     source_is_alive/1,
-    notify_worker/2
+    notify_worker/2,
+    source_high_watermark/0,
+    source_low_watermark/0,
+    source_queue_len/1,
+    source_should_pause/1,
+    source_should_resume/1
 ]).
 
 %% Shared transport internals for vectum_nats_ffi and vectum_mqtt_ffi.
@@ -28,6 +38,16 @@
 %% parsing, TCP/TLS connect, socket/state helpers, time/reason formatting,
 %% reconnect backoff math, publish error mapping, and the common owner-facing
 %% source control API.
+
+%% Bounded send timeout for source connections (destination publishes bound
+%% sends by the caller's timeout_ms through connect_broker/3 + deadline sends).
+-define(DEFAULT_SEND_TIMEOUT_MS, 5000).
+
+%% Owner mailbox watermarks for source backpressure. The protocol connection
+%% process pauses re-arming {active, once} at the high watermark and resumes
+%% only after the worker drains the queue below (or at) the low watermark.
+-define(SOURCE_HIGH_WATERMARK, 128).
+-define(SOURCE_LOW_WATERMARK, 64).
 
 %% ------------------------------------------------------------------
 %% Broker parsing
@@ -101,11 +121,16 @@ has_control_or_whitespace(Bin) when is_binary(Bin) ->
 %% ------------------------------------------------------------------
 
 connect_broker(Cfg, TimeoutMs) ->
+    connect_broker(Cfg, TimeoutMs, ?DEFAULT_SEND_TIMEOUT_MS).
+
+connect_broker(Cfg, TimeoutMs, SendTimeoutMs) ->
     Host = maps:get(host, Cfg),
     Port = maps:get(port, Cfg),
+    SendTimeout = max(SendTimeoutMs, 1),
     case maps:get(transport, Cfg) of
         tcp ->
-            Opts = [binary, {active, false}, {packet, raw}, {nodelay, true}],
+            Opts = [binary, {active, false}, {packet, raw}, {nodelay, true},
+                    {send_timeout, SendTimeout}, {send_timeout_close, true}],
             case gen_tcp:connect(Host, Port, Opts, TimeoutMs) of
                 {ok, Sock} ->
                     {ok, tcp, Sock};
@@ -116,10 +141,14 @@ connect_broker(Cfg, TimeoutMs) ->
                         [<<"connect: ">>, format_reason(Reason)])}
             end;
         ssl ->
-            connect_tls(Host, Port, TimeoutMs)
+            connect_tls(Host, Port, TimeoutMs, SendTimeout)
     end.
 
 connect_tls(Host, Port, TimeoutMs) ->
+    connect_tls(Host, Port, TimeoutMs, ?DEFAULT_SEND_TIMEOUT_MS).
+
+connect_tls(Host, Port, TimeoutMs, SendTimeoutMs) ->
+    SendTimeout = max(SendTimeoutMs, 1),
     case application:ensure_all_started(ssl) of
         {ok, _} ->
             HostList = unicode:characters_to_list(Host),
@@ -136,7 +165,9 @@ connect_tls(Host, Port, TimeoutMs) ->
                       [{match_fun, public_key:pkix_verify_hostname_match_fun(https)}]}]
             end,
             Opts = [binary, {active, false}, {packet, raw},
-                    {verify, verify_peer}, {cacerts, Cas}] ++ SniOpts,
+                    {verify, verify_peer}, {cacerts, Cas},
+                    {send_timeout, SendTimeout},
+                    {send_timeout_close, true}] ++ SniOpts,
             case ssl:connect(HostList, Port, Opts, TimeoutMs) of
                 {ok, Sock} ->
                     {ok, ssl, Sock};
@@ -154,6 +185,21 @@ sock_send(Tr, Sock, Data) ->
     case Tr of
         tcp -> gen_tcp:send(Sock, Data);
         ssl -> ssl:send(Sock, Data)
+    end.
+
+%% Publish-stage send bounded by the overall operation deadline. Re-arms
+%% send_timeout from the remaining budget before each send so connect time
+%% is included in caller timeout_ms.
+sock_send_deadline(Tr, Sock, Data, Deadline) ->
+    Rem = Deadline - now_ms(),
+    case Rem =< 0 of
+        true ->
+            {error, timeout};
+        false ->
+            case sock_setopts(Tr, Sock, [{send_timeout, max(Rem, 1)}]) of
+                ok -> sock_send(Tr, Sock, Data);
+                {error, Reason} -> {error, Reason}
+            end
     end.
 
 sock_recv(Tr, Sock, Length, Timeout) ->
@@ -176,6 +222,14 @@ sock_close(Tr, Sock) ->
     ok.
 
 close_sock(Tr, Sock) ->
+    _ = sock_close(Tr, Sock),
+    ok.
+
+%% Error-path close: avoid waiting for a large pending send buffer to drain
+%% when the peer stopped reading (gen_tcp:close/ssl:close otherwise may wait
+%% seconds). linger {true, 0} + tiny send_timeout makes close bounded.
+close_sock_abortive(Tr, Sock) ->
+    _ = sock_setopts(Tr, Sock, [{linger, {true, 0}}, {send_timeout, 1}]),
     _ = sock_close(Tr, Sock),
     ok.
 
@@ -216,6 +270,12 @@ source_set_max_bytes(Pid, MaxBytes) when is_pid(Pid), is_integer(MaxBytes) ->
 source_set_max_bytes(_, _) ->
     nil.
 
+source_resume(Pid) when is_pid(Pid) ->
+    Pid ! resume,
+    nil;
+source_resume(_) ->
+    nil.
+
 source_is_alive(Pid) when is_pid(Pid) ->
     erlang:is_process_alive(Pid);
 source_is_alive(_) ->
@@ -226,6 +286,26 @@ notify_worker(Pid, Command) when is_pid(Pid), is_binary(Command) ->
     nil;
 notify_worker(_, _) ->
     nil.
+
+source_high_watermark() ->
+    ?SOURCE_HIGH_WATERMARK.
+
+source_low_watermark() ->
+    ?SOURCE_LOW_WATERMARK.
+
+source_queue_len(Pid) when is_pid(Pid) ->
+    case erlang:process_info(Pid, message_queue_len) of
+        {message_queue_len, Len} -> Len;
+        _ -> 0
+    end;
+source_queue_len(_) ->
+    0.
+
+source_should_pause(Owner) ->
+    source_queue_len(Owner) >= ?SOURCE_HIGH_WATERMARK.
+
+source_should_resume(Owner) ->
+    source_queue_len(Owner) =< ?SOURCE_LOW_WATERMARK.
 
 %% ------------------------------------------------------------------
 %% Utilities

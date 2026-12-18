@@ -10,6 +10,7 @@ import vectum/delivery
 import vectum/metrics
 import vectum/mqtt_manager
 import vectum/nats_manager
+import vectum/publish_error
 import vectum/registry
 import vectum/retry.{type Policy, Policy}
 import vectum/shutdown
@@ -33,8 +34,42 @@ fn tls_handshake_failed(port: Int) -> Int
 @external(erlang, "tls_proxy_ffi", "with_trusted_ca")
 fn with_trusted_ca(body: fn() -> Nil) -> Nil
 
+@external(erlang, "source_test_ffi", "repeat_binary")
+fn repeat_binary(chunk: String, times: Int) -> String
+
+@external(erlang, "source_test_ffi", "now_ms")
+fn now_ms() -> Int
+
+@external(erlang, "vectum_nats_ffi", "publish")
+fn nats_publish_raw(
+  broker: String,
+  token: String,
+  username: String,
+  password: String,
+  subject: String,
+  payload: String,
+  timeout_ms: Int,
+) -> Result(Nil, publish_error.PublishError)
+
+@external(erlang, "vectum_mqtt_ffi", "publish")
+fn mqtt_publish_raw(
+  broker: String,
+  username: String,
+  password: String,
+  client_id: String,
+  topic: String,
+  payload: String,
+  qos: Int,
+  retain: Bool,
+  keepalive: Int,
+  timeout_ms: Int,
+) -> Result(Nil, publish_error.PublishError)
+
 @external(erlang, "nats_ffi", "start")
 fn nats_server_start() -> Int
+
+@external(erlang, "nats_ffi", "start_no_read")
+fn nats_server_start_no_read() -> Int
 
 @external(erlang, "nats_ffi", "stop")
 fn nats_server_stop(port: Int) -> Nil
@@ -59,6 +94,9 @@ fn nats_server_subscribes(port: Int) -> List(String)
 
 @external(erlang, "mqtt_ffi", "start")
 fn mqtt_server_start() -> Int
+
+@external(erlang, "mqtt_ffi", "start_no_read")
+fn mqtt_server_start_no_read() -> Int
 
 @external(erlang, "mqtt_ffi", "stop")
 fn mqtt_server_stop(port: Int) -> Nil
@@ -648,6 +686,63 @@ pub fn trusted_ca_allows_tls_sources_to_receive_test() {
   assert mqtt_connected_count >= 2
   assert !string.contains(logs, nats_secret)
   assert !string.contains(logs, mqtt_secret)
+}
+
+pub fn tls_publish_timeout_is_bounded_when_broker_stops_reading_test() {
+  let payload = repeat_binary("0123456789", 800_000)
+  let nats_target = nats_server_start_no_read()
+  let nats_tls = tls_start(nats_target)
+  let mqtt_target = mqtt_server_start_no_read()
+  let mqtt_tls = tls_start(mqtt_target)
+  let nats_subject = process.new_subject()
+  let started_nats = now_ms()
+  with_trusted_ca(fn() {
+    process.send(
+      nats_subject,
+      nats_publish_raw(
+        "tls://localhost:" <> int.to_string(nats_tls),
+        "",
+        "",
+        "",
+        "out.events",
+        payload,
+        300,
+      ),
+    )
+    Nil
+  })
+  let nats_elapsed = now_ms() - started_nats
+  let assert Ok(nats_result) = process.receive(nats_subject, 2000)
+  let mqtt_subject = process.new_subject()
+  let started_mqtt = now_ms()
+  with_trusted_ca(fn() {
+    process.send(
+      mqtt_subject,
+      mqtt_publish_raw(
+        "mqtts://localhost:" <> int.to_string(mqtt_tls),
+        "",
+        "",
+        "tls-timeout-client",
+        "out/events",
+        payload,
+        1,
+        False,
+        60,
+        300,
+      ),
+    )
+    Nil
+  })
+  let mqtt_elapsed = now_ms() - started_mqtt
+  let assert Ok(mqtt_result) = process.receive(mqtt_subject, 2000)
+  tls_stop(nats_tls)
+  tls_stop(mqtt_tls)
+  nats_server_stop(nats_target)
+  mqtt_server_stop(mqtt_target)
+  assert nats_result == Error(publish_error.Timeout)
+  assert mqtt_result == Error(publish_error.Timeout)
+  assert nats_elapsed < 2500
+  assert mqtt_elapsed < 2500
 }
 
 fn event_count(store: storage.Store) -> Int {

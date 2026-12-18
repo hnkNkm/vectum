@@ -924,3 +924,262 @@ pub fn ffi_rejects_broker_urls_config_rejects_test() {
   assert list.length(server_published(port)) == 1
   server_stop(port)
 }
+
+@external(erlang, "mqtt_ffi", "start_no_read")
+fn server_start_no_read() -> Int
+
+@external(erlang, "source_test_ffi", "queue_len")
+fn queue_len(pid: process.Pid) -> Int
+
+@external(erlang, "source_test_ffi", "port_count")
+fn port_count() -> Int
+
+@external(erlang, "source_test_ffi", "now_ms")
+fn now_ms() -> Int
+
+@external(erlang, "source_test_ffi", "range")
+fn int_range(from: Int, to: Int) -> List(Int)
+
+@external(erlang, "source_test_ffi", "repeat_binary")
+fn repeat_binary(chunk: String, times: Int) -> String
+
+@external(erlang, "source_test_ffi", "flush_mqtt_events")
+fn flush_mqtt_events() -> Nil
+
+@external(erlang, "source_test_ffi", "receive_mqtt_any")
+fn receive_mqtt_any(
+  timeout_ms: Int,
+) -> #(String, String, String, Int, Int, Int, Int, Int)
+
+@external(erlang, "vectum_transport_ffi", "source_high_watermark")
+fn high_watermark() -> Int
+
+@external(erlang, "vectum_transport_ffi", "source_low_watermark")
+fn low_watermark() -> Int
+
+pub fn source_backpressure_bounds_mailbox_acks_while_paused_and_preserves_order_test() {
+  flush_mqtt_events()
+  let high = high_watermark()
+  let low = low_watermark()
+  assert high > low
+  assert high >= 100 && high <= 256
+  assert low >= 32 && low <= 64
+  let port = server_start()
+  let total = 320
+  let assert Ok(pid) =
+    mqtt_ffi.source_start(
+      broker(port),
+      "",
+      "",
+      "",
+      "sensors/#",
+      1,
+      60,
+      1024,
+      process.self(),
+    )
+  assert wait_until(
+    fn() {
+      server_active_connections(port) == 1
+      && list.length(server_subscribes(port)) == 1
+    },
+    3000,
+  )
+  let assert #("connected", _broker, _, _, _, _, _, _) = receive_mqtt_any(3000)
+  list.each(int_range(1, total), fn(n) {
+    server_publish_qos(
+      port,
+      "sensors/burst",
+      "m-" <> int.to_string(n),
+      1,
+      False,
+    )
+  })
+  assert wait_until(fn() { queue_len(process.self()) >= high }, 3000)
+  process.sleep(150)
+  let paused_len = queue_len(process.self())
+  assert paused_len == high
+
+  // QoS 1 ACKs are processed by the paused connection process and produce
+  // PUBACKs without waiting for resume.
+  list.each(int_range(1, 10), fn(n) {
+    let assert #("message", topic, payload, qos, _retain, packet_id, size, gen) =
+      receive_mqtt_any(3000)
+    let expected = "m-" <> int.to_string(n)
+    assert topic == "sensors/burst"
+    assert payload == expected
+    assert qos == 1
+    assert packet_id == n
+    assert size == string.byte_size(expected)
+    assert gen > 0
+    mqtt_ffi.source_ack(pid, gen, packet_id)
+  })
+  assert queue_len(process.self()) > low
+  assert wait_until(fn() { list.length(server_pubacks(port)) == 10 }, 2000)
+  assert server_pubacks(port) == int_range(1, 10)
+
+  let #(max_seen, _count) =
+    list.fold(int_range(11, total), #(queue_len(process.self()), 0), fn(acc, n) {
+      let assert #(
+        "message",
+        topic,
+        payload,
+        qos,
+        _retain,
+        packet_id,
+        size,
+        gen,
+      ) = receive_mqtt_any(3000)
+      let expected = "m-" <> int.to_string(n)
+      assert topic == "sensors/burst"
+      assert payload == expected
+      assert qos == 1
+      assert packet_id == n
+      assert size == string.byte_size(expected)
+      mqtt_ffi.source_ack(pid, gen, packet_id)
+      mqtt_ffi.source_resume(pid)
+      let len = queue_len(process.self())
+      #(int.max(acc.0, len), acc.1 + 1)
+    })
+  assert max_seen <= high
+  assert wait_until(fn() { list.length(server_pubacks(port)) == total }, 3000)
+  assert server_pubacks(port) == int_range(1, total)
+  process.sleep(100)
+  assert queue_len(process.self()) == 0
+  assert mqtt_ffi.source_is_alive(pid)
+  assert server_active_connections(port) == 1
+  mqtt_ffi.source_close(pid)
+  assert wait_until(fn() { server_active_connections(port) == 0 }, 2000)
+  server_stop(port)
+  flush_mqtt_events()
+}
+
+pub fn source_close_while_paused_exits_without_waiting_for_backlog_test() {
+  flush_mqtt_events()
+  let high = high_watermark()
+  let port = server_start()
+  let assert Ok(pid) =
+    mqtt_ffi.source_start(
+      broker(port),
+      "",
+      "",
+      "",
+      "sensors/#",
+      0,
+      60,
+      1024,
+      process.self(),
+    )
+  assert wait_until(fn() { server_active_connections(port) == 1 }, 3000)
+  let assert #("connected", _broker, _, _, _, _, _, _) = receive_mqtt_any(3000)
+  list.each(int_range(1, 220), fn(n) {
+    server_publish_qos(
+      port,
+      "sensors/paused",
+      "p-" <> int.to_string(n),
+      0,
+      False,
+    )
+  })
+  assert wait_until(fn() { queue_len(process.self()) >= high }, 3000)
+  process.sleep(100)
+  assert queue_len(process.self()) == high
+  mqtt_ffi.source_close(pid)
+  assert wait_until(
+    fn() {
+      !mqtt_ffi.source_is_alive(pid) && server_active_connections(port) == 0
+    },
+    1500,
+  )
+  flush_mqtt_events()
+  server_stop(port)
+}
+
+pub fn source_owner_death_while_paused_closes_connection_test() {
+  let high = high_watermark()
+  let port = server_start()
+  let ready = process.new_subject()
+  let owner =
+    process.spawn_unlinked(fn() {
+      let assert Ok(pid) =
+        mqtt_ffi.source_start(
+          broker(port),
+          "",
+          "",
+          "",
+          "sensors/#",
+          0,
+          60,
+          1024,
+          process.self(),
+        )
+      process.send(ready, pid)
+      process.sleep(60_000)
+      Nil
+    })
+  let assert Ok(source_pid) = process.receive(ready, 3000)
+  assert wait_until(fn() { server_active_connections(port) == 1 }, 3000)
+  list.each(int_range(1, 220), fn(n) {
+    server_publish_qos(
+      port,
+      "sensors/paused",
+      "p-" <> int.to_string(n),
+      0,
+      False,
+    )
+  })
+  assert wait_until(fn() { queue_len(owner) >= high }, 3000)
+  process.sleep(100)
+  assert queue_len(owner) == high
+  process.kill(owner)
+  assert wait_until(
+    fn() {
+      !mqtt_ffi.source_is_alive(source_pid)
+      && server_active_connections(port) == 0
+    },
+    1500,
+  )
+  server_stop(port)
+}
+
+pub fn publish_send_timeout_is_bounded_when_broker_stops_reading_test() {
+  let port = server_start_no_read()
+  let payload = repeat_binary("0123456789", 800_000)
+  let ports_before = port_count()
+  let started0 = now_ms()
+  let qos0 =
+    mqtt_ffi.publish(
+      broker(port),
+      "alice",
+      "timeout-secret-pass",
+      "client0",
+      "out/events",
+      payload,
+      0,
+      False,
+      60,
+      250,
+    )
+  let elapsed0 = now_ms() - started0
+  let started1 = now_ms()
+  let qos1 =
+    mqtt_ffi.publish(
+      broker(port),
+      "alice",
+      "timeout-secret-pass",
+      "client1",
+      "out/events",
+      payload,
+      1,
+      False,
+      60,
+      250,
+    )
+  let elapsed1 = now_ms() - started1
+  server_stop(port)
+  assert qos0 == Error(publish_error.Timeout)
+  assert qos1 == Error(publish_error.Timeout)
+  assert elapsed0 < 2500
+  assert elapsed1 < 2500
+  assert port_count() == ports_before
+}

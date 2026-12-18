@@ -54,6 +54,7 @@ pub type Ops(event) {
     socket_is_alive: fn(Pid) -> Bool,
     socket_set_max_bytes: fn(Pid, Int) -> Nil,
     socket_close: fn(Pid) -> Nil,
+    resume: fn(Pid) -> Nil,
     decode_event: fn(Dynamic) -> Result(event, Nil),
     handle_event: fn(State, event) -> Nil,
   )
@@ -106,14 +107,14 @@ fn decode_worker_cmd(dynamic: Dynamic) -> Msg {
 
 fn loop(state: State, selector: Selector(Msg), ops: Ops(event)) -> Nil {
   case process.selector_receive(selector, poll_interval_ms) {
-    Ok(Raw(dynamic)) ->
+    Ok(Raw(dynamic)) -> {
       case ops.decode_event(dynamic) {
-        Ok(event) -> {
-          ops.handle_event(state, event)
-          loop(state, selector, ops)
-        }
-        Error(_) -> loop(state, selector, ops)
+        Ok(event) -> ops.handle_event(state, event)
+        Error(_) -> Nil
       }
+      resume_socket(state.socket, ops)
+      loop(state, selector, ops)
+    }
     Ok(WorkerCmd(source_event.Stop)) -> {
       close_socket(state.socket, ops)
       Nil
@@ -414,5 +415,12 @@ fn close_socket(socket: Option(Pid), ops: Ops(event)) -> Nil {
   case socket {
     None -> Nil
     Some(pid) -> ops.socket_close(pid)
+  }
+}
+
+fn resume_socket(socket: Option(Pid), ops: Ops(event)) -> Nil {
+  case socket {
+    None -> Nil
+    Some(pid) -> ops.resume(pid)
   }
 }

@@ -44,6 +44,7 @@ fn ops() -> source_worker.Ops(source_event.MqttEvent) {
     socket_is_alive: mqtt_ffi.source_is_alive,
     socket_set_max_bytes: mqtt_ffi.source_set_max_bytes,
     socket_close: mqtt_ffi.source_close,
+    resume: mqtt_ffi.source_resume,
     decode_event: source_event.decode_mqtt_event,
     handle_event: handle_event,
   )

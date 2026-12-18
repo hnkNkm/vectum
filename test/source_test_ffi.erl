@@ -1,11 +1,153 @@
 -module(source_test_ffi).
--export([bytes/1, mqtt_publish_packet/6]).
+-export([
+    bytes/1,
+    mqtt_publish_packet/6,
+    queue_len/1,
+    port_count/0,
+    now_ms/0,
+    range/2,
+    repeat_binary/2,
+    wait_tcp_send_timeout/2,
+    send_raw_string/2,
+    send_raw_int/2,
+    flush_nats_events/0,
+    receive_nats_event/1,
+    flush_mqtt_events/0,
+    receive_mqtt_any/1
+]).
 
-%% Test-only helpers for adapter source tests (raw invalid UTF-8 payloads and
-%% raw frame construction).
+%% Test-only helpers for adapter source tests (raw invalid UTF-8 payloads,
+%% raw frame construction, owner mailbox/backpressure observation, bounded
+%% timeout probing, and direct FFI event reception).
 
 bytes(Bytes) when is_list(Bytes) ->
     list_to_binary(Bytes).
 
 mqtt_publish_packet(Topic, Payload, Qos, Retain, PacketId, Dup) ->
     vectum_mqtt_ffi:encode_publish(Topic, Payload, Qos, Retain, PacketId, Dup).
+
+queue_len(Pid) when is_pid(Pid) ->
+    vectum_transport_ffi:source_queue_len(Pid).
+
+port_count() ->
+    lists:foldl(
+        fun(Port, Acc) ->
+            case erlang:port_info(Port, connected) of
+                {connected, Owner} when Owner =:= self() -> Acc + 1;
+                _ -> Acc
+            end
+        end,
+        0,
+        erlang:ports()
+    ).
+
+now_ms() ->
+    erlang:monotonic_time(millisecond).
+
+range(From, To) when From > To -> [];
+range(From, To) -> lists:seq(From, To).
+
+repeat_binary(Chunk, Times) when is_binary(Chunk), is_integer(Times),
+                                Times >= 0 ->
+    binary:copy(Chunk, Times).
+
+%% Start a TCP listener that accepts and never reads, then verify that
+%% vectum_transport_ffi connects with an explicit send_timeout/send_timeout_close
+%% and that a blocked send returns {error, timeout} within a bounded time.
+wait_tcp_send_timeout(SendTimeoutMs, SendPayload) ->
+    {ok, Listen} = gen_tcp:listen(
+        0,
+        [binary, {active, false}, {reuseaddr, true}, {ip, {127, 0, 0, 1}}]
+    ),
+    {ok, Port} = inet:port(Listen),
+    Acceptor = spawn(fun() ->
+        {ok, Sock} = gen_tcp:accept(Listen),
+        receive
+        after 5000 -> _ = gen_tcp:close(Sock)
+        end
+    end),
+    Cfg = #{transport => tcp, host => "127.0.0.1", port => Port},
+    {ok, tcp, Sock} = vectum_transport_ffi:connect_broker(
+        Cfg, 1000, SendTimeoutMs
+    ),
+    {ok, Opts} = inet:getopts(Sock, [send_timeout, send_timeout_close]),
+    First = vectum_transport_ffi:sock_send(tcp, Sock, SendPayload),
+    T0 = erlang:monotonic_time(millisecond),
+    Second = vectum_transport_ffi:sock_send(tcp, Sock, <<"x">>),
+    Elapsed = erlang:monotonic_time(millisecond) - T0,
+    Closed = vectum_transport_ffi:sock_recv(tcp, Sock, 0, 10),
+    _ = gen_tcp:close(Sock),
+    _ = gen_tcp:close(Listen),
+    exit(Acceptor, kill),
+    {proplists:get_value(send_timeout, Opts),
+     proplists:get_value(send_timeout_close, Opts),
+     result_bin(First),
+     result_bin(Second),
+     Elapsed,
+     case Closed of
+         {error, closed} -> true;
+         {error, enotconn} -> true;
+         _ -> false
+     end}.
+
+send_raw_string(Pid, Msg) when is_pid(Pid), is_binary(Msg) ->
+    Pid ! Msg,
+    nil.
+
+send_raw_int(Pid, N) when is_pid(Pid), is_integer(N) ->
+    Pid ! N,
+    nil.
+
+result_bin(ok) -> <<"ok">>;
+result_bin({error, timeout}) -> <<"timeout">>;
+result_bin({error, Reason}) ->
+    iolist_to_binary(io_lib:format("error: ~0p", [Reason])).
+
+flush_nats_events() ->
+    receive
+        {nats_event, _, _, _, _, _} -> flush_nats_events()
+    after 0 ->
+        ok
+    end.
+
+receive_nats_event(TimeoutMs) when is_integer(TimeoutMs) ->
+    Deadline = now_ms() + max(TimeoutMs, 0),
+    receive_nats_event_loop(Deadline).
+
+receive_nats_event_loop(Deadline) ->
+    Rem = Deadline - now_ms(),
+    case Rem =< 0 of
+        true ->
+            {<<"timeout">>, <<>>, <<>>, <<>>, 0};
+        false ->
+            receive
+                {nats_event, Type, A, B, C, D} -> {Type, A, B, C, D}
+            after Rem ->
+                {<<"timeout">>, <<>>, <<>>, <<>>, 0}
+            end
+    end.
+
+flush_mqtt_events() ->
+    receive
+        {mqtt_event, _, _, _, _, _, _, _, _} -> flush_mqtt_events()
+    after 0 ->
+        ok
+    end.
+
+receive_mqtt_any(TimeoutMs) when is_integer(TimeoutMs) ->
+    Deadline = now_ms() + max(TimeoutMs, 0),
+    receive_mqtt_any_loop(Deadline).
+
+receive_mqtt_any_loop(Deadline) ->
+    Rem = Deadline - now_ms(),
+    case Rem =< 0 of
+        true ->
+            {<<"timeout">>, <<>>, <<>>, 0, 0, 0, 0, 0};
+        false ->
+            receive
+                {mqtt_event, Type, A, B, C, D, E, F, G} ->
+                    {Type, A, B, C, D, E, F, G}
+            after Rem ->
+                {<<"timeout">>, <<>>, <<>>, 0, 0, 0, 0, 0}
+            end
+    end.

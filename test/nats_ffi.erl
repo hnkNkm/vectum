@@ -3,6 +3,7 @@
     start/0,
     start_on/1,
     start_silent/0,
+    start_no_read/0,
     start_auth_error/0,
     start_max_payload/1,
     start_no_pong/0,
@@ -40,6 +41,9 @@ start_on(Port) when is_integer(Port) ->
 
 start_silent() ->
     start_with(0, silent).
+
+start_no_read() ->
+    start_with(0, no_read).
 
 start_auth_error() ->
     start_with(0, auth_error).
@@ -182,6 +186,9 @@ accept_loop(Listen, Main, Mode) ->
 
 conn_entry(silent, Sock, Main) ->
     conn_silent(Sock, Main);
+conn_entry(no_read, Sock, Main) ->
+    _ = gen_tcp:send(Sock, info_frame({max_payload, 104_857_600})),
+    conn_no_read_loop(Sock, Main);
 conn_entry(auth_error, Sock, Main) ->
     conn_auth_error(Sock, Main);
 conn_entry(Mode, Sock, Main) ->
@@ -281,6 +288,26 @@ conn_init(Sock, Main, Mode) ->
     _ = gen_tcp:send(Sock, info_frame(Mode)),
     _ = inet:setopts(Sock, [{active, once}]),
     conn_loop(Sock, Main, <<>>, undefined, [], Mode).
+
+conn_no_read_loop(Sock, Main) ->
+    receive
+        drop ->
+            _ = gen_tcp:close(Sock),
+            Main ! {conn_closed, self()},
+            ok;
+        {tcp_closed, Sock} ->
+            Main ! {conn_closed, self()},
+            ok;
+        {tcp_error, Sock, _} ->
+            Main ! {conn_closed, self()},
+            ok;
+        _ ->
+            conn_no_read_loop(Sock, Main)
+    after 30_000 ->
+        _ = gen_tcp:close(Sock),
+        Main ! {conn_closed, self()},
+        ok
+    end.
 
 conn_silent(Sock, Main) ->
     receive

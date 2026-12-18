@@ -3,6 +3,7 @@
     source_start/8,
     source_close/1,
     source_set_max_bytes/2,
+    source_resume/1,
     source_is_alive/1,
     notify_worker/2,
     publish/7
@@ -77,6 +78,9 @@ source_close(Pid) ->
 
 source_set_max_bytes(Pid, MaxBytes) ->
     vectum_transport_ffi:source_set_max_bytes(Pid, MaxBytes).
+
+source_resume(Pid) ->
+    vectum_transport_ffi:source_resume(Pid).
 
 source_is_alive(Pid) ->
     vectum_transport_ffi:source_is_alive(Pid).
@@ -156,7 +160,8 @@ source_handshake(Cfg, Transport, Sock) ->
         pong_seen => false,
         awaiting_pong => false,
         last_ping_at => vectum_transport_ffi:now_ms(),
-        ping_sent_at => 0
+        ping_sent_at => 0,
+        paused_check => false
     },
     case recv_until(St0, Deadline, info_seen) of
         {ok, St1} ->
@@ -245,12 +250,25 @@ connect_json_parts(Token, Username, Password) ->
 %% Active connection loop (after handshake)
 %% ------------------------------------------------------------------
 
-active_loop(St, Cfg) ->
-    case vectum_transport_ffi:sock_setopts_state(St, [{active, once}]) of
-        ok ->
-            active_receive(St, Cfg);
-        {error, Reason} ->
-            {disconnected, vectum_transport_ffi:format_reason(Reason)}
+active_loop(St0, Cfg) ->
+    St = St0#{paused_check => true},
+    arm_or_pause(St, Cfg).
+
+%% Check owner mailbox watermark before re-arming {active, once}. Pausing
+%% without re-arming leaves further TCP data in the kernel/socket buffer,
+%% preserving FIFO order and losing no messages.
+arm_or_pause(St, Cfg) ->
+    Owner = maps:get(owner, St),
+    case vectum_transport_ffi:source_should_pause(Owner) of
+        true ->
+            paused_receive(St, Cfg);
+        false ->
+            case vectum_transport_ffi:sock_setopts_state(St, [{active, once}]) of
+                ok ->
+                    active_receive(St, Cfg);
+                {error, Reason} ->
+                    {disconnected, vectum_transport_ffi:format_reason(Reason)}
+            end
     end.
 
 active_receive(St, Cfg) ->
@@ -283,16 +301,72 @@ active_receive(St, Cfg) ->
         keepalive(St, Cfg)
     end.
 
+%% Paused loop: socket is not armed for active delivery. Stop / owner death /
+%% config updates are handled immediately; queued worker completions resume
+%% the socket once the mailbox drains below the low watermark (or a timer
+%% check observes that). Keepalive keeps sending PINGs but does not enforce a
+%% PONG timeout while we are intentionally not reading socket data.
+paused_receive(St, Cfg) ->
+    Sock = maps:get(sock, St),
+    Transport = maps:get(transport, St),
+    Owner = maps:get(owner, Cfg),
+    OwnerMon = maps:get(owner_mon, Cfg),
+    receive
+        resume ->
+            case vectum_transport_ffi:source_should_resume(Owner) of
+                true ->
+                    resume_from_pause(St, Cfg);
+                false ->
+                    paused_receive(St, Cfg)
+            end;
+        {tcp, Sock, Data} when Transport =:= tcp ->
+            active_data(St, Cfg, Data);
+        {ssl, Sock, Data} when Transport =:= ssl ->
+            active_data(St, Cfg, Data);
+        {tcp_closed, Sock} when Transport =:= tcp ->
+            {disconnected, <<"connection closed">>};
+        {ssl_closed, Sock} when Transport =:= ssl ->
+            {disconnected, <<"connection closed">>};
+        {tcp_error, Sock, Reason} when Transport =:= tcp ->
+            {disconnected, vectum_transport_ffi:format_reason(Reason)};
+        {ssl_error, Sock, Reason} when Transport =:= ssl ->
+            {disconnected, vectum_transport_ffi:format_reason(Reason)};
+        stop ->
+            {stop, stop};
+        {'DOWN', OwnerMon, process, Owner, _} ->
+            {stop, owner_down};
+        {set_max_bytes, NewMax} ->
+            paused_receive(St#{max_bytes => NewMax}, Cfg);
+        _Other ->
+            paused_receive(St, Cfg)
+    after 1000 ->
+        case vectum_transport_ffi:source_should_resume(Owner) of
+            true ->
+                resume_from_pause(St, Cfg);
+            false ->
+                paused_keepalive(St, Cfg)
+        end
+    end.
+
 active_data(St, Cfg, Data) ->
     Owner = maps:get(owner, Cfg),
     case handle_data(St, Data) of
         {ok, St2} ->
-            case vectum_transport_ffi:sock_setopts_state(St2, [{active, once}]) of
-                ok ->
-                    active_receive(St2, Cfg);
-                {error, Reason} ->
-                    {disconnected, vectum_transport_ffi:format_reason(Reason)}
-            end;
+            arm_or_pause(St2, Cfg);
+        {paused, St2} ->
+            paused_receive(St2, Cfg);
+        {error, Reason} ->
+            send_event(Owner, <<"error">>, Reason, <<>>, <<>>, 0),
+            {disconnected, Reason}
+    end.
+
+resume_from_pause(St, Cfg) ->
+    Owner = maps:get(owner, Cfg),
+    case handle_data(St, <<>>) of
+        {ok, St2} ->
+            arm_or_pause(St2, Cfg);
+        {paused, St2} ->
+            paused_receive(St2, Cfg);
         {error, Reason} ->
             send_event(Owner, <<"error">>, Reason, <<>>, <<>>, 0),
             {disconnected, Reason}
@@ -324,6 +398,23 @@ keepalive(St, Cfg) ->
             end
     end.
 
+paused_keepalive(St, Cfg) ->
+    Now = vectum_transport_ffi:now_ms(),
+    LastPingAt = maps:get(last_ping_at, St),
+    case (Now - LastPingAt) >= ?KEEPALIVE_PING_MS of
+        true ->
+            case vectum_transport_ffi:sock_send_state(St, <<"PING\r\n">>) of
+                ok ->
+                    paused_receive(St#{awaiting_pong => true,
+                                       ping_sent_at => Now,
+                                       last_ping_at => Now}, Cfg);
+                {error, Reason} ->
+                    {disconnected, vectum_transport_ffi:format_reason(Reason)}
+            end;
+        false ->
+            paused_receive(St, Cfg)
+    end.
+
 %% ------------------------------------------------------------------
 %% Stream parser (partial / coalesced frames)
 %% ------------------------------------------------------------------
@@ -341,11 +432,20 @@ handle_data(St, Data) ->
     end.
 
 parse_frames(St) ->
-    case parse_one(St) of
-        {continue, St2} -> parse_frames(St2);
-        {more, St2} -> {ok, St2};
-        {error, Reason} -> {error, Reason}
+    case should_pause_parse(St) of
+        true ->
+            {paused, St};
+        false ->
+            case parse_one(St) of
+                {continue, St2} -> parse_frames(St2);
+                {more, St2} -> {ok, St2};
+                {error, Reason} -> {error, Reason}
+            end
     end.
+
+should_pause_parse(St) ->
+    maps:get(paused_check, St, false)
+        andalso vectum_transport_ffi:source_should_pause(maps:get(owner, St)).
 
 parse_one(St) ->
     Buf = maps:get(buf, St),
@@ -476,16 +576,22 @@ publish(Broker, Token, Username, Password, Subject, Payload, TimeoutMs)
             Timeout = max(TimeoutMs, 1),
             Deadline = vectum_transport_ffi:now_ms() + Timeout,
             Cfg = #{transport => Transport, host => Host, port => Port},
-            case vectum_transport_ffi:connect_broker(Cfg, Timeout) of
+            case vectum_transport_ffi:connect_broker(Cfg, Timeout, Timeout) of
                 {error, Reason} ->
                     {error, vectum_transport_ffi:publish_connect_error(Reason)};
                 {ok, Tr, Sock} ->
                     try publish_inner(Tr, Sock, Token, Username, Password,
                                       Subject, Payload, Deadline) of
-                        ok -> {ok, nil};
-                        {error, Error} -> {error, Error}
-                    after
-                        vectum_transport_ffi:close_sock(Tr, Sock)
+                        ok ->
+                            vectum_transport_ffi:close_sock(Tr, Sock),
+                            {ok, nil};
+                        {error, Error} ->
+                            vectum_transport_ffi:close_sock_abortive(Tr, Sock),
+                            {error, Error}
+                    catch
+                        Class:Reason:Stack ->
+                            vectum_transport_ffi:close_sock_abortive(Tr, Sock),
+                            erlang:raise(Class, Reason, Stack)
                     end
             end
     end;
@@ -510,7 +616,7 @@ publish_inner(Tr, Sock, Token, Username, Password, Subject, Payload, Deadline) -
                         <<"\r\nPUB ">>, Subject, <<" ">>, SizeBin,
                         <<"\r\n">>, Payload, <<"\r\nPING\r\n">>
                     ]),
-                    case vectum_transport_ffi:sock_send(Tr, Sock, Frame) of
+                    case vectum_transport_ffi:sock_send_deadline(Tr, Sock, Frame, Deadline) of
                         ok ->
                             publish_await_pong(Tr, Sock, RestBuf, Deadline);
                         {error, Reason} ->
@@ -532,7 +638,7 @@ publish_read_info(Tr, Sock, Buf, Deadline) ->
         {ok, <<"INFO">>, Rest} ->
             {ok, Rest, 0};
         {ok, <<"PING">>, Rest} ->
-            case vectum_transport_ffi:sock_send(Tr, Sock, <<"PONG\r\n">>) of
+            case vectum_transport_ffi:sock_send_deadline(Tr, Sock, <<"PONG\r\n">>, Deadline) of
                 ok -> publish_read_info(Tr, Sock, Rest, Deadline);
                 {error, Reason} ->
                     {error, vectum_transport_ffi:publish_sock_error(Reason)}
@@ -556,7 +662,7 @@ publish_await_pong(Tr, Sock, Buf, Deadline) ->
         {ok, <<"PONG">>, _Rest} ->
             ok;
         {ok, <<"PING">>, Rest} ->
-            case vectum_transport_ffi:sock_send(Tr, Sock, <<"PONG\r\n">>) of
+            case vectum_transport_ffi:sock_send_deadline(Tr, Sock, <<"PONG\r\n">>, Deadline) of
                 ok -> publish_await_pong(Tr, Sock, Rest, Deadline);
                 {error, Reason} ->
                     {error, vectum_transport_ffi:publish_sock_error(Reason)}

@@ -26,6 +26,9 @@ fn capture_output(body: fn() -> Nil) -> String
 @external(erlang, "source_test_ffi", "bytes")
 fn raw_bytes(bytes: List(Int)) -> String
 
+@external(erlang, "source_test_ffi", "range")
+fn int_range(from: Int, to: Int) -> List(Int)
+
 @external(erlang, "nats_ffi", "start")
 fn server_start() -> Int
 
@@ -1073,4 +1076,47 @@ pub fn source_rejects_invalid_utf8_without_dropping_connection_test() {
   assert string.contains(logs, "nats_message_rejected")
   assert string.contains(logs, "invalid json")
   assert string.contains(logs, "\"size\":\"4\"")
+}
+
+pub fn source_burst_backpressure_persists_every_message_test() {
+  let saved = save_globals()
+  let port = server_start()
+  let routes =
+    "[[routes]]\n"
+    <> "name = \"ok\"\n"
+    <> "source = \"bus\"\n"
+    <> "event = \"ok\"\n"
+    <> "destinations = [\"http-out\"]\n"
+  let toml = base_toml(port, "events.burst", "", 1024, routes)
+  let assert Ok(#(_cfg, store, m, manager)) = source_setup(port, toml)
+  let total = 180
+  list.each(int_range(1, total), fn(n) {
+    server_publish(
+      port,
+      "events.burst",
+      "{\"type\":\"ok\",\"n\":" <> int.to_string(n) <> "}",
+    )
+  })
+  assert wait_until(
+    fn() {
+      case storage.call_list_events(store, None, None, 1000) {
+        Ok(events) -> list.length(events) == total
+        Error(_) -> False
+      }
+    },
+    8000,
+  )
+  let assert Ok(events) = storage.call_list_events(store, None, None, 1000)
+  assert list.length(events) == total
+  let ns =
+    list.map(events, fn(item) {
+      case event.get_path(item.data, "n") {
+        Ok(event.Int(n)) -> n
+        _ -> -1
+      }
+    })
+  assert list.all(ns, fn(n) { n >= 1 && n <= total })
+  let seen = list.fold(ns, dict.new(), fn(acc, n) { dict.insert(acc, n, True) })
+  assert dict.size(seen) == total
+  source_teardown(manager, store, m, saved, port)
 }

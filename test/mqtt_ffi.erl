@@ -4,6 +4,7 @@
     start_on/1,
     start_auth_error/0,
     start_silent/0,
+    start_no_read/0,
     start_no_puback/0,
     start_connack_code/1,
     stop/1,
@@ -48,6 +49,9 @@ start_auth_error() ->
 
 start_silent() ->
     start_with(0, silent).
+
+start_no_read() ->
+    start_with(0, no_read).
 
 start_no_puback() ->
     start_with(0, no_puback).
@@ -174,7 +178,7 @@ accept_loop(Listen, Main, Mode) ->
         {ok, Sock} ->
             ConnPid = spawn(fun() ->
                 receive
-                    {go, OwnedSock} -> conn_init(OwnedSock, Main, Mode)
+                    {go, OwnedSock} -> conn_entry(Mode, OwnedSock, Main)
                 end
             end),
             case gen_tcp:controlling_process(Sock, ConnPid) of
@@ -287,6 +291,64 @@ broadcast(State, Message) ->
 %% ------------------------------------------------------------------
 %% Per-connection process
 %% ------------------------------------------------------------------
+
+conn_entry(no_read, Sock, Main) ->
+    %% Complete CONNECT/CONNACK, then stop reading so a large PUBLISH
+    %% eventually blocks the client's socket send buffer.
+    _ = inet:setopts(Sock, [{active, once}]),
+    conn_no_read_connect(Sock, Main, <<>>);
+conn_entry(Mode, Sock, Main) ->
+    conn_init(Sock, Main, Mode).
+
+conn_no_read_connect(Sock, Main, Buf) ->
+    receive
+        {tcp, Sock, Data} ->
+            Buf2 = <<Buf/binary, Data/binary>>,
+            case parse_frame(Buf2) of
+                more ->
+                    _ = inet:setopts(Sock, [{active, once}]),
+                    conn_no_read_connect(Sock, Main, Buf2);
+                {ok, First, Body, _Rest} ->
+                    case First bsr 4 of
+                        1 ->
+                            handle_connect(
+                                Body, First band 15, Sock, Main, normal, #{}
+                            ),
+                            conn_no_read_stall(Sock, Main);
+                        _ ->
+                            _ = inet:setopts(Sock, [{active, once}]),
+                            conn_no_read_connect(Sock, Main, <<>>)
+                    end;
+                {error, _} ->
+                    conn_no_read_stall(Sock, Main)
+            end;
+        {tcp_closed, Sock} ->
+            Main ! {conn_closed, self()},
+            ok;
+        {tcp_error, Sock, _} ->
+            Main ! {conn_closed, self()},
+            ok
+    end.
+
+conn_no_read_stall(Sock, Main) ->
+    receive
+        drop ->
+            _ = gen_tcp:close(Sock),
+            Main ! {conn_closed, self()},
+            ok;
+        {tcp_closed, Sock} ->
+            Main ! {conn_closed, self()},
+            ok;
+        {tcp_error, Sock, _} ->
+            Main ! {conn_closed, self()},
+            ok;
+        _ ->
+            conn_no_read_stall(Sock, Main)
+    after 30_000 ->
+        _ = gen_tcp:close(Sock),
+        Main ! {conn_closed, self()},
+        ok
+    end.
 
 conn_init(Sock, Main, Mode) ->
     _ = inet:setopts(Sock, [{active, once}]),
