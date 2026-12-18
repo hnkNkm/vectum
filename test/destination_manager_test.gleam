@@ -1250,3 +1250,31 @@ pub fn production_wrapper_mqtt_timeout_contract_test() {
   assert string.contains(logs, broker)
   assert string.contains(logs, "out/events")
 }
+
+@external(erlang, "source_test_ffi", "suspend")
+fn suspend(pid: process.Pid) -> Nil
+
+@external(erlang, "source_test_ffi", "resume")
+fn resume(pid: process.Pid) -> Nil
+
+@external(erlang, "process_ffi", "message_queue_len")
+fn message_queue_len(pid: process.Pid) -> Int
+
+/// session_pids がタイムアウトしても Error/遅延返信が呼出側メールボックスに
+/// 残らず、[] を返すこと。
+pub fn session_pids_timeout_discards_late_reply_test() {
+  let saved = save_globals()
+  let baseline = message_queue_len(process.self())
+  let cfg = parse_config("")
+  let manager = start_manager(cfg)
+  let assert Ok(manager_pid) = destination_connections.current_manager_pid()
+  suspend(manager_pid)
+  assert destination_manager.session_pids(manager) == []
+  resume(manager_pid)
+  // 再開後に manager が遅延応答を処理し終えるのを次の RPC で同期する。
+  assert destination_manager.session_pids(manager) == []
+  process.sleep(30)
+  assert message_queue_len(process.self()) == baseline
+  stop_manager(manager)
+  restore_globals(saved)
+}

@@ -27,6 +27,7 @@ import vectum/destination_connections
 import vectum/log
 import vectum/mqtt_ffi
 import vectum/nats_ffi
+import vectum/rpc
 import vectum/shutdown
 
 const reconcile_interval_ms = 200
@@ -133,9 +134,7 @@ pub fn manager_pid(manager: Manager) -> Result(Pid, Nil) {
 
 /// 現在の active session 一覧 (hashed identity key -> session pid)。テスト・観測用。
 pub fn session_pids(manager: Manager) -> List(#(String, Pid)) {
-  let reply = process.new_subject()
-  process.send(manager.subject, GetSessions(reply))
-  case process.receive(reply, 1000) {
+  case rpc.call(manager.subject, 1000, fn(reply) { GetSessions(reply:) }) {
     Ok(entries) -> entries
     Error(_) -> []
   }
@@ -202,9 +201,11 @@ fn run_shutdown_hook(subject: Subject(Msg), remaining_ms: Int) -> Nil {
     Ok(pid) ->
       case process.is_alive(pid) {
         True -> {
-          let reply = process.new_subject()
-          process.send(subject, ShutdownSessions(remaining_ms:, reply:))
-          case process.receive(reply, int.max(remaining_ms, 10)) {
+          case
+            rpc.call(subject, int.max(remaining_ms, 10), fn(reply) {
+              ShutdownSessions(remaining_ms:, reply:)
+            })
+          {
             Ok(Nil) -> Nil
             Error(_) -> destination_connections.shutdown_sessions(0)
           }
