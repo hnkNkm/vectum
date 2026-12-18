@@ -5,9 +5,13 @@ import gleam/int
 import gleam/list
 import gleam/option.{None, Some}
 import gleam/string
-import vectum/config.{HttpDestination}
+import vectum/config.{
+  type Destination, HttpDestination, MqttDestination, MqttNoAuth,
+  NatsDestination, NatsNoAuth,
+}
 import vectum/delivery
 import vectum/event
+import vectum/hmac
 import vectum/retry.{type Policy, Policy}
 
 fn ev() -> event.Event {
@@ -194,6 +198,77 @@ pub fn decide_internal_error_uses_backoff_then_dead_test() {
       0,
       0.0,
     )
+}
+
+/// build_outgoing_snapshot は変換済み payload を本文とし、ヘッダ・HMAC・
+/// Bearer・タイムアウト解決を従来 builder とバイト単位で一致させる。
+pub fn build_outgoing_snapshot_matches_legacy_builders_test() {
+  let http_dest =
+    HttpDestination(
+      name: "erp",
+      url: "http://127.0.0.1:9/erp",
+      timeout_ms: Some(1234),
+      hmac_secret: Some("erp-secret"),
+      hmac_header: "X-Erp-Signature",
+      bearer_token: Some("erp-token"),
+    )
+  let nats_dest =
+    NatsDestination(
+      name: "nats",
+      broker: "nats://127.0.0.1:4222",
+      subject: "out.events",
+      timeout_ms: Some(2222),
+      auth: NatsNoAuth,
+    )
+  let mqtt_dest =
+    MqttDestination(
+      name: "mqtt",
+      broker: "mqtt://127.0.0.1:1883",
+      topic: "out/events",
+      qos: 1,
+      retain: True,
+      client_id: Some("client-1"),
+      keepalive: 30,
+      timeout_ms: None,
+      auth: MqttNoAuth,
+    )
+  let destinations: List(Destination) = [http_dest, nats_dest, mqtt_dest]
+  let body = "{\"transformed\":true,\"n\":1}"
+  let envelope = event.envelope_string(ev())
+  list.each(destinations, fn(dest) {
+    assert delivery.build_outgoing_snapshot(dest, "evt", body, 9999)
+      == delivery.build_outgoing_payload(dest, ev(), Some(body), 9999)
+    assert delivery.build_outgoing_snapshot(dest, "evt", body, 9999)
+      == delivery.build_outgoing_body(dest, ev(), body, 9999)
+    assert delivery.build_outgoing_snapshot(dest, "evt", envelope, 4321)
+      == delivery.build_outgoing(dest, ev(), 4321)
+  })
+}
+
+pub fn build_outgoing_snapshot_headers_hmac_bearer_and_timeout_test() {
+  let dest =
+    HttpDestination(
+      name: "erp",
+      url: "http://127.0.0.1:9/erp",
+      timeout_ms: None,
+      hmac_secret: Some("erp-secret"),
+      hmac_header: "X-Erp-Signature",
+      bearer_token: Some("erp-token"),
+    )
+  let body = "{\"snapshot\":true}"
+  let outgoing = delivery.build_outgoing_snapshot(dest, "evt-snap", body, 4321)
+  let assert delivery.HttpOutgoing(url:, headers:, body: out_body, timeout_ms:) =
+    outgoing
+  assert url == "http://127.0.0.1:9/erp"
+  assert out_body == body
+  assert timeout_ms == 4321
+  assert list.key_find(headers, "x-event-id") == Ok("evt-snap")
+  assert list.key_find(headers, "idempotency-key") == Ok("evt-snap")
+  assert list.key_find(headers, "content-type") == Ok("application/json")
+  assert list.key_find(headers, "user-agent") == Ok("vectum/0.1.0")
+  assert list.key_find(headers, "authorization") == Ok("Bearer erp-token")
+  let assert Ok(signature) = list.key_find(headers, "x-erp-signature")
+  assert hmac.verify_string("erp-secret", body, signature)
 }
 
 pub fn default_timeout_used_when_destination_omits_it_test() {

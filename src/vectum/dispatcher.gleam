@@ -2,6 +2,7 @@ import gleam/crypto
 import gleam/erlang/process.{type Subject}
 import gleam/int
 import gleam/list
+import gleam/option.{None, Some}
 import gleam/otp/actor
 import gleam/result
 import gleam/string
@@ -500,19 +501,25 @@ fn process_one_inner(
   // 永続化の失敗を decide に戻すと誤遷移＋二重計数になるため、
   // persist 層の Error はログに留めて再スケジュールしない。
   let outcome = {
-    use event <- result.try(
-      storage.call_get_event(store, item.event_id)
-      |> result.map_error(event_read_error_message),
-    )
+    // 変換済み payload は自己完結した本文 snapshot。Event row の読み出し・
+    // 解析は一切行わず、行が欠損・破損していてもそのまま配送する。
+    // payload が無い場合だけ保存済み Envelope(または legacy row の再構成)を
+    // storage から読む。
+    use body <- result.try(case item.payload {
+      Some(body) -> Ok(body)
+      None ->
+        storage.call_get_event_body(store, item.event_id)
+        |> result.map_error(event_read_error_message)
+    })
     use dest <- result.try(
       config.find_destination(config, item.destination)
       |> result.replace_error("unknown destination " <> item.destination),
     )
     let outgoing =
-      delivery.build_outgoing_payload(
+      delivery.build_outgoing_snapshot(
         dest,
-        event,
-        item.payload,
+        item.event_id,
+        body,
         config.delivery.timeout_ms,
       )
     let started = clock.now_ms()
@@ -525,7 +532,7 @@ fn process_one_inner(
         clock.now_ms(),
         random_unit(),
       )
-    Ok(#(event.id, update, clock.now_ms() - started))
+    Ok(#(item.event_id, update, clock.now_ms() - started))
   }
   case outcome {
     Ok(#(event_id, update, latency)) ->
