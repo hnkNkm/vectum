@@ -20,7 +20,7 @@
 - `delivery_claim_failed` — claim_due の取得失敗
 - `delivery_success` — 配送成功
 - `delivery_retry` — retry スケジュール
-- `delivery_failed` — 配送前の内部エラー(Event 取得失敗・未知 destination など)。retry ポリシーを適用して `delivery_retry` / `delivery_dead` へ進む
+- `delivery_failed` — 配送前の内部エラー(Event 取得失敗・未知 destination など)。Event 取得失敗には欠損・corrupt(`corrupt event: ...`)・unavailable(`event unavailable: ...`)を含み、retry ポリシーを適用して `delivery_retry` / `delivery_dead` へ進む
 - `delivery_dead` — dead letter 移行
 - `delivery_persist_failed` — 配送結果の永続化失敗
 - `delivery_stale` — stale(古い)delivering 行を検知し mark を無視
@@ -39,7 +39,7 @@
 - `nats_connected` — NATS 接続 + SUB + PONG に成功(`source`, `broker`)
 - `nats_disconnected` — NATS 接続断・接続失敗(`source`, `broker`, `reason`)
 - `nats_reconnecting` — capped backoff で再接続待ち(`source`, `broker`, `reason`, `backoff_ms`)
-- `nats_error` — NATS 接続プロセスのエラー・処理 panic 等(`source`, `broker`, `reason`)
+- `nats_error` — NATS 接続プロセスのエラー・処理 panic・`source_start` 失敗等(`source`, `broker`, `reason`)。`source_start` 連続失敗時は 250ms〜5000ms の capped backoff 後に再試行
 - `nats_message_rejected` — NATS 受信メッセージ拒否(`source`, `subject`, `status`, `reason`。oversize は `size` も)。通常の受理前拒否では `event_rejected` も出て `events_rejected_total` は 1 回だけ加算される。永続化失敗時は `persist_failed` とこのログ、storage 利用不可時はこのログのみが出る(後者は `events_rejected_total` を加算しない)
 - `nats_message_dropped` — shutdown 中などで NATS メッセージを受理せず破棄(`source`, `subject`, `reason`)
 - `nats_publish_failed` — NATS Destination の publish 失敗(`broker`, `subject`, `error`)。認証情報は含まない
@@ -49,7 +49,7 @@
 - `mqtt_connected` — MQTT 接続 + SUBSCRIBE + SUBACK に成功(`source`, `broker`)
 - `mqtt_disconnected` — MQTT 接続断・接続失敗(`source`, `broker`, `reason`)
 - `mqtt_reconnecting` — capped backoff で再接続待ち(`source`, `broker`, `reason`, `backoff_ms`)。backoff は最大 5 秒のため障害中もログは約 5 秒間隔
-- `mqtt_error` — MQTT 接続プロセスのエラー・処理 panic 等(`source`, `broker`, `reason`)
+- `mqtt_error` — MQTT 接続プロセスのエラー・処理 panic・`source_start` 失敗等(`source`, `broker`, `reason`)。`source_start` 連続失敗時は 250ms〜5000ms の capped backoff 後に再試行
 - `mqtt_message_rejected` — MQTT 受信メッセージ拒否(`source`, `topic`, `status`, `reason`。oversize は `size` も)。通常の受理前拒否では `event_rejected` も出て `events_rejected_total` は 1 回だけ加算される。永続化失敗時は `persist_failed` とこのログ、storage 利用不可時はこのログのみが出る(後者は `events_rejected_total` を加算せず ack もしない)
 - `mqtt_message_dropped` — shutdown 中などで MQTT メッセージを受理せず破棄(`source`, `topic`, `reason`)
 - `mqtt_publish_failed` — MQTT Destination の publish 失敗(`broker`, `topic`, `error`)。認証情報は含まない

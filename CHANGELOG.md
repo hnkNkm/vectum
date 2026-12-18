@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Event 読み出しを `storage.EventReadError`(`EventNotFound` / `EventCorrupt` / `EventUnavailable`)で型付き境界にし、`replay` の破損判定から SQLite エラー文言の substring 依存を排除(#98)。`EventCorrupt.detail` は固定の非漏洩文言(`event payload is not valid JSON` / `event metadata is not a JSON object of strings`)、`dispatcher` は corrupt/unavailable を成功扱いせず retry/dead-letter ポリシーへ、`events show` は欠損/破損/障害を区別して exit 1 する
+- `config_store.start_reloader` を `Result` 返却にし、ready 待ちタイムアウト(5 秒)時に起動プロセスを kill して `ReloaderStartTimeout` を返すようにした(#98)。`app.run_server` は `failed to start config reloader: ready timeout` で exit 1 する。あわせて設定エラー halt を共通 helper 化し、`storage` の `mark_retry`/`mark_dead` を `update_delivery` に統合、reaper の件数取得を `changed_rows` で共有(#98)
+- NATS / MQTT の Erlang FFI で重複していた broker URL 解析・TCP/TLS connect・socket/backoff・publish error 変換・source control を `src/vectum_transport_ffi.erl` に共通化(#99)。NATS FFI の broker URL 解析を config/MQTT と整合させ、credentials・query・fragment・`/` 以外の path を拒否(末尾 `/` は許容)するようにした
+- config loader を `read_config_text` / `parse_toml_doc` に共通化し、NATS/MQTT の broker 検証を `BrokerSpec` 駆動の `validate_broker` に統合(エラー文言は維持)(#99)。source の未知キー許容リストから不要な `retain` を削除
+- source worker の `source_start` 連続失敗時に 250ms〜5000ms の capped backoff を追加(#99)。成功で失敗状態をリセットし、確立済み接続プロセスの終了検知は即時再起動を維持
+- テストを 447 → 455 件に拡充(#98,#99)。`test/source_worker_test.gleam` と typed Event read / reloader timeout / broker URL 検証 / source `retain` の回帰テストを追加
 - NATS / MQTT の Source Adapter 実行基盤を共通化(#95)。manager の 200ms reconcile・worker の追加/削除/設定変更・capped backoff 再起動・shutdown 停止を `source_manager`、worker の select ループ・socket 管理・shutdown/accept guard・共通ログ/`*_message_rejected` メトリクスを `source_worker` に集約し、transport 固有の処理は各 source に維持。FFI から届く生イベント（NATS/MQTT 全 7 種）と worker コマンドを `source_event` で必須フィールド・型まで厳密にデコードし、デフォルト補完なしで不正なものは破棄する。MQTT `message_invalid` の拒否ログに `-1` ではなく実際の payload size を記録
 - 設定 / 受理検証を修正(#96)。HTTP/NATS/MQTT source の `type_from_header` / `type_from_json` / `type_fixed` で空・空白のみの値を設定エラーにし、`type_from_json` は有効な dotted path のみ許可、`route.event` の空・空白のみを拒否(`*` は許可)、MQTT source の `retain` を destination 専用として拒否。手組み `Config` の空・空白 `type_fixed` も欠損扱いにして `missing event type` 400 とし、空 event type の永続化を防止
 - NATS / MQTT publish FFI のエラーを `publish_error.PublishError`(`Timeout` / `Permanent` / `Retryable`)で型付き返却にする(#96)。NATS の auth/permission `-ERR`・`max_payload` 超過、MQTT CONNACK 4/5・SUBACK reject・QoS 2/不正 QoS は Permanent、connect/protocol/その他と NATS `source_start` / MQTT `publish` の不正引数ガードは Retryable に写像し、delivery 側で既存の `last_error` / ログ文言(`permanent: ...` 等)を維持

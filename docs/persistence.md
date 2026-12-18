@@ -52,6 +52,8 @@ Read-only 運用 CLI (`status` / `events show|list` / `deliveries show|list`) �
 
 Basic Replay(#32) も Event 受理と同じトランザクション境界を使う。`vectum events replay` は新しい Event と現行ルートで選択された pending Delivery を 1 トランザクションで挿入し、元 Event / Delivery には触れない。Event metadata は `replayed_from` を含む JSON として保存される。#35 の transform も現行ルートで再評価し、新しい Delivery の `payload` に変換後 Envelope JSON を保存する。変換失敗・destination 衝突時は書き込み前にエラー終了する。write コマンドなので migrate 済みの書き込み可能な接続を使う(`mode=ro` 接続では実行できない)。
 
+Event の読み出しは `storage.EventReadError` (`EventNotFound` / `EventCorrupt(detail)` / `EventUnavailable(error)`) の型付き境界を通る。保存 payload/metadata の JSON 破損は `EventCorrupt` で、detail は固定の非漏洩メッセージ(`event payload is not valid JSON` / `event metadata is not a JSON object of strings`)になる。SQLite/actor 呼び出し障害は `EventUnavailable` で、欠損・破損・障害を区別して扱う。`events replay` は破損・欠損・障害をそれぞれ検出して書き込み前にエラー終了し、dispatcher は corrupt/unavailable を成功扱いせず通常の retry/dead-letter ポリシーに従う(#98)。
+
 起動時は `delivering` を `pending` に戻し、クラッシュ直後の未完了配送を再開する。この全件復旧はプロセス起動時に一度だけ行う。actor 再起動時には復旧せず、実行中の滞留は reaper が拾う(即時二重送信を避けるため)。
 
 `deliveries.status` は `pending` / `delivering` / `retry_scheduled` / `succeeded` / `dead_letter` のみを有効とする。DB に未知・破損した status 値が混入している場合、読み出しは `pending` として扱わず storage の decode error として報告する(#96)。CLI の `status` / `deliveries` / `events show` など、Delivery 行を読む操作もエラー終了する。

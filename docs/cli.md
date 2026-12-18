@@ -116,7 +116,7 @@ id	event_id	destination	status	attempts	next_attempt_at	last_attempt_at	created_
 d-9a	evt-9	ci	succeeded	1	1770000000000	1770000000000	1770000000000	1770000000000
 ```
 
-存在しない Event ID はメッセージを出して終了コード 1 で終わる。
+存在しない Event ID はメッセージを出して終了コード 1 で終わる。保存 payload/metadata の JSON が破損している場合は `failed to load event <id>: corrupt event: <detail>`、storage 障害は `failed to load event <id>: <error>` で終了コード 1 になる。corrupt の detail は固定の非漏洩文言(`event payload is not valid JSON` / `event metadata is not a JSON object of strings`)。
 
 ### deliveries list
 
