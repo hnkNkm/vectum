@@ -73,8 +73,9 @@ subject は設定された concrete subject。HMAC / Bearer / HTTP ヘッダは�
   資格情報が拒否され続ければ次の handshake で failed_permanent になる。server が接続を
   閉じた場合は通常の backoff 再接続・retry。publish body が server の `max_payload` を
   超える場合は再試行しても回復しない permanent error として即 dead-letter にする
-- プロトコルの control line は 1,048,576 bytes(`MAX_LINE_BYTES`)以下。CRLF が既にバッファ
-  済みでも分割受信でも同じ上限を適用し、超過は `protocol: control line too long` として
+- プロトコルの control line は 1,048,576 bytes(`MAX_LINE_BYTES`、CRLF を除く)以下。CRLF が既にバッファ
+  済みでも分割受信でも同じ上限を適用し、ちょうど MAX の行は `\r` と `\n` が別到着して `\r` が
+  MAX+1 byte 目で一時待機していても受理する。MAX を超える行は `protocol: control line too long` として
   該当 publish を retryable 失敗にし再接続する(one-shot publish も retryable エラー)
 - timeout は Destination の `timeout_ms`、省略時は `[delivery].timeout_ms`。接続確立・
   ハンドシェイクは session が背景で行い、各 publish は deadline までに PONG が確認

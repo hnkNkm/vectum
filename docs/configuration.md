@@ -27,11 +27,11 @@
   subject/pid を persistent_term に登録する。kill や異常終了時は Supervisor が
   自動再起動し、再登録後に reload を継続できる。SIGHUP 経路は `request_reload_live`
   で生存確認し、`ReloadWithAck(reply)` を送って monitor 付きで最大 1000ms ack を待つ。
-  reloader が未登録・死亡・ack タイムアウトの場合は直ちに失敗とし、生存確認後に送信した
-  reloader が ack 前に落ちた場合(DOWN 検出)だけ 50ms 待って現在登録されている reloader へ
-  1 回だけ再試行する。それでも ack を得られない場合は
-  `config_reload_failed` (`reason = "reloader_unavailable"`) を出して Error を返し、
-  live snapshot は変更しない(プロセスは継続する)。
+  reloader が未登録・死亡済み(登録が再起動ギャップ中の終了済み reloader を指す場合を含む)か、
+  生存確認後に送信した reloader が ack 前に落ちた場合(DOWN 検出)は 50ms 待って現在登録されて
+  いる reloader へ 1 回だけ再試行する。ack 待ちタイムアウト(最大 1000ms)は再試行せず直ちに
+  失敗する。再試行も含め ack を得られない場合は `config_reload_failed` (`reason = "reloader_unavailable"`)
+  を出して Error を返し、live snapshot は変更しない(プロセスは継続する)。
   `config_reload_failures_total` は最終的に失敗した要求ごとに 1 回だけ計上する。
   内部・テスト用の `request_reload` は従来どおり `Reload` を送るだけの API として残る。
   reloader を含む監視木の起動に失敗した場合はサーバーは起動エラーで exit 1 する。
@@ -230,13 +230,15 @@ queue_limit = 1024  # 1..65536(既定 1024)
 
 `async = true` では supervised logger worker へ送り、atomics の予約で `queue_limit` を
 厳守する。満杯時はブロックせず drop-new とし、ドロップ件数は次のレコードまたは flush 時に
-`log_dropped`(warn、`count`)として出力する。logger が未登録・死亡中の間は同期出力へ
-フォールバックする。logger のクラッシュ時は旧メールボックス内のレコードが失われ、新
-worker 起動時にキュー/ドロップカウンタがリセットされる。`async = true`→`false` の hot reload
-では旧 async キューを最大 200ms 排水してから同期へ切り替え、worker が停止・suspend 中なら
-予約を保持したまま後続の同期書き出しが同じ worker のキュー末尾へ同期レコードを積んで順序を
-保つ(worker 不在時は直接同期出力)。同期モードの `flush` は旧 async キューが残っていれば
-live worker を排水し、関連する保留が無くなったときだけ True を返す。shutdown は `shutdown_complete`
+`log_dropped`(warn、`count`)として出力する。`emit_async` は予約前後・送信前に現在の
+`[log].async` を再確認し、async→sync 切替後は予約を解放して同期出力へ倒す。logger が未登録・
+死亡中の間は同期出力へフォールバックする。logger のクラッシュ時は旧メールボックス内のレコードが
+失われ、新 worker 起動時にキュー/ドロップカウンタがリセットされる。`async = true`→`false` の hot reload / configure
+では旧 async キューを最大 200ms 排水(Flush barrier と `queue_count()==0` のポーリング)してから
+同期へ切り替え、worker が停止・suspend 中で 200ms 内に排水できない場合は、後続の同期書き出しが
+同じ worker のキュー末尾へ同期レコードを積んで順序を保つ(worker 不在時は直接同期出力)。同期モードの
+書き出しも旧予約が残る場合は最大 200ms 待ち、`flush` は worker を排水したうえで timeout まで
+`queue_count()==0` をポーリングし、保留が無くなったときだけ True を返す。shutdown は `shutdown_complete`
 の後、残り猶予の範囲(`min(remaining_ms, 2000)`)で flush する。`[log]` は hot reload
 可能で、部分ローダー(`load_replay` / `load_retention` / `load_storage_path`)は解釈しない。
 詳細は [observability.md](./observability.md)。
@@ -361,7 +363,7 @@ password_env = "MQTT_PASSWORD"
 | `broker` | `mqtt://host:port` または `mqtts://host:port`。port 省略時はそれぞれ 1883 / 8883。ホスト必須。path(`/` のみは許容)・query・fragment、URL 内の credentials (`user:pass@`) は不可 |
 | `topic` | 購読 topic filter。wildcard は `+`(1 level 全体)と `#`(最終 level かつ level 全体)を許可。空・control/whitespace・混在 wildcard (`foo+` / `foo#`)・最終以外の `#` は不可。最大 65535 bytes |
 | `qos` | 任意。`0`(既定)または `1`。`2` は明示的に設定エラー、その他も不可 |
-| `client_id` | 任意。空・空白/制御文字・65535 bytes 超は不可。未指定時は接続ごとに一意な `vectum-src-*` を生成する。明示値は同一 broker 上の他 MQTT source / destination と重複不可(大文字小文字区別、未指定同士は複数可)。clean session で接続する |
+| `client_id` | 任意。空・空白/制御文字・65535 bytes 超は不可。未指定時は接続ごとに一意な `vectum-src-*` を生成する。明示値は正規化した同一 broker(scheme/host を小文字化、既定 port は mqtt 1883 / mqtts 8883 を補完、許容される末尾 `/` を無視、`mqtt` と `mqtts` は区別)上の他 MQTT source / destination と重複不可(client_id は大文字小文字区別、未指定同士は複数可)。clean session で接続する |
 | `keepalive` | 任意。秒 (1〜65535、既定 60)。待機時に PINGREQ を送り、PINGRESP が返らなければ再接続する |
 | `type_from_json` / `type_fixed` | どちらか必須(空・空白のみ不可)。`type_from_json` は有効な dotted path。HTTP の `type_from_header` は MQTT source では不可 |
 | `username` + `password` / `password_env` | 任意の User/Password 認証。username と password は両方必須。inline と env は併設不可、空・空白のみ不可、`*_env` の変数欠落はエラー。値はログ・エラーに出さない |
@@ -394,7 +396,7 @@ password_env = "MQTT_PASSWORD"
 | `topic` | publish 先。**concrete topic のみ**(`+` / `#` 禁止)。空・control/whitespace・混在 wildcard は不可。最大 65535 bytes |
 | `qos` | 任意。`0`(既定)または `1`。`2` は設定エラー |
 | `retain` | 任意 bool(既定 `false`)。PUBLISH の retain フラグへ反映。retained message の保存・配信は Broker の挙動に従う |
-| `client_id` | 任意。未指定時は永続 session ごとに 1 回一意な `vectum-dst-*` を生成し、再接続でも維持する。明示値は同一 broker 上の他 MQTT source / destination と重複不可(大文字小文字区別、未指定同士は複数可)。clean session(#107) |
+| `client_id` | 任意。未指定時は永続 session ごとに 1 回一意な `vectum-dst-*` を生成し、再接続でも維持する。明示値は正規化した同一 broker(scheme/host を小文字化、既定 port は mqtt 1883 / mqtts 8883 を補完、許容される末尾 `/` を無視、`mqtt` と `mqtts` は区別)上の他 MQTT source / destination と重複不可(client_id は大文字小文字区別、未指定同士は複数可)。clean session(#107) |
 | `keepalive` | 任意。秒 (1〜65535、既定 60)。CONNECT と keepalive PINGREQ に使う |
 | `timeout_ms` | 任意。各 publish の deadline(PUBACK(QoS 1) / PINGRESP(QoS 0) 確認まで)。未指定は `[delivery].timeout_ms` |
 | credentials | Source と同じ `username` + `password` / `password_env` 規則 |
@@ -452,7 +454,7 @@ auth_bearer_env = "NOTIFY_API_TOKEN"
 - MQTT `broker` が `mqtt://` / `mqtts://` で、ホスト・port が有効、URL 内に credentials や path/query/fragment がないこと
 - NATS / MQTT の FFI も同じ broker URL 規則で解析し、直接呼び出した場合も credentials・query・fragment・`/` 以外の path を拒否する(末尾 `/` は許容)
 - MQTT source の `topic` が wildcard 規則(`+` は level 全体、`#` は最終 level かつ level 全体)を満たし、MQTT destination の `topic` が concrete であること
-- MQTT `qos` が `0` または `1` であること(QoS 2 は明示的にエラー)、`keepalive` が 1〜65535、`client_id` が非空・空白/制御文字なし・65535 bytes 以下であること。明示された `client_id` は同一 broker 上ですべての MQTT source / destination 間で一意であること(大文字小文字区別、未指定の自動生成は複数可)
+- MQTT `qos` が `0` または `1` であること(QoS 2 は明示的にエラー)、`keepalive` が 1〜65535、`client_id` が非空・空白/制御文字なし・65535 bytes 以下であること。明示された `client_id` は正規化した同一 broker(scheme/host 小文字化、既定 port mqtt 1883 / mqtts 8883 補完、許容される末尾 `/` 無視、`mqtt`/`mqtts` は区別)上の全 MQTT source / destination 間で一意であること(client_id は大文字小文字区別、未指定の自動生成は複数可)
 - MQTT source の `type_from_json` / `type_fixed` のいずれかが設定され(空・空白のみ不可、`type_from_json` は有効な dotted path)、`retain` は destination 専用のため source では設定エラーであること
 - Adapter とフィールドの組み合わせが正しいこと(HTTP / NATS / MQTT 専用フィールドの混在禁止、`type` は `http` / `nats` / `mqtt`)
 - NATS / MQTT credentials の併設・欠落・空値がなく、`*_env` が指す環境変数が存在すること(値はエラー・ログに出さない)

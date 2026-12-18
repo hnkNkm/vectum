@@ -98,9 +98,10 @@ Bearer は使えない(設定エラー)。NATS Destination にも HMAC / Bearer 
 NATS Source の受信 payload 上限は `[server].max_body_bytes` と server の `max_payload`
 の小さい方。超過メッセージは payload を読み捨てて拒否し(`413`)、接続は維持する。
 NATS 接続プロセスは server の `max_payload` と `max_body_bytes` を超える `MSG` を
-バッファせず破棄する。プロトコルの control line は 1 MiB (`MAX_LINE_BYTES`) を上限とし、
+バッファせず破棄する。プロトコルの control line は 1 MiB (`MAX_LINE_BYTES`、CRLF を除く)を上限とし、
 CRLF がバッファ済みでも分割でも超過行は `protocol: control line too long` として拒否する
-(Source / one-shot publish / Destination session の全パーサ)。NATS Destination の永続
+(Source / one-shot publish / Destination session の全パーサ)。ちょうど MAX の行は `\r` と `\n` が
+別到着し `\r` が MAX+1 byte 目で一時待機していても受理する。NATS Destination の永続
 session では handshake の認証失敗が `failed_permanent` 状態になり、設定/key の変更または
 session 再作成まで新規 request を permanent として拒否するが、接続確立後の subject-scoped
 publish permission `-ERR` は最古の未確認 publish だけを permanent 失敗にし、session/socket は
@@ -136,9 +137,9 @@ at-least-once。MQTT Destination の永続 session では CONNACK 4/5(認証・�
 
 ## Payload 上限
 
-既定は 1 MiB。`Transfer-Encoding` に `chunked` を含むリクエストは body 読み取り前に `413 payload size exceeded` で拒否する。
-それ以外の `POST` は単一の `Content-Length` が必須(ヘッダ名は大小文字非区別)。trim 後の値が 10 進数字のみで 0 より大きく `[server].max_body_bytes` 以下であることを検証し、欠落は `411 length required`、空・非数値・負数・0・複数ヘッダ・カンマ区切り複数値・宣言長超過の事前バッファは `400 invalid content-length`、上限超過は `413 payload size exceeded` にする。
-ボディは Mist の Connection body と内部バッファを使う bounded exact reader で宣言長ちょうどだけを読む(Stream body は selector でチャンク受信ごとに 15 秒の読み取りタイムアウト付き)。Mist 6 の `read_body` は `Content-Length` 無しを 0 とみなし chunked を無制限に読むうえ、宣言長が実バッファより短いと負の remaining で 500 になるため、その経路を通らず上限チェックの迂回・メモリ枯渇・500 を防ぐ。切り詰め・読み取りエラー・不正 UTF-8 は `400 invalid json`。`[server].max_body_bytes` で上限を変更できる。
+既定は 1 MiB。`Transfer-Encoding` ヘッダが 1 つでもあるリクエストは body 読み取り前に拒否し、値に `chunked` を含む場合は `413 payload size exceeded`、含まない場合は `400 invalid transfer-encoding` にする。
+それ以外の `POST` は `Content-Length` が必須(ヘッダ名は大小文字非区別)。trim 後の値が 10 進数字のみで 0 より大きく `[server].max_body_bytes` 以下であることを検証し、欠落は `411 length required`、空・非数値・負数・0・カンマ区切り複数値・宣言長超過の事前バッファは `400 invalid content-length`、上限超過は `413 payload size exceeded` にする。Mist 6.0.3 は同名ヘッダを Dict に last-wins で畳み込んでから ingress に渡すため、重複 `Content-Length` は最後の値だけが検証される(同じ値の重複や、最後の値が検証と body 長に一致する衝突重複は受理され得る既知の残差)。任意の `Transfer-Encoding` 拒否により重複 TE による chunked 隠蔽は防ぐ。
+ボディは Mist の Connection body と内部バッファを使う bounded exact reader で宣言長ちょうどだけを読む(Stream body は selector でチャンク受信ごとに 15 秒の読み取りタイムアウト付き)。Mist 6 の `read_body` は `Content-Length` 無しを 0 とみなし chunked を無制限に読むうえ、宣言長が実バッファより短いと負の remaining で 500 になるため、その経路を通らず上限チェックの迂回・メモリ枯渇・500 を防ぐ。切り詰め・読み取りエラー・不正 UTF-8 は `400 invalid json`。フレーミング段階のエラー応答(411 / 400 invalid content-length / 400 invalid transfer-encoding / 413 / 400 invalid json)は `connection: close` を付けて接続を閉じ、未読 body や遅延・pipelined な次リクエストを処理しない。`[server].max_body_bytes` で上限を変更できる。
 
 ## 認証モデル
 

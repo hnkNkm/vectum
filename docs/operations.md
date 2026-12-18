@@ -39,10 +39,11 @@ Ingress の TLS は reverse proxy に委譲する。
 
 起動中の状態を変えずに SQLite の状態を確認できる CLI が `vectum status` /
 `events list|show` / `deliveries list|show`(いずれも読み取り専用、#31)。
-SQLite を `mode=ro` で開き migrate を実行しないため、停止後の DB では
-DB/ディレクトリに書き込み権限がなくても参照できる (#82)。
-HMAC secret は不要で、`[storage] path` さえ読めれば動く。詳細と WAL の
-注意点は [docs/cli.md](./cli.md)。
+SQLite を読み取り専用接続で開き migrate を実行しないため、checkpoint 済みで非空の WAL /
+journal が無い停止後の DB では DB/ディレクトリに書き込み権限がなくても参照できる (#82)。
+checkpoint 済み DB は `mode=ro&immutable=1` で sidecar を作らず、活動中 WAL がある場合は
+`mode=ro` で最新内容を読み SHM を必要に応じ利用・作成する。HMAC secret は不要で、`[storage] path`
+さえ読めれば動く。詳細と WAL の注意点は [docs/cli.md](./cli.md)。
 
 ```bash
 # 滞留の有無と status 別件数
@@ -64,7 +65,7 @@ vectum deliveries show <delivery-id> --config router.toml
 
 `events show` は Event の欠損(`no event with id <id>`)、保存 payload/metadata の JSON 破損(`failed to load event <id>: corrupt event: <detail>`)、storage 障害(`failed to load event <id>: ...`)を区別して終了コード 1 で終わる。corrupt detail は固定の非漏洩文言(`event payload is not valid JSON` / `event metadata is not a JSON object of strings`)。dispatcher も欠損/破損/障害を型で区別し、破損・障害は成功扱いせず通常の retry/dead-letter ポリシーに従う(`delivery_failed` ログの error は `corrupt event: ...` / `event unavailable: ...`)(#98)。
 
-`prune --dry-run` も同じ読み取り専用ストア(`storage.start_readonly`)を使い、migrate・WAL 設定・新規 DB 作成を行わない。DB ファイルが無ければファイルを作らず読み取り専用オープン失敗で終了し、旧スキーマ DB では列を変更せず、読み取り専用 DB/ディレクトリでも動作する。live prune は従来どおり migrate 済みの書き込み可能なストアを使う。
+`prune --dry-run` も同じ読み取り専用ストア(`storage.start_readonly`)を使い、migrate・WAL 設定・新規 DB 作成を行わない。checkpoint 済み DB は `mode=ro&immutable=1` で開いて sidecar を作成せず DB/ディレクトリのファイル状態を変えない。活動中 WAL/journal がある場合は `mode=ro` で最新の commit 済み内容を読み、必要に応じ既存の `-wal` / `-shm` を利用する(SHM 作成が必要な書き込み不可ディレクトリでは失敗し得る)。DB ファイルが無ければファイルを作らず読み取り専用オープン失敗で終了し、旧スキーマ DB でも列を変更しない。checkpoint 済みなら読み取り専用 DB/ディレクトリでも動作する。live prune は従来どおり migrate 済みの書き込み可能なストアを使う。
 
 ## Basic Replay (#32)
 
@@ -157,7 +158,7 @@ retention 未設定でも 0 件 JSON を出す。エラー時は stderr + exit 1
 
 サーバー稼働中でも WAL モードで並行実行できる(busy timeout 内に待機)。
 
-`--dry-run` は読み取り専用接続(`mode=ro`)のストアで `BEGIN DEFERRED` の読み取りトランザクションを実行し、`SELECT COUNT(*)` のみを行う(成功時は commit、エラー時のみ rollback)。migrate・`journal_mode` 設定・新規 DB 作成・DELETE・write lock のいずれも行わない(#101)。DB ファイルが無ければ読み取り専用オープン失敗でエラー終了し、DB / WAL / SHM / journal を作成しない。旧スキーマ DB でも列を変更せず、読み取り専用 DB/ディレクトリでも動作する。別接続が `BEGIN IMMEDIATE` を保持中でも `busy_timeout` 内で待機して成功する(取得できなければ BUSY)。件数は READ スナップショット時点のコミット済み状態に基づき、protected status や `events_days = 0` の扱いを含め live prune と同じ判定になるが、並行書き込み中は実行時点が異なるため結果がずれ得る。
+`--dry-run` は読み取り専用ストア(`storage.start_readonly`、checkpoint 済み DB は `mode=ro&immutable=1` で sidecar を作らず、活動中 WAL/journal は `mode=ro` で最新の commit 済み内容を読む)で `BEGIN DEFERRED` の読み取りトランザクションを実行し、`SELECT COUNT(*)` のみを行う(成功時は commit、エラー時のみ rollback)。migrate・`journal_mode` 設定・新規 DB 作成・DELETE・write lock のいずれも行わない(#101)。DB ファイルが無ければ読み取り専用オープン失敗でエラー終了し、DB / WAL / SHM / journal を作成しない。旧スキーマ DB でも列を変更せず、checkpoint 済みなら読み取り専用 DB/ディレクトリでも動作する(活動中 WAL で SHM 作成が必要な書き込み不可ディレクトリでは失敗し得る)。別接続が `BEGIN IMMEDIATE` を保持中でも `busy_timeout` 内で待機して成功する(取得できなければ BUSY)。件数は READ スナップショット時点のコミット済み状態に基づき、protected status や `events_days = 0` の扱いを含め live prune と同じ判定になるが、並行書き込み中は実行時点が異なるため結果がずれ得る。
 
 ```toml
 [retention]
@@ -231,15 +232,21 @@ queue_limit = 1024  # 1..65536(既定 1024)
 - `async = true` では supervised logger worker(常時起動、RootSupervisor の最初の子)へ送る。
   キューは atomics で `queue_limit` まで予約し、満杯時はブロックせず drop-new として
   ドロップ数を加算する。次のレコードまたは flush 時に `log_dropped`(warn、`count`)を
-  1 行出力する。
+  1 行出力する。`emit_async` は worker 確認・予約前後・送信前に async 設定を再確認し、
+  async→sync 切替後は予約を解放して同期出力へ倒す。満杯時の drop も再確認し、非同期の
+  ままなら記録し、同期へ切り替わっていれば同期出力する。
 - logger が未登録または死亡中の間(再起動ギャップ)は呼び出し側が同期出力へ
   フォールバックする。logger のクラッシュ時は旧メールボックス内のバッファ済みレコードが
   失われ、新 worker 起動時にキュー/ドロップカウンタがリセットされる。
-- `async = true`→`false` の hot reload では旧 async キューを最大 200ms 排水してから
-  同期へ切り替える。worker が停止・suspend 中なら予約を保持したまま後続の同期書き出しを
-  同じ worker のキュー末尾へ積み、順序を保つ(worker 不在時は直接同期出力)。同期モードの
-  `flush` は旧 async キューが残っていれば live worker を排水し、関連する保留が無くなった
-  ときだけ True を返す。
+- `async = true`→`false` の hot reload / configure では旧 async キューを最大 200ms 排水
+  (Flush barrier と `queue_count()==0` のポーリング)してから同期へ切り替える。worker が
+  停止・suspend 中で 200ms 内に排水できない場合、後続の同期書き出しは旧予約を含む queue が
+  空になるのを最大 200ms 待ち、空なら直接出力、残っていれば live worker の同じキュー末尾へ
+  同期レコードを積んで順序を保つ(worker 不在時は直接同期出力)。同期モードの `flush` は
+  live worker を排水して timeout まで `queue_count()==0` をポーリングし、保留が無くなった
+  ときだけ True を返す。producer が最終 async 確認後 `process.send(Record)` 前に 200ms 超
+  停止する場合は、旧予約が残る間 `flush` は False を返し、上限時間を超えて進んだ同期書き出しと
+  後から届く旧レコードの順序が逆転し得る既知の残存制約がある。
 - shutdown は drain 後に `shutdown_complete` を記録し、残り猶予の範囲
   (`min(remaining_ms, 2000)`)で非同期ログを flush してから halt する。
 - SIGHUP hot reload で `[log]` を変更できる。成功時は config publish 後に適用してから
@@ -293,9 +300,10 @@ docker kill --signal=HUP <container>
   subject/pid を persistent_term に登録する。異常終了や kill 時は Supervisor が
   再起動して登録を更新するため、SIGHUP による reload を継続できる。
 - SIGHUP 経路は `request_reload_live` で生存確認し、`ReloadWithAck(reply)` を送って
-  monitor 付きで最大 1000ms ack を待つ。生存確認後に reloader が ack 前に落ちた場合は
-  50ms 待って現在登録されている reloader へ 1 回だけ再試行する。reloader が未起動・
-  停止中(起動直後や再起動中)・死亡・ack タイムアウト、または再試行失敗の場合は
+  monitor 付きで最大 1000ms ack を待つ。reloader が未起動・停止中(起動直後や再起動中)・
+  死亡済み(登録が終了済み reloader を指す場合を含む)、または生存確認後に ack 前に落ちた場合は
+  50ms 待って現在登録されている reloader へ 1 回だけ再試行する。ack 待ちタイムアウトは
+  再試行せず直ちに失敗し、再試行も含め ack を得られない場合は
   `config_reload_failed`(`reason = "reloader_unavailable"`) を出し、旧設定を
   維持してプロセスは継続する(クラッシュしない)。失敗した reload 要求は
   `config_reload_failures_total` に 1 回ずつ計上する(Metrics actor が無い場合は
@@ -363,9 +371,11 @@ LB や orchestrator は `/ready` を drain・再起動判定に使い、`/health
   永続化する(#109)。Stop / ManagerDown / shutdown 時は未 flush の pending を永続化せず
   破棄し、shutdown 時は `nats_message_dropped` を記録する。NATS には ACK/再配信がないため、
   停止時に最大 2 ms 分の pending が失われ得る
-- プロトコルの control line は 1 MiB(`MAX_LINE_BYTES`)以下。CRLF がバッファ済みでも
-  超過行は `protocol: control line too long` で切断・再接続し、one-shot publish は
-  retryable、Destination session の該当 publish は retryable 失敗になる
+- プロトコルの control line は 1 MiB(`MAX_LINE_BYTES`、CRLF を除く)以下。CRLF が
+  バッファ済みでも分割到着でも同じ上限を適用し、ちょうど MAX の行は `\r`/`\n` が別到着して
+  `\r` が MAX+1 byte 目で待機していても受理する。超過行は `protocol: control line too long` で
+  切断・再接続し、one-shot publish は retryable、Destination session の該当 publish は
+  retryable 失敗になる
 - broker 障害や NATS worker の kill は HTTP Ingress / Dispatcher / Storage を止めない。
   NatsManager が worker を再起動し、`/health`・`/ready`・`/metrics` と HTTP POST は
   通常どおり応答する。NATS 接続状態は `/ready` には含めない(readiness は受付・DB のみ)

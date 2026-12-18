@@ -67,7 +67,7 @@ SQLite は WAL モードかつ `synchronous = full` で運用する。各コミ�
 
 Storage actor の初期化タイムアウトは 10 秒(大きな旧 DB の migrate / 索引作成向け)、呼び出しタイムアウトも 10 秒(`busy_timeout=5000ms` + 余裕)とする。書き込み・読み取り専用の両接続で `pragma busy_timeout = 5000` を設定する(#101)。
 
-Read-only 運用 CLI (`status` / `events show|list` / `deliveries show|list`) は SQLite を URI の `mode=ro` で開き、migrate せず SELECT のみ行う。`prune --dry-run` も同じ読み取り専用ストア (`storage.start_readonly`) を使い、migrate・WAL 設定・新規 DB 作成を行わない(DB が無ければ読み取り専用オープン失敗でエラー終了し、DB / WAL / SHM / journal を作成しない)。接続時にも `pragma busy_timeout = 5000` を設定し、一覧クエリは上記の索引付き動的 SQL を使う(#101)。これらの SELECT は `deliveries.payload` 列と `events.envelope` 列、`claim_deadline_ms` 列を参照しない(prune dry-run は削除対象判定に既存列のみを使う)ため、旧スキーマの DB でも列を追加せず参照できる。表示される Event は元 Event(変換前)、Delivery の列構成も従来どおり。live prune は migrate 済みの書き込み可能なストアを使う。
+Read-only 運用 CLI (`status` / `events show|list` / `deliveries show|list`) は読み取り専用接続 (`storage.start_readonly` / `connect_readonly`) で開き、migrate せず SELECT のみ行う。checkpoint 済みで非空の `-wal` / `-shm` / `-journal` が無い DB は `mode=ro&immutable=1` を使い sidecar を作成せず DB / ディレクトリを変更しない。非空の `-wal` がある(未 checkpoint の commit 済み内容がある)か非空の `-shm` / `-journal` がある場合は `mode=ro` で開き最新内容を読み、必要に応じ `-shm` を利用・作成する(読み取り専用ディレクトリで `mode=ro` が失敗した場合は非空 `-wal` / `-journal` が無ければ `immutable=1` にフォールバック)。`prune --dry-run` も同じ読み取り専用ストア (`storage.start_readonly`) を使い、migrate・WAL 設定・新規 DB 作成を行わない(DB が無ければ読み取り専用オープン失敗でエラー終了し、DB / WAL / SHM / journal を作成しない)。接続時にも `pragma busy_timeout = 5000` を設定し、一覧クエリは上記の索引付き動的 SQL を使う(#101)。これらの SELECT は `deliveries.payload` 列と `events.envelope` 列、`claim_deadline_ms` 列を参照しない(prune dry-run は削除対象判定に既存列のみを使う)ため、旧スキーマの DB でも列を追加せず参照できる。表示される Event は元 Event(変換前)、Delivery の列構成も従来どおり。live prune は migrate 済みの書き込み可能なストアを使う。
 
 Basic Replay(#32) も Event 受理と同じトランザクション境界を使う。`vectum events replay` は新しい Event(および `events.envelope` snapshot)と現行ルートで選択された pending Delivery を 1 トランザクションで挿入し、元 Event / Delivery には触れない。Event metadata は `replayed_from` を含む JSON として保存される。#35 の transform も現行ルートで再評価し、新しい Delivery の `payload` に変換後 Envelope JSON を保存する。変換失敗・destination 衝突時は書き込み前にエラー終了する。write コマンドなので migrate 済みの書き込み可能な接続を使う(`mode=ro` 接続では実行できない)。
 
@@ -99,9 +99,9 @@ CLI 出力は従来どおり。途中で storage エラーが発生した場合�
 コミット済みのまま残り、exit 1 とともに
 `failed to prune (partially deleted X deliveries and Y events): ...` を表示する
 (X は成功・dead_letter Delivery の合計、Y は Event。冪等なので再実行で残りを削除できる)。
-`--dry-run` は読み取り専用接続(`mode=ro`)のストアで `BEGIN DEFERRED` の読み取りトランザクションにより
+`--dry-run` は読み取り専用ストア(`storage.start_readonly`、上記の checkpointed は `immutable=1` / 活動 WAL 等は `mode=ro`)で `BEGIN DEFERRED` の読み取りトランザクションにより
 `SELECT COUNT(*)` のみを実行し(成功時は commit、エラー時のみ rollback)、migrate・WAL 設定・新規 DB 作成・DELETE・write lock のいずれも
-行わない(#101)。DB が無ければファイルを作らずエラー終了する。protected status と
+行わない(#101)。checkpoint 済み DB では sidecar を作らず、DB が無ければファイルを作らずエラー終了する。protected status と
 `events_days=0` の意味を含め live prune と同じ件数を返すが、読み取りスナップショット
 時点の状態に基づくため並行書き込み中は live 実行時とずれ得る。
 自動 prune は dispatcher が起動後の最初の tick で 1 回実行し、以降 1 時間に

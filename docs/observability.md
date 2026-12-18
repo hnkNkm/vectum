@@ -24,11 +24,22 @@
 - logger が未登録・死亡中の間(再起動ギャップ)は呼び出し側が同期出力へフォールバックする
 - logger のクラッシュ時は旧メールボックス内のバッファ済みレコードが失われ、新 worker
   起動時にキュー/ドロップカウンタはリセットされる
-- `async = true`→`false` の hot reload では旧 async キューを最大 200ms 排水してから
-  同期へ切り替える。worker が停止・suspend 中なら予約を保持したまま後続の同期書き出しを
-  同じ worker のキュー末尾へ積み、順序を保つ(worker 不在時は直接同期出力)。同期モードの
-  `flush` は旧 async キューが残っていれば live worker を排水し、関連する保留が無くなった
-  ときだけ True を返す
+- `emit_async` は worker 確認・スロット予約の前後と送信前に現在の `[log].async` を再確認し、
+  async→sync 切替後は予約を解放して同期出力へ倒す。満杯時の drop も再確認し、非同期のままなら
+  `record_drop`、同期へ切り替わっていれば同期出力する
+- `async = true`→`false` の configure / hot reload は旧 async キューを最大 200ms 排水する
+  (Flush barrier の後も `queue_count()==0` をタイムアウトまでポーリング)。worker が停止・
+  suspend 中で 200ms 内に排水できない場合、後続の同期書き出しは旧予約を含む queue が空になるのを
+  最大 200ms 待ち、空なら直接出力、残っていれば live worker の同じキュー末尾へ同期レコードを
+  積んで順序を保つ(worker 不在時は直接同期出力)
+- 同期モードの書き出しの drain も最大 200ms で、200ms を超えて予約だけが残る場合は live worker の
+  同じ queue に積んで直列化する(worker 不在時は直接出力)。同期モードの `flush` は live worker を
+  Flush barrier で排水したうえで timeout まで `queue_count()==0` をポーリングし、保留が無くなった
+  ときだけ True を返す(タイムアウト・worker 死亡時は未出力ドロップ集計を処理して False)
+- 残存制約: producer が最終 async 確認後 `try_reserve` して `process.send(Record)` 前に 200ms を
+  超えて停止した場合、旧予約が残ったまま configure/同期書き出しが上限時間で進み、後から届く
+  旧レコードが後続の同期レコードの後になる順序逆転があり得る(`flush` は予約が残る間 False を
+  返し、予約解消後の後続 flush で書き出される)
 - `[log]` は hot reload 可能。成功時は publish 後に適用してから `config_reloaded` を記録し、
   失敗・immutable 拒否時は旧設定を維持する
 - shutdown は drain 後に `shutdown_complete` を記録し、残り猶予の範囲
@@ -64,7 +75,7 @@
 - `destination_session_restarting` — session の capped backoff 再起動待ち(`protocol`, `broker`, `key`, `failures`, `delay_ms`)
 - `destination_session_start_failed` — session 起動失敗(`protocol`, `broker`, `key`, `reason`)。`key` は SHA-256 の不透明ハッシュで credentials を含まない(#107)
 - `config_reloaded` — 設定 hot reload 成功(`config`: 設定パス、`sources` / `destinations` / `routes` / `warnings` 件数)。secret 値は含まない(#40)
-- `config_reload_failed` — 設定 hot reload 失敗(`config`: 設定パス、`reason`: `invalid_config` / `immutable_change`、`error`)。旧設定を維持し、secret 値は含まない(#40)。supervised reloader が未登録・死亡中(初回確認時)、ack 待ち(最大 1000ms)タイムアウト、または生存確認後に ack 前に落ちて 50ms 後の 1 回再試行でも ack を得られない場合は `config` を含まず `reason = "reloader_unavailable"` / `error` で記録する(#102)。失敗要求ごとに `config_reload_failures_total` を +1 する(Metrics actor が無い場合は no-op)#111
+- `config_reload_failed` — 設定 hot reload 失敗(`config`: 設定パス、`reason`: `invalid_config` / `immutable_change`、`error`)。旧設定を維持し、secret 値は含まない(#40)。supervised reloader が未登録・死亡中、または生存確認後に ack 前に落ちた場合は 50ms 後に 1 回再試行し、再試行でも ack を得られない場合(および ack 待ち最大 1000ms タイムアウトの場合)は `config` を含まず `reason = "reloader_unavailable"` / `error` で記録する(#102)。失敗要求ごとに `config_reload_failures_total` を +1 する(Metrics actor が無い場合は no-op)#111
 - `nats_worker_started` / `nats_worker_stopped` — NatsManager による source worker の起動(`source`, `broker`)・停止(`source`, `reason`)
 - `nats_worker_exited` / `nats_worker_restarting` — source worker の異常終了検知(`source`)と backoff 再起動(`source`, `failures`, `delay_ms`)
 - `nats_connecting` — source worker が FFI 接続プロセスを起動(`source`, `broker`)
@@ -117,7 +128,7 @@
 - `retention_prune_failures_total` は `PruneInterrupted`(shutdown によるバッチ境界中断)や `PruneSkipped` では増えない。`PruneSkipped` は既存 worker が生きているため gauge も変更しない。
 - 任意項目の `active_background_tasks` gauge は追加していない(shutdown drain 用の `active_tasks` は内部カウンタとログのみ)。
 - 仕様ドラフトの候補名は `delivery_latency_seconds` ヒストグラムと `events_accepted_total` だった。`delivery_latency_seconds` ヒストグラムを実装し(#42)、ミリ秒の sum/count は後方互換のため残している。
-- #106–#110 の prune バッチ化・宛先別 reaper・永続 destination session・Event Envelope snapshot・accept/source batching・`[log]` 設定/非同期ログでは専用の新規メトリクスを追加しておらず、#111 で上記の背景失敗カウンタと prune in-flight gauge を追加した。監査修正(HTTP framing、設定検証、prune dry-run の読み取り専用化、TSV エスケープ、reload ack、Storage RPC 期限、claim 期限、prune メトリクス保持、NATS/MQTT/log/TLS 修正)でも新規メトリクス名は追加していない。
+- #106–#110 の prune バッチ化・宛先別 reaper・永続 destination session・Event Envelope snapshot・accept/source batching・`[log]` 設定/非同期ログでは専用の新規メトリクスを追加しておらず、#111 で上記の背景失敗カウンタと prune in-flight gauge を追加した。監査修正(HTTP framing、設定検証、prune dry-run の読み取り専用化、TSV エスケープ、reload ack、Storage RPC 期限、claim 期限、prune メトリクス保持、NATS/MQTT/log/TLS 修正)とフォローアップ修正でも新規メトリクス名は追加していない。
 
 p95 は `histogram_quantile` で出せる:
 
