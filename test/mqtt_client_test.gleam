@@ -4,6 +4,7 @@ import gleam/list
 import gleam/string
 import vectum/mqtt_ffi
 import vectum/publish_error
+import vectum/source_error
 
 @external(erlang, "mqtt_ffi", "start")
 fn server_start() -> Int
@@ -863,7 +864,7 @@ pub fn ffi_rejects_broker_urls_config_rejects_test() {
         1024,
         process.self(),
       )
-      == Error("invalid broker url")
+      == Error(source_error.InvalidBrokerUrl)
   })
 
   assert mqtt_ffi.publish(
@@ -905,6 +906,30 @@ pub fn ffi_rejects_broker_urls_config_rejects_test() {
       100,
     )
     == Error(publish_error.Retryable("unsupported broker scheme"))
+  assert mqtt_ffi.source_start(
+      "mqtt://127.0.0.1:0",
+      "",
+      "",
+      "",
+      "sensors/#",
+      0,
+      30,
+      1024,
+      process.self(),
+    )
+    == Error(source_error.InvalidBrokerPort)
+  assert mqtt_ffi.source_start(
+      "ftp://127.0.0.1:1883",
+      "",
+      "",
+      "",
+      "sensors/#",
+      0,
+      30,
+      1024,
+      process.self(),
+    )
+    == Error(source_error.UnsupportedBrokerScheme)
 
   // A single trailing slash is accepted (config allows path "" or "/").
   let port = server_start()

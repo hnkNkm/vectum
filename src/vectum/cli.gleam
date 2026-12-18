@@ -33,7 +33,7 @@ pub type Command {
   )
   DeliveriesShow(config: String, id: String)
   // #30: retention prune
-  Prune(config: String, dry_run: Bool)
+  Prune(config: String, dry_run: Bool, json: Bool, progress: Bool)
   Help
   Usage(String)
 }
@@ -48,6 +48,8 @@ type Flags {
     status_raw: Option(String),
     limit_raw: Option(String),
     dry_run: Bool,
+    json: Bool,
+    progress: Bool,
   )
 }
 
@@ -59,6 +61,8 @@ fn empty_flags() -> Flags {
     status_raw: None,
     limit_raw: None,
     dry_run: False,
+    json: False,
+    progress: False,
   )
 }
 
@@ -139,7 +143,16 @@ fn parse_command(
     ["deliveries", "show", id] ->
       check_flags(flags, [], DeliveriesShow(config, id))
     ["prune"] ->
-      check_flags(flags, ["--dry-run"], Prune(config:, dry_run: flags.dry_run))
+      check_flags(
+        flags,
+        ["--dry-run", "--json", "--progress"],
+        Prune(
+          config:,
+          dry_run: flags.dry_run,
+          json: flags.json,
+          progress: flags.progress,
+        ),
+      )
     ["-h"] | ["--help"] | ["help"] -> Help
     other -> Usage("unknown arguments: " <> string.join(other, " "))
   }
@@ -269,6 +282,9 @@ fn remove_flags(
       }
     ["--dry-run", ..rest] ->
       remove_flags(rest, kept, Flags(..flags, dry_run: True))
+    ["--json", ..rest] -> remove_flags(rest, kept, Flags(..flags, json: True))
+    ["--progress", ..rest] ->
+      remove_flags(rest, kept, Flags(..flags, progress: True))
     [head, ..tail] -> remove_flags(tail, [head, ..kept], flags)
   }
 }
@@ -320,6 +336,8 @@ fn check_flags(
     #("--status", present(flags.status_raw)),
     #("--limit", present(flags.limit_raw)),
     #("--dry-run", flags.dry_run),
+    #("--json", flags.json),
+    #("--progress", flags.progress),
   ]
   case list.find(used, fn(pair) { pair.1 && !list.contains(allowed, pair.0) }) {
     Ok(pair) -> Usage("unexpected flag " <> pair.0 <> " for this command")
@@ -351,13 +369,15 @@ pub fn help_text() -> String {
       "  vectum dead list [--config router.toml]",
       "  vectum dead retry <delivery-id> [--config router.toml]",
       "  vectum dead delete <delivery-id> [--config router.toml]",
-      "  vectum prune [--dry-run] [--config router.toml]",
+      "  vectum prune [--dry-run] [--json] [--progress] [--config router.toml]",
       "",
       "status / events list|show / deliveries は読み取り専用で、状態を変更しない。",
       "events replay は保存済み Event を新しい Event ID で clone し、",
       "現在の routes で再評価して新しい pending Delivery を作成する。",
       "prune は [retention] の保持日数を過ぎた succeeded / dead_letter の",
       "Delivery と孤児 Event を削除する(--dry-run は削除せず件数だけ表示)。",
+      "--json は結果を 1 行 JSON で stdout に出力し、--progress はライブ実行中に",
+      "バッチごとの累計件数を stderr へ出力する。",
       "--limit は既定 50、上限 1000。",
     ],
     "\n",
@@ -464,6 +484,35 @@ pub fn format_prune(counts: storage.PruneCounts, dry_run: Bool) -> String {
   |> string.join("\n")
 }
 
+/// prune の結果を 1 行 JSON で返す(--json)。dry-run でも同じ形。
+pub fn format_prune_json(counts: storage.PruneCounts, dry_run: Bool) -> String {
+  let storage.PruneCounts(succeeded:, dead_letter:, events:) = counts
+  let dry_run_text = case dry_run {
+    True -> "true"
+    False -> "false"
+  }
+  "{\"dry_run\":"
+  <> dry_run_text
+  <> ",\"succeeded\":"
+  <> int.to_string(succeeded)
+  <> ",\"dead_letter\":"
+  <> int.to_string(dead_letter)
+  <> ",\"events\":"
+  <> int.to_string(events)
+  <> "}"
+}
+
+/// バッチ完了ごとの累計件数(--progress、stderr 用の 1 行)。
+pub fn format_prune_progress(counts: storage.PruneCounts) -> String {
+  let storage.PruneCounts(succeeded:, dead_letter:, events:) = counts
+  "prune progress: succeeded="
+  <> int.to_string(succeeded)
+  <> " dead_letter="
+  <> int.to_string(dead_letter)
+  <> " events="
+  <> int.to_string(events)
+}
+
 pub fn format_events(events: List(event.Event)) -> String {
   case events {
     [] -> "no events"
@@ -555,7 +604,7 @@ pub fn take_config(command: Command) -> Option(String) {
   case command {
     Run(path) | Validate(path) | DeadList(path) | Status(path) -> Some(path)
     DeadRetry(path, _) | DeadDelete(path, _) -> Some(path)
-    Prune(path, _) -> Some(path)
+    Prune(path, _, _, _) -> Some(path)
     EventsList(path, _, _, _) | EventsShow(path, _) -> Some(path)
     EventsReplay(path, _) -> Some(path)
     DeliveriesList(path, _, _, _) | DeliveriesShow(path, _) -> Some(path)

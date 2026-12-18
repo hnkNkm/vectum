@@ -3,11 +3,13 @@
 //// publish は 1 回の publish 用に接続し、PING/PONG で完了を確認して切断する。
 
 import gleam/erlang/process.{type Pid}
+import gleam/result
 import vectum/config.{type NatsAuth, NatsNoAuth, NatsTokenAuth, NatsUserPassAuth}
 import vectum/publish_error.{type PublishError}
+import vectum/source_error.{type SourceError}
 
 @external(erlang, "vectum_nats_ffi", "source_start")
-pub fn source_start(
+fn source_start_external(
   broker: String,
   token: String,
   username: String,
@@ -17,6 +19,29 @@ pub fn source_start(
   max_bytes: Int,
   owner: Pid,
 ) -> Result(Pid, String)
+
+pub fn source_start(
+  broker: String,
+  token: String,
+  username: String,
+  password: String,
+  subject: String,
+  queue_group: String,
+  max_bytes: Int,
+  owner: Pid,
+) -> Result(Pid, SourceError) {
+  source_start_external(
+    broker,
+    token,
+    username,
+    password,
+    subject,
+    queue_group,
+    max_bytes,
+    owner,
+  )
+  |> result.map_error(source_error.decode)
+}
 
 @external(erlang, "vectum_nats_ffi", "source_close")
 pub fn source_close(pid: Pid) -> Nil

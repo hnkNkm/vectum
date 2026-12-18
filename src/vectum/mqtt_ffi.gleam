@@ -4,11 +4,13 @@
 //// PING/PONG 確認で完了して切断する。
 
 import gleam/erlang/process.{type Pid}
+import gleam/result
 import vectum/config.{type MqttAuth, MqttNoAuth, MqttUserPassAuth}
 import vectum/publish_error.{type PublishError}
+import vectum/source_error.{type SourceError}
 
 @external(erlang, "vectum_mqtt_ffi", "source_start")
-pub fn source_start(
+fn source_start_external(
   broker: String,
   username: String,
   password: String,
@@ -19,6 +21,31 @@ pub fn source_start(
   max_bytes: Int,
   owner: Pid,
 ) -> Result(Pid, String)
+
+pub fn source_start(
+  broker: String,
+  username: String,
+  password: String,
+  client_id: String,
+  topic: String,
+  qos: Int,
+  keepalive: Int,
+  max_bytes: Int,
+  owner: Pid,
+) -> Result(Pid, SourceError) {
+  source_start_external(
+    broker,
+    username,
+    password,
+    client_id,
+    topic,
+    qos,
+    keepalive,
+    max_bytes,
+    owner,
+  )
+  |> result.map_error(source_error.decode)
+}
 
 @external(erlang, "vectum_mqtt_ffi", "source_close")
 pub fn source_close(pid: Pid) -> Nil

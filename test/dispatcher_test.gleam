@@ -852,6 +852,15 @@ pub fn prune_worker_singleton_survives_dispatcher_restart_test() {
         dispatcher.start_supervised(cfg, fast_send)
       let reply1 = await_prune_batch_reply(store_subject, 4000)
       assert shutdown.active_tasks() == baseline + 1
+      wait_until(
+        fn() {
+          case metrics.snapshot(m) {
+            Ok(snap) -> snap.retention_prune_in_flight == 1
+            Error(_) -> False
+          }
+        },
+        2000,
+      )
       kill_actor_pid(pid1)
       wait_until(fn() { !process.is_alive(pid1) }, 2000)
 
@@ -874,12 +883,24 @@ pub fn prune_worker_singleton_survives_dispatcher_restart_test() {
       assert shutdown.active_tasks() == baseline
       wait_until(fn() { register_prune_in_child() }, 3000)
       assert register_prune_in_child() == True
+      wait_until(
+        fn() {
+          case metrics.snapshot(m) {
+            Ok(snap) -> snap.retention_prune_in_flight == 0
+            Error(_) -> False
+          }
+        },
+        2000,
+      )
       kill_actor_pid(pid2)
       Nil
     })
 
   assert string.contains(logs, "retention_pruned")
   assert !string.contains(logs, "retention_prune_failed")
+  let assert Ok(done_snap) = metrics.snapshot(m)
+  assert done_snap.retention_prune_failures == 0
+  assert done_snap.retention_prune_in_flight == 0
   kill_actor_subject(m.subject)
   restore_registry(saved_registry)
   restore_shutdown(saved_shutdown)
@@ -921,6 +942,7 @@ pub fn prune_stops_between_batches_when_shutting_down_test() {
             Ok(snap) ->
               snap.retention_deleted_deliveries == 3
               && snap.retention_deleted_events == 1
+              && snap.retention_prune_in_flight == 0
             Error(_) -> False
           }
         },
@@ -937,6 +959,10 @@ pub fn prune_stops_between_batches_when_shutting_down_test() {
   assert string.contains(logs, "\"dead_letter\":\"1\"")
   assert string.contains(logs, "\"events\":\"1\"")
   assert !string.contains(logs, "retention_pruned")
+  // shutdown による中断は失敗ではないため失敗カウンタは増えない。
+  let assert Ok(interrupted_snap) = metrics.snapshot(m)
+  assert interrupted_snap.retention_prune_failures == 0
+  assert interrupted_snap.retention_prune_in_flight == 0
   kill_actor_subject(m.subject)
   restore_registry(saved_registry)
   restore_shutdown(saved_shutdown)
@@ -961,10 +987,30 @@ pub fn prune_worker_panic_releases_task_and_logs_failure_test() {
         dispatcher.start_supervised(cfg, fast_send)
       let reply = await_prune_batch_reply(store_subject, 4000)
       assert shutdown.active_tasks() == baseline + 1
+      wait_until(
+        fn() {
+          case metrics.snapshot(m) {
+            Ok(snap) -> snap.retention_prune_in_flight == 1
+            Error(_) -> False
+          }
+        },
+        2000,
+      )
       send_raw_reply(reply, "unexpected reply")
       wait_until(fn() { shutdown.active_tasks() == baseline }, 3000)
       assert shutdown.active_tasks() == baseline
       assert await_log("prune worker panicked", 2000)
+      wait_until(
+        fn() {
+          case metrics.snapshot(m) {
+            Ok(snap) ->
+              snap.retention_prune_failures == 1
+              && snap.retention_prune_in_flight == 0
+            Error(_) -> False
+          }
+        },
+        2000,
+      )
       kill_actor_pid(pid)
       Nil
     })
@@ -972,6 +1018,9 @@ pub fn prune_worker_panic_releases_task_and_logs_failure_test() {
   assert string.contains(logs, "retention_prune_failed")
   assert string.contains(logs, "prune worker panicked")
   assert !string.contains(logs, "retention_pruned")
+  let assert Ok(panic_snap) = metrics.snapshot(m)
+  assert panic_snap.retention_prune_failures == 1
+  assert panic_snap.retention_prune_in_flight == 0
   kill_actor_subject(m.subject)
   restore_registry(saved_registry)
   restore_shutdown(saved_shutdown)
@@ -1067,4 +1116,162 @@ pub fn tick_capacity_subtracts_pending_spawns_test() {
     3000,
   )
   let assert Ok(0) = storage.call_pending_count(store)
+}
+
+/// claim tick の失敗が delivery_claim_failures_total に 1 回ずつ計上され、
+/// 既存のログも維持されることを fake store で検証する。
+pub fn dispatcher_claim_failure_increments_metric_test() {
+  let saved_registry = save_registry()
+  let saved_shutdown = save_shutdown()
+  let store_subject = process.new_subject()
+  let fake_store = storage.Store(store_subject)
+  let assert Ok(m) = metrics.start()
+  registry.put_store(fake_store)
+  registry.put_metrics(m)
+  let cfg = base(1000, [])
+
+  let logs =
+    capture_output(fn() {
+      let assert Ok(actor.Started(pid, ..)) =
+        dispatcher.start_supervised(cfg, fast_send)
+      case process.receive(store_subject, 4000) {
+        Ok(storage.ClaimDue(reply:, ..)) ->
+          process.send(
+            reply,
+            Error(sqlight.SqlightError(
+              sqlight.GenericError,
+              "injected claim failure",
+              -1,
+            )),
+          )
+        Ok(_) -> panic as "expected ClaimDue"
+        Error(_) -> panic as "timed out waiting for ClaimDue"
+      }
+      wait_until(
+        fn() {
+          case metrics.snapshot(m) {
+            Ok(snap) ->
+              snap.delivery_claim_failures >= 1
+              && snap.delivery_reap_failures == 0
+              && snap.retention_prune_failures == 0
+            Error(_) -> False
+          }
+        },
+        3000,
+      )
+      kill_actor_pid(pid)
+      wait_until(fn() { !process.is_alive(pid) }, 2000)
+      drain_store_messages(store_subject)
+      Nil
+    })
+
+  assert string.contains(logs, "delivery_claim_failed")
+  let assert Ok(snap) = metrics.snapshot(m)
+  assert snap.delivery_claim_failures == 1
+  assert snap.delivery_reap_failures == 0
+  assert snap.retention_prune_failures == 0
+  kill_actor_subject(m.subject)
+  restore_registry(saved_registry)
+  restore_shutdown(saved_shutdown)
+}
+
+/// fake store として使った自分自身の mailbox から、後続テストへ漏れないよう
+/// 残った storage メッセージを回収する。
+fn drain_store_messages(
+  store_subject: process.Subject(storage.Message),
+) -> Nil {
+  case process.receive(store_subject, 0) {
+    Ok(_) -> drain_store_messages(store_subject)
+    Error(_) -> Nil
+  }
+}
+
+/// reaper の storage 失敗が delivery_reap_failures_total に計上され、
+/// 既存の reap_failed ログも維持されることを検証する。
+pub fn reap_failure_increments_metric_and_preserves_log_test() {
+  let assert Ok(store) = storage.start(":memory:")
+  let assert Ok(store_pid) = process.subject_owner(store.subject)
+  process.unlink(store_pid)
+  process.kill(store_pid)
+  wait_until(fn() { !process.is_alive(store_pid) }, 2000)
+  let assert Ok(m) = metrics.start()
+  let cfg = base(10_000, [])
+
+  let logs =
+    capture_output(fn() {
+      dispatcher.reap_and_record(store, cfg, m, 100_000)
+      Nil
+    })
+
+  assert string.contains(logs, "reap_failed")
+  let assert Ok(snap) = metrics.snapshot(m)
+  assert snap.delivery_reap_failures == 1
+  assert snap.delivery_claim_failures == 0
+  assert snap.retention_prune_failures == 0
+  kill_actor_subject(m.subject)
+}
+
+/// prune の storage エラーは失敗カウンタを 1 回だけ増やし、in-flight gauge を
+/// 0 に戻す。60 秒後の再試行まで数 tick 経過しても二重計上しない。
+pub fn prune_storage_failure_increments_failure_metric_once_test() {
+  let saved_registry = save_registry()
+  let saved_shutdown = save_shutdown()
+  let store_subject = process.new_subject()
+  let fake_store = storage.Store(store_subject)
+  let assert Ok(m) = metrics.start()
+  registry.put_store(fake_store)
+  registry.put_metrics(m)
+  let cfg = retention_dispatch_cfg(":memory:")
+
+  let logs =
+    capture_output(fn() {
+      let assert Ok(actor.Started(pid, ..)) =
+        dispatcher.start_supervised(cfg, fast_send)
+      let reply = await_prune_batch_reply(store_subject, 4000)
+      wait_until(
+        fn() {
+          case metrics.snapshot(m) {
+            Ok(snap) -> snap.retention_prune_in_flight == 1
+            Error(_) -> False
+          }
+        },
+        2000,
+      )
+      process.send(
+        reply,
+        Error(sqlight.SqlightError(
+          sqlight.GenericError,
+          "injected prune failure",
+          -1,
+        )),
+      )
+      wait_until(
+        fn() {
+          case metrics.snapshot(m) {
+            Ok(snap) ->
+              snap.retention_prune_failures == 1
+              && snap.retention_prune_in_flight == 0
+            Error(_) -> False
+          }
+        },
+        3000,
+      )
+      process.sleep(350)
+      let assert Ok(snap) = metrics.snapshot(m)
+      assert snap.retention_prune_failures == 1
+      assert snap.retention_prune_in_flight == 0
+      kill_actor_pid(pid)
+      wait_until(fn() { !process.is_alive(pid) }, 2000)
+      drain_store_messages(store_subject)
+      Nil
+    })
+
+  assert string.contains(logs, "retention_prune_failed")
+  assert !string.contains(logs, "retention_pruned")
+  let assert Ok(snap) = metrics.snapshot(m)
+  assert snap.retention_prune_failures == 1
+  assert snap.retention_prune_in_flight == 0
+  kill_actor_subject(m.subject)
+  restore_registry(saved_registry)
+  restore_shutdown(saved_shutdown)
 }

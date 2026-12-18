@@ -1,5 +1,6 @@
 import gleam/dict
 import gleam/dynamic/decode
+import gleam/erlang/process
 import gleam/int
 import gleam/option.{None, Some}
 import gleam/string
@@ -209,29 +210,43 @@ pub fn help_text_lists_read_only_commands_test() {
 
 // --- #30: prune ---
 pub fn parse_prune_commands_test() {
-  let assert cli.Prune("router.toml", False) = cli.parse(["prune"])
-  let assert cli.Prune("router.toml", True) = cli.parse(["prune", "--dry-run"])
-  let assert cli.Prune("c.toml", True) =
+  let assert cli.Prune("router.toml", False, False, False) =
+    cli.parse(["prune"])
+  let assert cli.Prune("router.toml", True, False, False) =
+    cli.parse(["prune", "--dry-run"])
+  let assert cli.Prune("c.toml", True, False, False) =
     cli.parse(["prune", "--dry-run", "--config", "c.toml"])
-  let assert cli.Prune("c.toml", True) =
+  let assert cli.Prune("c.toml", True, False, False) =
     cli.parse(["--config=c.toml", "prune", "--dry-run"])
-  let assert cli.Prune("router.toml", False) =
+  let assert cli.Prune("router.toml", False, False, False) =
     cli.parse(["prune", "--config", "router.toml"])
+  let assert cli.Prune("router.toml", False, True, False) =
+    cli.parse(["prune", "--json"])
+  let assert cli.Prune("router.toml", False, False, True) =
+    cli.parse(["prune", "--progress"])
+  let assert cli.Prune("c.toml", True, True, True) =
+    cli.parse(["--config=c.toml", "prune", "--dry-run", "--json", "--progress"])
 }
 
 pub fn parse_rejects_flags_on_prune_test() {
-  // prune は --dry-run 以外のフラグを受け付けない
+  // prune は --dry-run / --json / --progress 以外のフラグを受け付けない
   let assert cli.Usage(_) = cli.parse(["prune", "--limit", "5"])
   let assert cli.Usage(_) = cli.parse(["prune", "--dry-run", "--source", "x"])
   let assert cli.Usage(_) = cli.parse(["prune", "extra-arg"])
-  // 他コマンドは --dry-run を受け付けない
+  // 他コマンドは prune 用フラグを受け付けない
   let assert cli.Usage(_) = cli.parse(["run", "--dry-run"])
+  let assert cli.Usage(_) = cli.parse(["run", "--json"])
+  let assert cli.Usage(_) = cli.parse(["status", "--progress"])
+  let assert cli.Usage(_) = cli.parse(["events", "list", "--json"])
+  let assert cli.Usage(_) = cli.parse(["deliveries", "list", "--progress"])
 }
 
 pub fn help_text_lists_prune_test() {
   let text = cli.help_text()
   assert string.contains(text, "vectum prune")
   assert string.contains(text, "--dry-run")
+  assert string.contains(text, "--json")
+  assert string.contains(text, "--progress")
 }
 
 pub fn format_prune_output_test() {
@@ -252,6 +267,16 @@ pub fn format_prune_output_test() {
       True,
     )
   assert string.contains(zero, "would delete 0 deliveries and 0 events")
+}
+
+pub fn format_prune_json_and_progress_test() {
+  let counts = storage.PruneCounts(succeeded: 3, dead_letter: 1, events: 2)
+  assert cli.format_prune_json(counts, False)
+    == "{\"dry_run\":false,\"succeeded\":3,\"dead_letter\":1,\"events\":2}"
+  assert cli.format_prune_json(counts, True)
+    == "{\"dry_run\":true,\"succeeded\":3,\"dead_letter\":1,\"events\":2}"
+  assert cli.format_prune_progress(counts)
+    == "prune progress: succeeded=3 dead_letter=1 events=2"
 }
 
 fn sample_event(id: String) {
@@ -496,6 +521,108 @@ events_days = 1
   remove_cli_prune_files(db_path)
 }
 
+/// `--json` は dry-run / live の結果を 1 行 JSON で stdout に出し、
+/// `--progress` はライブ実行の進捗を stderr に出すだけで stdout を汚さない。
+pub fn cli_prune_json_and_progress_flags_on_real_db_test() {
+  let config_path = "tmp/vectum-cli-prune-json-test.toml"
+  let db_path = "tmp/vectum-cli-prune-json-test.db"
+  let _ = simplifile.create_directory("tmp")
+  remove_cli_prune_files(db_path)
+  let _ = simplifile.delete(config_path)
+
+  let config_text =
+    "
+[storage]
+path = \"tmp/vectum-cli-prune-json-test.db\"
+
+[retention]
+succeeded_days = 1
+dead_letter_days = 1
+events_days = 1
+"
+  let assert Ok(_) = simplifile.write(config_path, config_text)
+
+  let now = clock.now_ms()
+  let assert Ok(conn) = storage.connect(db_path)
+  let assert Ok(_) = storage.migrate(conn)
+  seed_cli_prune_db(conn, now)
+  let assert Ok(_) = sqlight.close(conn)
+
+  let dry_json =
+    capture_output(fn() {
+      app.run_command([
+        "prune",
+        "--dry-run",
+        "--json",
+        "--progress",
+        "--config",
+        config_path,
+      ])
+      Nil
+    })
+  assert string.trim(dry_json)
+    == "{\"dry_run\":true,\"succeeded\":1,\"dead_letter\":1,\"events\":3}"
+  assert !string.contains(dry_json, "succeeded_deliveries")
+  assert !string.contains(dry_json, "prune progress")
+
+  let assert Ok(check) = sqlight.open(db_path)
+  assert scalar(check, "select count(*) from deliveries") == 5
+  assert scalar(check, "select count(*) from events") == 6
+  let assert Ok(_) = sqlight.close(check)
+
+  let live_json =
+    capture_output(fn() {
+      app.run_command([
+        "prune",
+        "--json",
+        "--progress",
+        "--config",
+        config_path,
+      ])
+      Nil
+    })
+  assert string.trim(live_json)
+    == "{\"dry_run\":false,\"succeeded\":1,\"dead_letter\":1,\"events\":3}"
+  assert !string.contains(live_json, "prune progress")
+  assert !string.contains(live_json, "succeeded_deliveries")
+
+  let assert Ok(after) = sqlight.open(db_path)
+  assert scalar(after, "select count(*) from deliveries") == 3
+  assert scalar(after, "select count(*) from events") == 3
+  let assert Ok(_) = sqlight.close(after)
+
+  let _ = simplifile.delete(config_path)
+  remove_cli_prune_files(db_path)
+}
+
+/// retention 未設定でも `--json` は 0 件の JSON オブジェクトを返す
+/// (人間向けの "no retention configured" メッセージは既定出力のみ)。
+pub fn cli_prune_json_without_retention_outputs_zero_counts_test() {
+  let config_path = "tmp/vectum-cli-prune-json-no-retention-test.toml"
+  let db_path = "tmp/vectum-cli-prune-json-no-retention-test.db"
+  let _ = simplifile.create_directory("tmp")
+  remove_cli_prune_files(db_path)
+  let _ = simplifile.delete(config_path)
+  let config_text =
+    "
+[storage]
+path = \"tmp/vectum-cli-prune-json-no-retention-test.db\"
+"
+  let assert Ok(_) = simplifile.write(config_path, config_text)
+
+  let output =
+    capture_output(fn() {
+      app.run_command(["prune", "--json", "--config", config_path])
+      Nil
+    })
+  assert string.trim(output)
+    == "{\"dry_run\":false,\"succeeded\":0,\"dead_letter\":0,\"events\":0}"
+  assert !string.contains(output, "no retention configured")
+
+  let _ = simplifile.delete(config_path)
+  remove_cli_prune_files(db_path)
+}
+
 /// 500 件を超える古い succeeded 行を 1 トランザクションで seed する。
 /// 1 イベントに destination の異なる Delivery を多数ぶら下げ、最後に
 /// 全 Delivery が消えたら孤児 Event も削除対象になる。
@@ -615,6 +742,82 @@ events_days = 1
 
   let _ = simplifile.delete(config_path)
   remove_cli_prune_files(db_path)
+}
+
+fn receive_prune_batch(
+  queue: process.Subject(Result(storage.PruneBatchOutcome, sqlight.Error)),
+) -> Result(storage.PruneBatchOutcome, sqlight.Error) {
+  case process.receive(queue, 1000) {
+    Ok(result) -> result
+    Error(_) ->
+      Error(sqlight.SqlightError(
+        sqlight.GenericError,
+        "prune batch queue timeout",
+        -1,
+      ))
+  }
+}
+
+/// `prune_batch_loop_with_progress` は成功した各バッチ後に累計件数で
+/// コールバックを呼び、最終結果も累計と一致する。
+pub fn prune_batch_loop_with_progress_reports_cumulative_counts_test() {
+  let queue = process.new_subject()
+  let progress = process.new_subject()
+  let first =
+    storage.PruneBatchOutcome(
+      counts: storage.PruneCounts(succeeded: 2, dead_letter: 1, events: 0),
+      more: True,
+    )
+  let second =
+    storage.PruneBatchOutcome(
+      counts: storage.PruneCounts(succeeded: 1, dead_letter: 1, events: 2),
+      more: False,
+    )
+  process.send(queue, Ok(first))
+  process.send(queue, Ok(second))
+  let result =
+    app.prune_batch_loop_with_progress(
+      fn() { receive_prune_batch(queue) },
+      storage.PruneCounts(succeeded: 0, dead_letter: 0, events: 0),
+      fn(counts) { process.send(progress, counts) },
+    )
+  assert result
+    == Ok(storage.PruneCounts(succeeded: 3, dead_letter: 2, events: 2))
+  assert process.receive(progress, 100)
+    == Ok(storage.PruneCounts(succeeded: 2, dead_letter: 1, events: 0))
+  assert process.receive(progress, 100)
+    == Ok(storage.PruneCounts(succeeded: 3, dead_letter: 2, events: 2))
+  assert process.receive(progress, 50) == Error(Nil)
+}
+
+/// 途中失敗時はコミット済みバッチの累計件数とエラーを返し、失敗バッチでは
+/// 進捗コールバックを呼ばない。
+pub fn prune_batch_loop_with_progress_stops_on_partial_failure_test() {
+  let queue = process.new_subject()
+  let progress = process.new_subject()
+  let first =
+    storage.PruneBatchOutcome(
+      counts: storage.PruneCounts(succeeded: 2, dead_letter: 1, events: 1),
+      more: True,
+    )
+  let failure =
+    sqlight.SqlightError(sqlight.GenericError, "injected batch failure", -1)
+  process.send(queue, Ok(first))
+  process.send(queue, Error(failure))
+  let result =
+    app.prune_batch_loop_with_progress(
+      fn() { receive_prune_batch(queue) },
+      storage.PruneCounts(succeeded: 0, dead_letter: 0, events: 0),
+      fn(counts) { process.send(progress, counts) },
+    )
+  assert result
+    == Error(#(
+      storage.PruneCounts(succeeded: 2, dead_letter: 1, events: 1),
+      failure,
+    ))
+  assert process.receive(progress, 100)
+    == Ok(storage.PruneCounts(succeeded: 2, dead_letter: 1, events: 1))
+  assert process.receive(progress, 50) == Error(Nil)
 }
 
 /// バッチ途中で storage エラーになった場合、ループは成功扱いせず

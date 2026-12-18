@@ -621,6 +621,65 @@ pub fn reloader_processes_repeated_requests_test() {
   assert second_ok
 }
 
+/// 失敗した reload 要求(invalid_config / immutable_change /
+/// reloader_unavailable)だけが config_reload_failures_total を 1 回ずつ増やし、
+/// 成功した reload では増えないことを検証する。
+pub fn config_reload_failure_metric_counts_failed_requests_test() {
+  let saved_live = config_store.current()
+  let saved_registry = save_registry()
+  let path = prepare_path("metrics.toml")
+  let old_toml = basic_old_toml()
+  let assert Ok(old_cfg) = config.parse_with(old_toml, no_env)
+  config_store.publish(old_cfg)
+  config_store.clear_reloader()
+  let assert Ok(m) = metrics.start()
+  registry.put_metrics(m)
+
+  write_file(path, "[server]\nport = \n")
+  let logs =
+    capture_output(fn() {
+      let assert Error(config_store.ConfigInvalid(_)) =
+        config_store.reload_with(path, no_env)
+      assert config_store.current() == Ok(old_cfg)
+      let assert Ok(snap1) = metrics.snapshot(m)
+      assert snap1.config_reload_failures == 1
+
+      write_file(path, string.replace(old_toml, "port = 8080", "port = 8081"))
+      let assert Error(config_store.ImmutableChange(_)) =
+        config_store.reload_with(path, no_env)
+      assert config_store.current() == Ok(old_cfg)
+      let assert Ok(snap2) = metrics.snapshot(m)
+      assert snap2.config_reload_failures == 2
+
+      let assert Error(config_store.ReloaderUnavailable) =
+        config_store.request_reload_live()
+      let assert Ok(snap3) = metrics.snapshot(m)
+      assert snap3.config_reload_failures == 3
+
+      // 成功した reload は失敗カウンタを増やさない。
+      write_file(
+        path,
+        string.replace(old_toml, "path = \"/old\"", "path = \"/new\""),
+      )
+      let assert Ok(_) = config_store.reload_with(path, no_env)
+      let assert Ok(snap4) = metrics.snapshot(m)
+      assert snap4.config_reload_failures == 3
+      Nil
+    })
+
+  assert string.contains(logs, "config_reload_failed")
+  assert string.contains(logs, "invalid_config")
+  assert string.contains(logs, "immutable_change")
+  assert string.contains(logs, "reloader_unavailable")
+  assert string.contains(logs, "config_reloaded")
+  kill_subject(m.subject)
+  restore_live(saved_live)
+  restore_registry(saved_registry)
+  config_store.clear_reloader()
+  let _ = simplifile.delete(path)
+  Nil
+}
+
 /// reloader が未登録のときはクラッシュせず明確な失敗ログを出して Error を返す。
 pub fn request_reload_live_unavailable_logs_without_crash_test() {
   config_store.clear_reloader()

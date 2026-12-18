@@ -18,6 +18,11 @@ pub fn prometheus_export_contains_required_series_test() {
       reaped: 0,
       retention_deleted_deliveries: 0,
       retention_deleted_events: 0,
+      delivery_claim_failures: 0,
+      delivery_reap_failures: 0,
+      retention_prune_failures: 0,
+      config_reload_failures: 0,
+      retention_prune_in_flight: 0,
     )
   let text = metrics.prometheus(snap, 7)
   assert string.contains(text, "events_received_total 3")
@@ -49,6 +54,54 @@ pub fn retention_deleted_counts_accumulate_test() {
   let text = metrics.prometheus(snap, 0)
   assert string.contains(text, "retention_deleted_deliveries_total 5")
   assert string.contains(text, "retention_deleted_events_total 5")
+}
+
+// バックグラウンド失敗カウンタと prune in-flight gauge の初期値・
+// 加算・Prometheus 出力を検証する。
+pub fn background_failure_metrics_and_gauge_test() {
+  let initial = metrics.prometheus(metrics.empty(), 0)
+  list.each(
+    [
+      "delivery_claim_failures_total",
+      "delivery_reap_failures_total",
+      "retention_prune_failures_total",
+      "config_reload_failures_total",
+    ],
+    fn(name) {
+      assert string.contains(initial, "# TYPE " <> name <> " counter")
+      assert string.contains(initial, name <> " 0")
+    },
+  )
+  assert string.contains(initial, "# TYPE retention_prune_in_flight gauge")
+  assert string.contains(initial, "retention_prune_in_flight 0")
+
+  let assert Ok(m) = metrics.start()
+  metrics.record_delivery_claim_failure(m)
+  metrics.record_delivery_claim_failure(m)
+  metrics.record_delivery_reap_failure(m)
+  metrics.record_retention_prune_failure(m)
+  metrics.record_config_reload_failure(m)
+  metrics.record_retention_prune_in_flight(m, True)
+  let assert Ok(snap) = metrics.snapshot(m)
+  assert snap.delivery_claim_failures == 2
+  assert snap.delivery_reap_failures == 1
+  assert snap.retention_prune_failures == 1
+  assert snap.config_reload_failures == 1
+  assert snap.retention_prune_in_flight == 1
+  let text = metrics.prometheus(snap, 0)
+  assert string.contains(text, "delivery_claim_failures_total 2")
+  assert string.contains(text, "delivery_reap_failures_total 1")
+  assert string.contains(text, "retention_prune_failures_total 1")
+  assert string.contains(text, "config_reload_failures_total 1")
+  assert string.contains(text, "retention_prune_in_flight 1")
+
+  metrics.record_retention_prune_in_flight(m, False)
+  let assert Ok(snap2) = metrics.snapshot(m)
+  assert snap2.retention_prune_in_flight == 0
+  assert string.contains(
+    metrics.prometheus(snap2, 0),
+    "retention_prune_in_flight 0",
+  )
 }
 
 // 各境界ちょうど / 直上の値と 0ms を全境界に対して記録し、累積 bucket を検証する。
@@ -104,6 +157,11 @@ pub fn histogram_exposition_lines_test() {
       reaped: 0,
       retention_deleted_deliveries: 0,
       retention_deleted_events: 0,
+      delivery_claim_failures: 0,
+      delivery_reap_failures: 0,
+      retention_prune_failures: 0,
+      config_reload_failures: 0,
+      retention_prune_in_flight: 0,
     )
   let text = metrics.prometheus(snap, 0)
   let expected =

@@ -168,11 +168,13 @@ fn handle(state: State, message: Msg) -> actor.Next(State, Msg) {
           let config = current_config(state.config)
           case tick(config, store, metrics, state.send) {
             Ok(_) -> Nil
-            Error(error) ->
+            Error(error) -> {
+              metrics.record_delivery_claim_failure(metrics)
               log.error([
                 #("msg", "delivery_claim_failed"),
                 #("error", string.inspect(error)),
               ])
+            }
           }
           let state = reap_if_due(state, config, store, metrics)
           let state = prune_if_due(state, config, store, metrics)
@@ -212,23 +214,36 @@ fn reap_if_due(
   case reap_due(shutdown.is_shutting_down(), now, state.last_reap_ms) {
     False -> state
     True -> {
-      // ログの cutoff_ms はフォールバック(設定に無い宛先)の cutoff。
-      // 通常宛先はそれぞれの閾値で判定されるため単一 cutoff ではない。
-      let fallback_cutoff = now - stale_after_ms(config)
-      case reap_stale(store, config, now) {
-        Ok(0) -> Nil
-        Ok(count) -> {
-          metrics.record_reaped(metrics, count)
-          log.info([
-            #("msg", "delivery_reaped"),
-            #("count", int.to_string(count)),
-            #("cutoff_ms", int.to_string(fallback_cutoff)),
-          ])
-        }
-        Error(error) ->
-          log.error([#("msg", "reap_failed"), #("error", string.inspect(error))])
-      }
+      reap_and_record(store, config, metrics, now)
       State(..state, last_reap_ms: now)
+    }
+  }
+}
+
+/// 1 回分の reaper を実行し、結果に応じてメトリクスとログを記録する。
+/// reaper の失敗は `delivery_reap_failures_total` に 1 回だけ計上する。
+pub fn reap_and_record(
+  store: Store,
+  config: Config,
+  metrics: Metrics,
+  now_ms: Int,
+) -> Nil {
+  // ログの cutoff_ms はフォールバック(設定に無い宛先)の cutoff。
+  // 通常宛先はそれぞれの閾値で判定されるため単一 cutoff ではない。
+  let fallback_cutoff = now_ms - stale_after_ms(config)
+  case reap_stale(store, config, now_ms) {
+    Ok(0) -> Nil
+    Ok(count) -> {
+      metrics.record_reaped(metrics, count)
+      log.info([
+        #("msg", "delivery_reaped"),
+        #("count", int.to_string(count)),
+        #("cutoff_ms", int.to_string(fallback_cutoff)),
+      ])
+    }
+    Error(error) -> {
+      metrics.record_delivery_reap_failure(metrics)
+      log.error([#("msg", "reap_failed"), #("error", string.inspect(error))])
     }
   }
 }
@@ -291,6 +306,7 @@ fn launch_prune(
         False -> process.send(dispatcher, PruneFinished(PruneSkipped))
         True -> {
           shutdown.task_started()
+          metrics.record_retention_prune_in_flight(metrics, True)
           let completed =
             run_guarded_value(
               fn() {
@@ -305,11 +321,13 @@ fn launch_prune(
               fn() {
                 shutdown.task_finished()
                 unregister_prune_worker()
+                metrics.record_retention_prune_in_flight(metrics, False)
               },
             )
           let outcome = case completed {
             Ok(outcome) -> outcome
             Error(_) -> {
+              metrics.record_retention_prune_failure(metrics)
               log.error([
                 #("msg", "retention_prune_failed"),
                 #("error", "prune worker panicked"),
@@ -368,6 +386,7 @@ fn prune_worker(
           }
         }
         Error(error) -> {
+          metrics.record_retention_prune_failure(metrics)
           log.error([
             #("msg", "retention_prune_failed"),
             #("error", string.inspect(error)),
