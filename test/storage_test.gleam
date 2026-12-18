@@ -1600,6 +1600,62 @@ pub fn migrate_is_idempotent_and_preserves_payloads_test() {
   assert fresh.payload == Some("{\"keep\":true}")
 }
 
+fn table_column_names(conn: sqlight.Connection, table: String) -> List(String) {
+  let assert Ok(columns) =
+    sqlight.query(
+      "pragma table_info(" <> table <> ")",
+      on: conn,
+      with: [],
+      expecting: {
+        use name <- decode.field(1, decode.string)
+        decode.success(name)
+      },
+    )
+  columns
+}
+
+pub fn ensure_text_column_handles_duplicate_and_other_errors_test() {
+  let assert Ok(conn) = storage.connect(":memory:")
+  let assert Ok(Nil) = sqlight.exec("create table t (a text)", conn)
+
+  // 不足列は ALTER で追加され、再実行は pragma 確認で冪等成功する。
+  let assert Ok(Nil) =
+    storage.ensure_text_column(
+      conn,
+      "t",
+      "b",
+      "alter table t add column b text",
+    )
+  assert table_column_names(conn, "t") == ["a", "b"]
+  let assert Ok(Nil) =
+    storage.ensure_text_column(
+      conn,
+      "t",
+      "b",
+      "alter table t add column b text",
+    )
+
+  // pragma が未検出のまま競合 ALTER が duplicate column name を返しても成功扱い。
+  let assert Ok(Nil) =
+    storage.ensure_text_column(
+      conn,
+      "t",
+      "race_check_column",
+      "alter table t add column b text",
+    )
+  assert table_column_names(conn, "t") == ["a", "b"]
+
+  // duplicate column 以外の ALTER エラーはそのまま返す。
+  let assert Error(sqlight.SqlightError(message: message, ..)) =
+    storage.ensure_text_column(
+      conn,
+      "missing_table",
+      "x",
+      "alter table missing_table add column x text",
+    )
+  assert string.contains(string.lowercase(message), "no such table")
+}
+
 // ---- I/O performance workstream: schema indexes, dynamic ops queries ----
 
 fn index_names(conn: sqlight.Connection) -> List(String) {

@@ -357,18 +357,38 @@ pub fn open_and_recover(path: String, now_ms: Int) -> Result(Int, String) {
 
 pub fn migrate(conn: sqlight.Connection) -> Result(Nil, sqlight.Error) {
   use _ <- result.try(sqlight.exec(schema, conn))
-  use _ <- result.try(ensure_delivery_payload_column(conn))
-  ensure_event_envelope_column(conn)
+  // #35: 既存 DB の deliveries に payload 列を後方互換で追加する。
+  // 新規 DB は schema で作成済みなので何もしない。
+  use _ <- result.try(ensure_text_column(
+    conn,
+    "deliveries",
+    "payload",
+    "alter table deliveries add column payload text",
+  ))
+  // 既存 DB の events に envelope 列を後方互換で追加する。
+  // 新規 DB は schema で作成済みなので何もしない。既存行は NULL のまま
+  // 残し、読み出し時に従来経路で Envelope を再構成する。
+  ensure_text_column(
+    conn,
+    "events",
+    "envelope",
+    "alter table events add column envelope text",
+  )
 }
 
-/// #35: 既存 DB の deliveries に payload 列を後方互換で追加する。
-/// 新規 DB は schema で作成済みなので何もしない。
-fn ensure_delivery_payload_column(
+/// table に text 列が無ければ `alter_sql` で追加する。複数プロセスが同時に
+/// migrate して pragma 確認後に競合 ALTER した場合、SQLite の
+/// "duplicate column name" を冪等成功として扱う。それ以外のエラーはそのまま返す。
+/// `table` / `column` は内部の固定識別子のみを渡す(SQL 断片を外部入力から作らない)。
+pub fn ensure_text_column(
   conn: sqlight.Connection,
+  table: String,
+  column: String,
+  alter_sql: String,
 ) -> Result(Nil, sqlight.Error) {
   use columns <- result.try(
     sqlight.query(
-      "pragma table_info(deliveries)",
+      "pragma table_info(" <> table <> ")",
       on: conn,
       with: [],
       expecting: {
@@ -377,28 +397,24 @@ fn ensure_delivery_payload_column(
       },
     ),
   )
-  case list.contains(columns, "payload") {
+  case list.contains(columns, column) {
     True -> Ok(Nil)
     False ->
-      sqlight.exec("alter table deliveries add column payload text", conn)
+      case sqlight.exec(alter_sql, conn) {
+        Ok(_) -> Ok(Nil)
+        Error(error) ->
+          case is_duplicate_column_error(error) {
+            True -> Ok(Nil)
+            False -> Error(error)
+          }
+      }
   }
 }
 
-/// 既存 DB の events に envelope 列を後方互換で追加する。
-/// 新規 DB は schema で作成済みなので何もしない。既存行は NULL のまま
-/// 残し、読み出し時に従来経路で Envelope を再構成する。
-fn ensure_event_envelope_column(
-  conn: sqlight.Connection,
-) -> Result(Nil, sqlight.Error) {
-  use columns <- result.try(
-    sqlight.query("pragma table_info(events)", on: conn, with: [], expecting: {
-      use name <- decode.field(1, decode.string)
-      decode.success(name)
-    }),
-  )
-  case list.contains(columns, "envelope") {
-    True -> Ok(Nil)
-    False -> sqlight.exec("alter table events add column envelope text", conn)
+fn is_duplicate_column_error(error: sqlight.Error) -> Bool {
+  case error {
+    sqlight.SqlightError(message: message, ..) ->
+      string.contains(string.lowercase(message), "duplicate column name")
   }
 }
 
