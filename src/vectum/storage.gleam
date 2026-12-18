@@ -1,6 +1,6 @@
 import gleam/dict.{type Dict}
 import gleam/dynamic/decode
-import gleam/erlang/process.{type Subject}
+import gleam/erlang/process.{type Selector, type Subject}
 import gleam/int
 import gleam/json
 import gleam/list
@@ -48,6 +48,17 @@ pub type EventReadError {
   EventUnavailable(error: sqlight.Error)
 }
 
+/// バッチ受理の 1 件分。`accept_many` は入力と同じ位置対応で結果を返す。
+pub type AcceptItem {
+  AcceptItem(
+    event: Event,
+    destinations: List(String),
+    payloads: List(Option(String)),
+    now_ms: Int,
+    delivery_ids: List(String),
+  )
+}
+
 pub type Store {
   Store(subject: Subject(Message))
 }
@@ -77,6 +88,12 @@ pub type Message {
     payloads: List(Option(String)),
     now_ms: Int,
     delivery_ids: List(String),
+  )
+  AcceptMany(
+    reply: Subject(
+      Result(List(Result(List(Delivery), sqlight.Error)), sqlight.Error),
+    ),
+    items: List(AcceptItem),
   )
   GetEvent(reply: Subject(Result(Event, EventReadError)), id: String)
   GetEventBody(reply: Subject(Result(String, EventReadError)), id: String)
@@ -427,15 +444,179 @@ pub fn accept_with_payloads(
   now_ms: Int,
   delivery_ids: List(String),
 ) -> Result(List(Delivery), sqlight.Error) {
+  use prepared <- result.try(prepare_accept(
+    event,
+    destinations,
+    payloads,
+    now_ms,
+    delivery_ids,
+  ))
+  in_transaction(conn, fn() { insert_prepared(conn, prepared) })
+}
+
+/// 複数件を 1 トランザクションで受理する。結果は入力と同じ長さ・位置対応。
+///
+/// - 空リストはトランザクションを張らず `Ok([])`。
+/// - destinations/payloads/delivery_ids の不整合は事前検証し、その項目だけ
+///   item-level の `Error(Misuse)` にする(他の正常項目はまとめて commit)。
+/// - batch 実行が SQLite の制約エラーで失敗したら全体を rollback し、元の順序で
+///   1 件ずつ再実行して正常項目のみ commit する(重複 event/delivery の隔離)。
+/// - 制約以外のエラー (Busy/Io/Full/Interrupt/Misuse) は rollback して外側
+///   `Error` を返す。この batch が commit した項目はない。
+pub fn accept_many(
+  conn: sqlight.Connection,
+  items: List(AcceptItem),
+) -> Result(List(Result(List(Delivery), sqlight.Error)), sqlight.Error) {
+  case items {
+    [] -> Ok([])
+    _ -> {
+      let prepared = list.map(items, prepare_item)
+      let valid = valid_accepts(prepared, [])
+      case valid {
+        [] ->
+          Ok(
+            list.map(prepared, fn(item) {
+              case item {
+                PreparedOk(_) ->
+                  Error(sqlight.SqlightError(
+                    sqlight.Misuse,
+                    "invalid prepared accept",
+                    -1,
+                  ))
+                PreparedError(error) -> Error(error)
+              }
+            }),
+          )
+        _ ->
+          case run_accept_batch(conn, valid) {
+            Ok(results) -> Ok(attach_accept_results(prepared, results))
+            Error(error) ->
+              case is_constraint_error(error) {
+                True -> Ok(fallback_accept_items(conn, prepared))
+                False -> Error(error)
+              }
+          }
+      }
+    }
+  }
+}
+
+type PreparedAccept {
+  PreparedAccept(
+    event: Event,
+    serialized: SerializedEventRow,
+    deliveries: List(#(String, Option(String))),
+    delivery_ids: List(String),
+    now_ms: Int,
+  )
+}
+
+type PreparedItem {
+  PreparedOk(PreparedAccept)
+  PreparedError(sqlight.Error)
+}
+
+fn prepare_item(item: AcceptItem) -> PreparedItem {
+  let AcceptItem(event:, destinations:, payloads:, now_ms:, delivery_ids:) =
+    item
+  case prepare_accept(event, destinations, payloads, now_ms, delivery_ids) {
+    Ok(prepared) -> PreparedOk(prepared)
+    Error(error) -> PreparedError(error)
+  }
+}
+
+fn prepare_accept(
+  event: Event,
+  destinations: List(String),
+  payloads: List(Option(String)),
+  now_ms: Int,
+  delivery_ids: List(String),
+) -> Result(PreparedAccept, sqlight.Error) {
   use unique <- result.try(
     prepare_deliveries(destinations, payloads, dict.new(), []),
   )
+  use ids <- result.try(pad_ids(delivery_ids, list.length(unique)))
   // JSON 整形はトランザクション開始前に 1 回だけ行い、lock 保持を短くする。
   // envelope は Event ごとに 1 回だけ保存し Delivery ごとには持たない。
-  let serialized = serialize_event_row(event)
+  Ok(PreparedAccept(
+    event:,
+    serialized: serialize_event_row(event),
+    deliveries: unique,
+    delivery_ids: ids,
+    now_ms:,
+  ))
+}
+
+fn valid_accepts(
+  prepared: List(PreparedItem),
+  acc: List(PreparedAccept),
+) -> List(PreparedAccept) {
+  case prepared {
+    [] -> list.reverse(acc)
+    [PreparedOk(accept), ..rest] -> valid_accepts(rest, [accept, ..acc])
+    [PreparedError(_), ..rest] -> valid_accepts(rest, acc)
+  }
+}
+
+fn run_accept_batch(
+  conn: sqlight.Connection,
+  valid: List(PreparedAccept),
+) -> Result(List(Result(List(Delivery), sqlight.Error)), sqlight.Error) {
   in_transaction(conn, fn() {
-    insert_accepted(conn, event, serialized, unique, now_ms, delivery_ids)
+    valid
+    |> list.try_map(fn(prepared) {
+      insert_prepared(conn, prepared)
+      |> result.map(fn(deliveries) { Ok(deliveries) })
+    })
   })
+}
+
+fn attach_accept_results(
+  prepared: List(PreparedItem),
+  results: List(Result(List(Delivery), sqlight.Error)),
+) -> List(Result(List(Delivery), sqlight.Error)) {
+  case prepared {
+    [] -> []
+    [PreparedError(error), ..rest] -> [
+      Error(error),
+      ..attach_accept_results(rest, results)
+    ]
+    [PreparedOk(_), ..rest] ->
+      case results {
+        [result, ..remaining] -> [
+          result,
+          ..attach_accept_results(rest, remaining)
+        ]
+        [] -> []
+      }
+  }
+}
+
+fn fallback_accept_items(
+  conn: sqlight.Connection,
+  prepared: List(PreparedItem),
+) -> List(Result(List(Delivery), sqlight.Error)) {
+  list.map(prepared, fn(item) {
+    case item {
+      PreparedError(error) -> Error(error)
+      PreparedOk(accept) ->
+        in_transaction(conn, fn() { insert_prepared(conn, accept) })
+    }
+  })
+}
+
+fn is_constraint_error(error: sqlight.Error) -> Bool {
+  case error {
+    sqlight.SqlightError(code:, ..) ->
+      case code {
+        sqlight.Constraint
+        | sqlight.ConstraintForeignkey
+        | sqlight.ConstraintNotnull
+        | sqlight.ConstraintPrimarykey
+        | sqlight.ConstraintUnique -> True
+        _ -> False
+      }
+  }
 }
 
 type SerializedEventRow {
@@ -502,14 +683,12 @@ fn prepare_deliveries(
   }
 }
 
-fn insert_accepted(
+fn insert_prepared(
   conn: sqlight.Connection,
-  event: Event,
-  serialized: SerializedEventRow,
-  deliveries: List(#(String, Option(String))),
-  now_ms: Int,
-  delivery_ids: List(String),
+  prepared: PreparedAccept,
 ) -> Result(List(Delivery), sqlight.Error) {
+  let PreparedAccept(event:, serialized:, deliveries:, delivery_ids:, now_ms:) =
+    prepared
   use _ <- result.try(sqlight.query(
     "insert into events
        (id, source, event_type, timestamp, received_at, payload, metadata, envelope)
@@ -528,8 +707,7 @@ fn insert_accepted(
     expecting: decode.success(Nil),
   ))
 
-  use ids <- result.try(pad_ids(delivery_ids, list.length(deliveries)))
-  list.zip(deliveries, ids)
+  list.zip(deliveries, delivery_ids)
   |> list.try_map(fn(pair) {
     let #(#(destination, payload), delivery_id) = pair
     let delivery =
@@ -1357,7 +1535,12 @@ fn start_actor(
     case prepare(path) {
       Error(error) -> Error(string.inspect(error))
       Ok(conn) -> {
-        actor.initialised(conn)
+        // 同時に到着した単発 accept をまとめるため、actor 自身の subject で
+        // 待機中のメッセージを非ブロッキングに取り出す selector を保持する。
+        let drain_selector =
+          process.new_selector()
+          |> process.select_map(subject, fn(message) { message })
+        actor.initialised(ActorState(conn:, subject:, drain_selector:))
         |> actor.returning(Store(subject))
         |> Ok
       }
@@ -1366,6 +1549,16 @@ fn start_actor(
   |> actor.on_message(handle)
   |> actor.start
 }
+
+type ActorState {
+  ActorState(
+    conn: sqlight.Connection,
+    subject: Subject(Message),
+    drain_selector: Selector(Message),
+  )
+}
+
+const max_coalesced_accepts = 32
 
 /// SQLite の busy_timeout (5000ms) より大きい呼び出しタイムアウト。
 /// WAL のロック待ちで storage 呼び出しが busy_timeout より先に切れないようにする。
@@ -1465,6 +1658,16 @@ pub fn call_accept_with_payloads(
 ) -> Result(List(Delivery), sqlight.Error) {
   try_call(store.subject, call_timeout_ms, fn(reply) {
     Accept(reply:, event:, destinations:, payloads:, now_ms:, delivery_ids:)
+  })
+}
+
+/// 複数件受理を storage actor に依頼する。結果は items と位置対応。
+pub fn call_accept_many(
+  store: Store,
+  items: List(AcceptItem),
+) -> Result(List(Result(List(Delivery), sqlight.Error)), sqlight.Error) {
+  try_call(store.subject, call_timeout_ms, fn(reply) {
+    AcceptMany(reply:, items:)
   })
 }
 
@@ -1633,9 +1836,94 @@ pub fn call_ping(store: Store) -> Result(Nil, sqlight.Error) {
 }
 
 fn handle(
+  state: ActorState,
+  message: Message,
+) -> actor.Next(ActorState, Message) {
+  let conn = case message {
+    Accept(..) -> serve_accept_batch(state, message)
+    _ -> handle_message(state.conn, message)
+  }
+  actor.continue(ActorState(..state, conn:))
+}
+
+/// 先頭の単発 accept に続く mailbox 内の連続 accept を最大 32 件まで
+/// 非ブロッキングに取り込み、1 回の accept_many にまとめる。途中で別種の
+/// メッセージに当たったら batch を commit した後にそのメッセージを処理して
+/// 戻る(残りは actor loop が順に処理するので到着順を保つ)。
+fn serve_accept_batch(state: ActorState, first: Message) -> sqlight.Connection {
+  let #(batch, next) = drain_accept_messages(state.drain_selector, [first], 1)
+  let conn = commit_accept_batch(state.conn, batch)
+  case next {
+    None -> conn
+    Some(message) -> handle_message(conn, message)
+  }
+}
+
+fn drain_accept_messages(
+  selector: Selector(Message),
+  batch: List(Message),
+  count: Int,
+) -> #(List(Message), Option(Message)) {
+  case count >= max_coalesced_accepts {
+    True -> #(list.reverse(batch), None)
+    False ->
+      case process.selector_receive(selector, 0) {
+        Error(_) -> #(list.reverse(batch), None)
+        Ok(message) ->
+          case message {
+            Accept(..) ->
+              drain_accept_messages(selector, [message, ..batch], count + 1)
+            _ -> #(list.reverse(batch), Some(message))
+          }
+      }
+  }
+}
+
+fn commit_accept_batch(
+  conn: sqlight.Connection,
+  messages: List(Message),
+) -> sqlight.Connection {
+  let replies =
+    list.map(messages, fn(message) {
+      case message {
+        Accept(reply:, event:, destinations:, payloads:, now_ms:, delivery_ids:) -> #(
+          reply,
+          AcceptItem(event:, destinations:, payloads:, now_ms:, delivery_ids:),
+        )
+        _ -> panic as "non-accept message in accept batch"
+      }
+    })
+  let items = list.map(replies, fn(pair) { pair.1 })
+  case accept_many(conn, items) {
+    Ok(results) -> {
+      reply_accept_results(replies, results)
+      conn
+    }
+    Error(error) -> {
+      list.each(replies, fn(pair) { process.send(pair.0, Error(error)) })
+      conn
+    }
+  }
+}
+
+fn reply_accept_results(
+  replies: List(#(Subject(Result(List(Delivery), sqlight.Error)), AcceptItem)),
+  results: List(Result(List(Delivery), sqlight.Error)),
+) -> Nil {
+  case replies, results {
+    [], _ -> Nil
+    [#(reply, _), ..rest_replies], [result, ..rest_results] -> {
+      process.send(reply, result)
+      reply_accept_results(rest_replies, rest_results)
+    }
+    _, [] -> Nil
+  }
+}
+
+fn handle_message(
   conn: sqlight.Connection,
   message: Message,
-) -> actor.Next(sqlight.Connection, Message) {
+) -> sqlight.Connection {
   case message {
     Accept(reply:, event:, destinations:, payloads:, now_ms:, delivery_ids:) ->
       process.send(
@@ -1649,6 +1937,7 @@ fn handle(
           delivery_ids,
         ),
       )
+    AcceptMany(reply:, items:) -> process.send(reply, accept_many(conn, items))
     GetEvent(reply:, id:) -> process.send(reply, get_event(conn, id))
     GetEventBody(reply:, id:) -> process.send(reply, get_event_body(conn, id))
     ClaimDue(reply:, now_ms:, limit:) ->
@@ -1695,7 +1984,7 @@ fn handle(
       process.send(reply, list_deliveries(conn, status, destination, limit))
     GetDelivery(reply:, id:) -> process.send(reply, get_delivery(conn, id))
   }
-  actor.continue(conn)
+  conn
 }
 
 fn metadata_json(metadata: Dict(String, String)) -> String {

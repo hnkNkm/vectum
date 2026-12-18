@@ -10,6 +10,10 @@
     wait_tcp_send_timeout/2,
     send_raw_string/2,
     send_raw_int/2,
+    send_worker_stop/1,
+    send_invalid_reply/1,
+    suspend/1,
+    resume/1,
     flush_nats_events/0,
     receive_nats_event/1,
     flush_mqtt_events/0,
@@ -96,6 +100,26 @@ send_raw_string(Pid, Msg) when is_pid(Pid), is_binary(Msg) ->
 
 send_raw_int(Pid, N) when is_pid(Pid), is_integer(N) ->
     Pid ! N,
+    nil.
+
+send_worker_stop(Pid) when is_pid(Pid) ->
+    Pid ! {vectum_worker_cmd, <<"stop">>},
+    nil.
+
+%% Send a non-Result raw term as a reply over a Gleam Subject to trigger a
+%% worker panic in tests (exercises run_guarded_value/accept_guard cleanup).
+send_invalid_reply({subject, Pid, Tag}) when is_pid(Pid) ->
+    Pid ! {Tag, nil},
+    nil;
+send_invalid_reply(_) ->
+    nil.
+
+suspend(Pid) when is_pid(Pid) ->
+    _ = erlang:suspend_process(Pid),
+    nil.
+
+resume(Pid) when is_pid(Pid) ->
+    _ = erlang:resume_process(Pid),
     nil.
 
 result_bin(ok) -> <<"ok">>;
