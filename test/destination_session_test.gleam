@@ -592,6 +592,31 @@ pub fn nats_session_control_line_size_limit_applies_when_crlf_buffered_test() {
   assert retryable_reason(result) == Some("protocol: control line too long")
 }
 
+pub fn nats_session_exact_max_control_line_with_split_crlf_is_accepted_test() {
+  let max_line = "INFO " <> repeat_binary("a", 1_048_576 - 5)
+  let port = nats_start()
+  let assert Ok(session) =
+    nats_ffi.session_start(nats_broker(port), "", "", "", process.self())
+  let assert Ok(Nil) =
+    nats_ffi.session_publish(session, "pre.split.max", "0", 2000)
+
+  let _ = nats_send_raw(port, max_line)
+  process.sleep(40)
+  let _ = nats_send_raw(port, "\r")
+  process.sleep(40)
+  let _ = nats_send_raw(port, "\n")
+  let _ = nats_send_ping(port)
+  assert wait_until(fn() { nats_pongs(port) >= 1 }, 3000)
+  assert nats_active_connections(port) == 1
+  assert nats_connections(port) == 1
+  let assert Ok(Nil) =
+    nats_ffi.session_publish(session, "after.split.max", "1", 2000)
+  assert nats_connections(port) == 1
+
+  nats_ffi.session_stop(session)
+  nats_stop(port)
+}
+
 pub fn nats_max_payload_is_permanent_without_publishing_test() {
   let port = nats_start_max_payload(8)
   let assert Ok(session) =
