@@ -2,7 +2,7 @@ import gleam/dict
 import gleam/dynamic/decode
 import gleam/erlang/process
 import gleam/list
-import gleam/option.{None, Some}
+import gleam/option.{type Option, None, Some}
 import gleam/string
 import simplifile
 import sqlight
@@ -2138,5 +2138,152 @@ pub fn prune_dry_run_succeeds_while_writer_holds_lock_test() {
   let assert Ok(live) = storage.prune(conn, now, retention)
   assert live == dry
   let assert Ok(Nil) = sqlight.close(conn)
+  remove_db(path)
+}
+
+// ---- Event Envelope snapshot (schema + storage read path) ----
+
+fn event_columns(conn: sqlight.Connection) -> List(String) {
+  let assert Ok(columns) =
+    sqlight.query("pragma table_info(events)", on: conn, with: [], expecting: {
+      use name <- decode.field(1, decode.string)
+      decode.success(name)
+    })
+  columns
+}
+
+fn raw_event_envelope(conn: sqlight.Connection, id: String) -> Option(String) {
+  let assert Ok(rows) =
+    sqlight.query(
+      "select envelope from events where id = ?",
+      on: conn,
+      with: [sqlight.text(id)],
+      expecting: {
+        use envelope <- decode.field(0, decode.optional(decode.string))
+        decode.success(envelope)
+      },
+    )
+  case rows {
+    [value] -> value
+    _ -> None
+  }
+}
+
+pub fn accept_stores_event_envelope_and_new_schema_has_column_test() {
+  use conn <- with_db
+  assert list.contains(event_columns(conn), "envelope")
+  let ev = sample_event("evt-env-new")
+  let assert Ok([_]) = storage.accept(conn, ev, ["ci"], 1000, ["d-env-new"])
+  assert raw_event_envelope(conn, "evt-env-new")
+    == Some(event.envelope_string(ev))
+  let assert Ok(body) = storage.get_event_body(conn, "evt-env-new")
+  assert body == event.envelope_string(ev)
+
+  let ev_payload = sample_event("evt-env-payload")
+  let assert Ok([_]) =
+    storage.accept_with_payloads(
+      conn,
+      ev_payload,
+      ["ci"],
+      [Some("{\"transformed\":true}")],
+      2000,
+      ["d-env-payload"],
+    )
+  let assert Ok(body_payload) = storage.get_event_body(conn, "evt-env-payload")
+  assert body_payload == event.envelope_string(ev_payload)
+}
+
+pub fn migrate_adds_envelope_column_and_legacy_rows_fall_back_test() {
+  let assert Ok(conn) = storage.connect(":memory:")
+  let assert Ok(Nil) = sqlight.exec(old_deliveries_schema, conn)
+  assert !list.contains(event_columns(conn), "envelope")
+  let assert Ok(_) =
+    sqlight.query(
+      "insert into events
+       (id, source, event_type, timestamp, received_at, payload, metadata)
+       values ('evt-legacy-env', 'github', 'push',
+               '2026-01-01T00:00:00.000Z', 1000,
+               '{\"ref\":\"main\"}', '{}')",
+      on: conn,
+      with: [],
+      expecting: decode.success(Nil),
+    )
+
+  let assert Ok(Nil) = storage.migrate(conn)
+  assert list.contains(event_columns(conn), "envelope")
+  assert raw_event_envelope(conn, "evt-legacy-env") == None
+  let assert Ok(parsed) = storage.get_event(conn, "evt-legacy-env")
+  let assert Ok(body) = storage.get_event_body(conn, "evt-legacy-env")
+  assert body == event.envelope_string(parsed)
+
+  // 再実行しても冪等で、既存行の fallback も壊さない。
+  let assert Ok(Nil) = storage.migrate(conn)
+  let assert Ok(Nil) = storage.migrate(conn)
+  let assert Ok(body_again) = storage.get_event_body(conn, "evt-legacy-env")
+  assert body_again == body
+}
+
+pub fn legacy_corrupt_rows_still_return_event_corrupt_test() {
+  use conn <- with_db
+  insert_raw_event(conn, "evt-body-bad-payload", "{not json", "{}")
+  insert_raw_event(conn, "evt-body-bad-meta", "{\"a\": 1}", "{not json")
+  assert raw_event_envelope(conn, "evt-body-bad-payload") == None
+  let assert Error(storage.EventCorrupt(detail)) =
+    storage.get_event_body(conn, "evt-body-bad-payload")
+  assert string.contains(detail, "payload")
+  let assert Error(storage.EventCorrupt(detail_meta)) =
+    storage.get_event_body(conn, "evt-body-bad-meta")
+  assert string.contains(detail_meta, "metadata")
+  let assert Error(storage.EventNotFound) =
+    storage.get_event_body(conn, "evt-body-missing")
+}
+
+pub fn stored_envelope_wins_over_corrupted_payload_and_metadata_test() {
+  use conn <- with_db
+  let ev = sample_event("evt-envelope-authority")
+  let assert Ok([_]) =
+    storage.accept(conn, ev, ["ci"], 1000, ["d-envelope-authority"])
+  let assert Ok(Nil) =
+    sqlight.exec(
+      "update events
+       set payload = '{broken', metadata = '{broken'
+       where id = 'evt-envelope-authority'",
+      conn,
+    )
+  // 既存 API の Event 復号は破損を検出するが、配送本文は保存済み
+  // envelope snapshot をそのまま返し、payload/metadata を解析しない。
+  let assert Error(storage.EventCorrupt(_)) =
+    storage.get_event(conn, "evt-envelope-authority")
+  let assert Ok(body) = storage.get_event_body(conn, "evt-envelope-authority")
+  assert body == event.envelope_string(ev)
+}
+
+pub fn call_get_event_body_returns_typed_errors_and_snapshot_test() {
+  let path = "tmp/vectum-event-body-read-test.db"
+  let _ = simplifile.create_directory("tmp")
+  remove_db(path)
+
+  let assert Ok(conn) = storage.connect(path)
+  let assert Ok(_) = storage.migrate(conn)
+  insert_raw_event(conn, "evt-body-store-bad", "{broken", "{}")
+  let ev = sample_event("evt-body-store-ok")
+  let assert Ok(_) = storage.accept(conn, ev, ["ci"], 1000, ["d-body-ok"])
+  let assert Ok(_) = sqlight.close(conn)
+
+  let assert Ok(store) = storage.start(path)
+  let assert Ok(body) = storage.call_get_event_body(store, "evt-body-store-ok")
+  assert body == event.envelope_string(ev)
+  let assert Error(storage.EventNotFound) =
+    storage.call_get_event_body(store, "evt-body-store-missing")
+  let assert Error(storage.EventCorrupt(detail)) =
+    storage.call_get_event_body(store, "evt-body-store-bad")
+  assert string.contains(detail, "payload")
+
+  let assert Ok(store_pid) = process.subject_owner(store.subject)
+  process.unlink(store_pid)
+  process.kill(store_pid)
+  assert wait_until(fn() { !process.is_alive(store_pid) }, 1000)
+  let assert Error(storage.EventUnavailable(_)) =
+    storage.call_get_event_body(store, "evt-body-store-ok")
   remove_db(path)
 }

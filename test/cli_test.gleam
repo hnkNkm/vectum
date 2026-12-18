@@ -756,6 +756,17 @@ pub fn cli_readonly_ops_work_on_pre_payload_schema_test() {
       app.run_command(["events", "list", "--config", config_path])
       Nil
     })
+  let event_show_output =
+    capture_output(fn() {
+      app.run_command([
+        "events",
+        "show",
+        "e-old-cli",
+        "--config",
+        config_path,
+      ])
+      Nil
+    })
 
   let _ = simplifile.delete(config_path)
   remove_cli_prune_files(db_path)
@@ -765,6 +776,7 @@ pub fn cli_readonly_ops_work_on_pre_payload_schema_test() {
   assert string.contains(deliveries_output, "d-old-cli")
   assert string.contains(deliveries_output, "e-old-cli")
   assert string.contains(events_output, "e-old-cli")
+  assert string.contains(event_show_output, "e-old-cli")
 }
 
 pub fn events_show_error_messages_test() {
