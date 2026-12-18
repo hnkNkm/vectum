@@ -2493,6 +2493,9 @@ fn validate_http_destination_url(url: String, name: String) -> List(String) {
 /// 明示的な MQTT client_id が同じ broker 上で複数接続に使われると、
 /// broker が同一 ClientId のセッションを奪い合って再接続ループになる。
 /// source / destination の全体で `(broker, client_id)` の重複を拒否する。
+/// broker は実行時 parse_broker と同じ接続先同一性 (scheme 小文字化・
+/// host 小文字化・既定ポート補完・許容される trailing `/` の無視) で比較し、
+/// `mqtt` と `mqtts` は別トランスポートとして区別する。
 /// client_id は大文字小文字を区別し、未指定(None、自動生成)は競合しない。
 fn validate_mqtt_client_id_uniqueness(
   sources: List(Source),
@@ -2519,7 +2522,10 @@ fn validate_mqtt_client_id_uniqueness(
     list.fold(entries, #(dict.new(), []), fn(acc, entry) {
       let #(broker, client_id, label) = entry
       let #(seen, errors) = acc
-      let key = #(broker, client_id)
+      let key = case canonical_mqtt_broker_identity(broker) {
+        Ok(#(scheme, host, port)) -> #(scheme, host, port, client_id)
+        ResultError(_) -> #("raw", broker, 0, client_id)
+      }
       case dict.get(seen, key) {
         Ok(first_label) -> #(seen, [
           first_label
@@ -2532,6 +2538,42 @@ fn validate_mqtt_client_id_uniqueness(
       }
     })
   list.reverse(errors)
+}
+
+/// MQTT broker URL を実行時 parse_broker と同じ接続先同一性へ正規化する。
+/// scheme は小文字化し `mqtt`(tcp, 既定 1883) / `mqtts`(ssl, 既定 8883) を
+/// 区別する。host は小文字化し、明示ポートが無ければ scheme の既定ポートを
+/// 補完する。validator が許容する trailing `/` は同一視するため path は見ない。
+/// 構文エラーや未対応 scheme は個別検証で拒否されるため Error を返し、
+/// 呼出側は raw broker 文字列で安全に重複検出のみ継続する。
+fn canonical_mqtt_broker_identity(
+  broker: String,
+) -> Result(#(String, String, Int), Nil) {
+  case uri.parse(broker) {
+    ResultError(_) -> ResultError(Nil)
+    Ok(parsed) ->
+      case parsed.scheme, parsed.host {
+        Some(scheme), Some(host) if host != "" -> {
+          let normalized_scheme = string.lowercase(scheme)
+          let default_port = case normalized_scheme {
+            "mqtt" -> Ok(1883)
+            "mqtts" -> Ok(8883)
+            _ -> ResultError(Nil)
+          }
+          case default_port {
+            ResultError(_) -> ResultError(Nil)
+            Ok(default_port) -> {
+              let port = case parsed.port {
+                Some(port) -> port
+                None -> default_port
+              }
+              Ok(#(normalized_scheme, string.lowercase(host), port))
+            }
+          }
+        }
+        _, _ -> ResultError(Nil)
+      }
+  }
 }
 
 fn validate_route_names(

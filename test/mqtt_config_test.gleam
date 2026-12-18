@@ -782,8 +782,35 @@ pub fn mqtt_explicit_client_id_must_be_unique_per_broker_test() {
     destination("d1", broker_a, shared) <> destination("d2", broker_a, shared)
   assert_conflict(duplicate_destinations, "destination d1", "destination d2")
 
+  // 実行時 parse_broker が同じ接続先に解決する表記違いも衝突する:
+  // 既定ポート省略/明示、host の大小文字、許容される trailing `/`。
+  let duplicate_alias_default_port =
+    source("s1", "mqtt://127.0.0.1", shared, "")
+    <> destination("d1", "mqtt://127.0.0.1:1883", shared)
+  assert_conflict(duplicate_alias_default_port, "source s1", "destination d1")
+
+  let duplicate_alias_mqtts_default_port =
+    destination("d1", "mqtts://broker.example", shared)
+    <> destination("d2", "mqtts://broker.example:8883", shared)
+  assert_conflict(
+    duplicate_alias_mqtts_default_port,
+    "destination d1",
+    "destination d2",
+  )
+
+  let duplicate_alias_host_case =
+    source("s1", "mqtt://BROKER.Example:1883", shared, "")
+    <> source("s2", "mqtt://broker.example:1883", shared, "")
+  assert_conflict(duplicate_alias_host_case, "source s1", "source s2")
+
+  let duplicate_alias_trailing_slash =
+    source("s1", "mqtt://127.0.0.1:1883/", shared, "")
+    <> destination("d1", "mqtt://127.0.0.1:1883", shared)
+  assert_conflict(duplicate_alias_trailing_slash, "source s1", "destination d1")
+
   // 衝突しないケース: 別 broker、別 client_id、明示 vs 未指定、
-  // 未指定同士の複数接続、client_id の大文字小文字違い。
+  // 未指定同士の複数接続、client_id の大文字小文字違い、
+  // mqtt と mqtts の別トランスポート、別 host。
   let allowed = [
     source("s1", broker_a, shared, "") <> destination("d1", broker_b, shared),
     source("s1", broker_a, "client_id = \"a-node\"\n", "")
@@ -794,6 +821,10 @@ pub fn mqtt_explicit_client_id_must_be_unique_per_broker_test() {
       <> destination("d1", broker_a, ""),
     source("s1", broker_a, "client_id = \"Node\"\n", "")
       <> destination("d1", broker_a, "client_id = \"node\"\n"),
+    source("s1", "mqtt://127.0.0.1:1883", shared, "")
+      <> destination("d1", "mqtts://127.0.0.1:1883", shared),
+    source("s1", "mqtt://127.0.0.1:1883", shared, "")
+      <> destination("d1", "mqtt://127.0.0.2:1883", shared),
   ]
   list.each(allowed, fn(toml) {
     let assert Ok(_) = config.parse_with(toml, no_env)

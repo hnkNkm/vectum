@@ -124,19 +124,20 @@ type ReloadAttemptOutcome {
 ///
 /// 依頼は reloader の処理完了 ack を監視付きで待つ。生存確認後に reloader が
 /// 落ちても、送信が黙って失われることはなく DOWN として検出できる。
-/// ack 前に落ちた場合は一度だけ現在登録されている reloader へ再試行し、
-/// それでも完了しなければ `reloader_unavailable` として記録する。
+/// ack 前に落ちた場合や、登録が死亡済み reloader を指している再起動ギャップ中は
+/// 一度だけ現在登録されている reloader へ再試行し、それでも完了しなければ
+/// `reloader_unavailable` として記録する。
 pub fn request_reload_live() -> Result(Nil, ReloadRequestError) {
   case send_reload_request() {
     ReloadAcknowledged -> Ok(Nil)
-    ReloaderExited -> {
+    ReloaderExited | ReloaderMissing -> {
       process.sleep(reload_retry_delay_ms)
       case send_reload_request() {
         ReloadAcknowledged -> Ok(Nil)
         _ -> reloader_unavailable()
       }
     }
-    ReloadAckTimedOut | ReloaderMissing -> reloader_unavailable()
+    ReloadAckTimedOut -> reloader_unavailable()
   }
 }
 

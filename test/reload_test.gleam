@@ -11,6 +11,7 @@
 import gleam/bit_array
 import gleam/dict
 import gleam/dynamic/decode
+import gleam/erlang/atom
 import gleam/erlang/process
 import gleam/int
 import gleam/list
@@ -65,6 +66,39 @@ fn register_reloader(
   reloader: process.Subject(config_store.ReloadMessage),
   pid: process.Pid,
 ) -> Nil
+
+@external(erlang, "erlang", "process_info")
+fn process_info_status(
+  pid: process.Pid,
+  key: atom.Atom,
+) -> #(atom.Atom, atom.Atom)
+
+/// requester が最初の ReloaderMissing 後の再試行 sleep に入るまで待つ。
+/// timer:sleep の粒度に依存せず、再試行待ちの間に登録置換を同期させる。
+fn wait_for_waiting_status(
+  pid: process.Pid,
+  key: atom.Atom,
+  attempts: Int,
+) -> Bool {
+  case process.is_alive(pid) {
+    False -> False
+    True ->
+      case process_info_status(pid, key) {
+        #(_, status) ->
+          case atom.to_string(status) == "waiting" {
+            True -> True
+            False ->
+              case attempts <= 0 {
+                True -> False
+                False -> {
+                  process.sleep(1)
+                  wait_for_waiting_status(pid, key, attempts - 1)
+                }
+              }
+          }
+      }
+  }
+}
 
 fn no_env(_name: String) -> Result(String, Nil) {
   Error(Nil)
@@ -1494,6 +1528,65 @@ pub fn request_reload_live_retries_once_after_reloader_dies_before_ack_test() {
   let assert Ok(snap) = metrics.snapshot(m)
   assert snap.config_reload_failures == 0
   assert !process.is_alive(dying_pid)
+  assert process.is_alive(replacement_pid)
+
+  kill_pid(replacement_pid)
+  kill_subject(m.subject)
+  restore_registry(saved_registry)
+  config_store.clear_reloader()
+}
+
+/// 登録が死亡済み reloader を指したままの再起動ギャップ中(ReloaderMissing)
+/// でも 50ms 後の 1 回再試行で新しく登録された reloader に ack を依頼して
+/// 成功する。旧実装は ReloaderMissing を即失敗扱いしていた。
+pub fn request_reload_live_retries_once_after_missing_during_restart_gap_test() {
+  let saved_registry = save_registry()
+  let assert Ok(m) = metrics.start()
+  registry.put_metrics(m)
+  config_store.clear_reloader()
+
+  let replacement_ready = process.new_subject()
+  let replacement_pid =
+    process.spawn_unlinked(fn() {
+      let subject = process.new_subject()
+      process.send(replacement_ready, subject)
+      let message = process.receive_forever(subject)
+      case message {
+        config_store.ReloadWithAck(reply) -> process.send(reply, Nil)
+        config_store.Reload -> Nil
+      }
+      process.sleep_forever()
+    })
+  let assert Ok(replacement_subject) = process.receive(replacement_ready, 1000)
+
+  // 再起動ギャップを再現: 登録は既に終了した reloader を指している。
+  let dead_ready = process.new_subject()
+  let dead_pid =
+    process.spawn_unlinked(fn() {
+      let subject = process.new_subject()
+      process.send(dead_ready, subject)
+    })
+  let assert Ok(dead_subject) = process.receive(dead_ready, 1000)
+  assert wait_until(fn() { !process.is_alive(dead_pid) }, 1000)
+  register_reloader(dead_subject, dead_pid)
+
+  // 最初の試行は即座に ReloaderMissing になる。requester が再試行 sleep に
+  // 入ったことを確認してから Supervisor による再登録を再現する。
+  let requester_started = process.new_subject()
+  let result_subject = process.new_subject()
+  let requester_pid =
+    process.spawn_unlinked(fn() {
+      process.send(requester_started, Nil)
+      process.send(result_subject, config_store.request_reload_live())
+    })
+  assert process.receive(requester_started, 1000) == Ok(Nil)
+  let status_key = atom.create("status")
+  assert wait_for_waiting_status(requester_pid, status_key, 200)
+  register_reloader(replacement_subject, replacement_pid)
+  let result = process.receive(result_subject, 1000)
+  assert result == Ok(Ok(Nil))
+  let assert Ok(snap) = metrics.snapshot(m)
+  assert snap.config_reload_failures == 0
   assert process.is_alive(replacement_pid)
 
   kill_pid(replacement_pid)
