@@ -61,9 +61,9 @@ mist HTTP server … Ingress / health / metrics(独立)
 
 Storage / Metrics / Dispatcher の参照は registry(persistent_term)経由で共有し、利用側は毎回読み出す。これにより子プロセスが再起動して Subject が変わっても、Ingress / Dispatcher は自動的に新しい参照を使う。
 
-NATS / MQTT Adapter は RootSupervisor の restart intensity から隔離されている。supervised なのは `NatsManager` / `MqttManager` actor だけで、各 source worker と FFI 接続プロセスは manager が `spawn_unlinked` で起動・監視する。broker 障害・再接続・worker の kill は worker / manager 内で処理され、RootSupervisor を再起動ループさせない。worker が落ちた場合は manager が capped backoff (250ms〜5000ms) で再起動する。Source の追加・削除・設定変更は manager が live config snapshot を定期照合して行う。NATS / MQTT の manager と worker は共通の実行基盤 (`source_manager.gleam` / `source_worker.gleam`) を共有し、reconcile 間隔・capped backoff・shutdown 停止・共通ログ/メトリクスを揃える。FFI から届く生イベントと worker コマンドは `source_event.gleam` で必須フィールドと型を厳密に検証してデコードし、不正なものはデフォルト補完せず破棄する。NATS と MQTT の manager は独立して共存し、互いの障害に影響しない。
+NATS / MQTT Adapter は RootSupervisor の restart intensity から隔離されている。supervised なのは `NatsManager` / `MqttManager` actor だけで、各 source worker と FFI 接続プロセスは manager が `spawn_unlinked` で起動・監視する。broker 障害・再接続・worker の kill は worker / manager 内で処理され、RootSupervisor を再起動ループさせない。worker が落ちた場合は manager が capped backoff (250ms〜5000ms) で再起動する。Source の追加・削除・設定変更は manager が live config snapshot を定期照合して行う。NATS / MQTT の manager と worker は共通の実行基盤 (`source_manager.gleam` / `source_worker.gleam`) を共有し、reconcile 間隔・capped backoff・shutdown 停止・共通ログ/メトリクスを揃える。`source_worker` は `source_start` の連続失敗にも 250ms〜5000ms の capped backoff を適用し(成功でリセット)、確立済み接続プロセスの終了検知は従来どおり即時再起動する。NATS / MQTT の Erlang FFI は broker URL 解析・TCP/TLS connect・socket/backoff・publish error 変換・source control を `src/vectum_transport_ffi.erl` に共有し、プロトコル解析と接続ループだけを各 FFI に残す。FFI から届く生イベントと worker コマンドは `source_event.gleam` で必須フィールドと型を厳密に検証してデコードし、不正なものはデフォルト補完せず破棄する。NATS と MQTT の manager は独立して共存し、互いの障害に影響しない。
 
-設定も `config_store` が live snapshot として persistent_term に丸ごと保持する。起動時に `config_store.publish` で初期設定を公開し、Ingress はリクエスト冒頭、Dispatcher は tick 冒頭でそれぞれ 1 回読む。SIGHUP は専用 reloader に直列化され、起動時に解決した設定パスを完全に read / parse / validate し、immutable 設定(`server.host` / `server.port` / `storage.path`)の差分がないことを確認したときだけ snapshot を atomic に差し替える。失敗時は旧設定を維持する(#40)。
+設定も `config_store` が live snapshot として persistent_term に丸ごと保持する。起動時に `config_store.publish` で初期設定を公開し、Ingress はリクエスト冒頭、Dispatcher は tick 冒頭でそれぞれ 1 回読む。SIGHUP は専用 reloader に直列化され、起動時に解決した設定パスを完全に read / parse / validate し、immutable 設定(`server.host` / `server.port` / `storage.path`)の差分がないことを確認したときだけ snapshot を atomic に差し替える。失敗時は旧設定を維持する(#40)。起動時の reloader 準備は ready を最大 5 秒待ち、タイムアウト時は起動プロセスを kill して `ReloaderStartTimeout` を返し、サーバーは起動エラーで exit 1 する(#98)。
 
 Destination 単位の Supervisor ではなく、共有 worker pool + SQLite claim を採用している。詳細は [decisions.md](./decisions.md)。
 
@@ -93,17 +93,18 @@ Destination 単位の Supervisor ではなく、共有 worker pool + SQLite clai
 | `mqtt_ffi` / `mqtt_source` / `mqtt_manager` | MQTT 3.1.1 クライアント FFI、source worker、source 管理 (#33) |
 | `source_manager` / `source_worker` / `source_event` | NATS / MQTT 共通の source 管理・worker 実行基盤と FFI イベント厳密デコーダ (#95) |
 | `publish_error` | NATS / MQTT publish FFI の型付きエラー (`Timeout` / `Permanent` / `Retryable`) 境界 (#96) |
+| `vectum_transport_ffi.erl` | NATS / MQTT FFI 共有の broker URL 解析・TCP/TLS connect・socket/backoff・publish error 変換・source control ヘルパー (#99) |
 | `metrics` / `log` | 観測 |
 | `registry` / `supervisor` | actor 参照の共有と監視木 |
 | `cli` / `app` | CLI と起動 |
 
-Basic Replay は HTTP Ingress を経由せず、`storage` から保存済み Event を読み出して `route.plan_deliveries` で現行ルール(フィルタ・condition・transform)を再評価し、`storage.accept_with_payloads` と同じトランザクションで新しい Event と pending Delivery を書き込む。元の Event / Delivery は変更しない。
+Basic Replay は HTTP Ingress を経由せず、`storage` から保存済み Event を読み出して `route.plan_deliveries` で現行ルール(フィルタ・condition・transform)を再評価し、`storage.accept_with_payloads` と同じトランザクションで新しい Event と pending Delivery を書き込む。元の Event / Delivery は変更しない。`storage.get_event` / `call_get_event` は型付きの `EventReadError` (`EventNotFound` / `EventCorrupt(detail)` / `EventUnavailable(error)`) を返し、`replay`・`dispatcher`・`events show` は SQLite のエラー文字列ではなくこの型で欠損/破損/障害を分岐する。`EventCorrupt.detail` は固定の非漏洩メッセージ(`event payload is not valid JSON` / `event metadata is not a JSON object of strings`)で、corrupt/unavailable は成功扱いにしない(#98)。
 
 Event Transformation(#35) は `transform` の純関数と `route.plan_deliveries` で構成し、Transport Adapter に依存させない。受理時(HTTP Ingress なら `accept.normalize`、NATS Source なら `accept.normalize_nats`、MQTT Source なら `accept.normalize_mqtt`)に route ごとの変換を適用して destination ごとの outbound Envelope JSON を作り、`storage.accept_with_payloads` が元 Event と一緒に `deliveries.payload` へ保存する。Dispatcher は保存済み payload(無ければ元 Event から構築)を HTTP POST、NATS publish、または MQTT publish するだけで、変換ロジックを Transport 側に持たない。変換失敗や destination 衝突は受理前に `422` で拒否される。
 
 ## NATS Adapter (#34)
 
-`src/vectum_nats_ffi.erl` は外部依存なしの最小 Core NATS クライアント(Erlang `gen_tcp`/`ssl` + OTP `json`)。NATS Source の接続プロセスは INFO → CONNECT → SUB → PING/PONG を処理し、部分/連結 TCP フレームをストリーム解析する。切断時は capped exponential backoff (500ms〜5000ms) で再接続して再 SUB する。受信 MSG は owner の Gleam worker へ渡され(FFI イベントは `source_event` で厳密にデコード)、`accept.normalize_nats` → `route.plan_deliveries` → `ingest.persist` を経て HTTP と同じ SQLite transaction・metrics・ログで永続化される。metadata には `nats.subject` / 任意で `nats.reply` / `nats.queue_group` が小文字キーで入る。
+`src/vectum_nats_ffi.erl` は外部依存なしの最小 Core NATS クライアント(Erlang `gen_tcp`/`ssl` + OTP `json`)。NATS Source の接続プロセスは INFO → CONNECT → SUB → PING/PONG を処理し、部分/連結 TCP フレームをストリーム解析する。切断時は capped exponential backoff (500ms〜5000ms) で再接続して再 SUB する。受信 MSG は owner の Gleam worker へ渡され(FFI イベントは `source_event` で厳密にデコード)、`accept.normalize_nats` → `route.plan_deliveries` → `ingest.persist` を経て HTTP と同じ SQLite transaction・metrics・ログで永続化される。metadata には `nats.subject` / 任意で `nats.reply` / `nats.queue_group` が小文字キーで入る。broker URL の解析は config/MQTT と同じ規則(credentials・query・fragment・`/` 以外の path を拒否、末尾 `/` は許容)で、FFI を直接呼ぶ場合も同じ検証を通る(#99)。
 
 NATS Destination は `delivery.NatsOutgoing` として配送され、Dispatcher worker が 1 回の試行ごとに接続 → INFO → CONNECT → PUB → PING/PONG 確認 → 切断を行う。成功は `Published`、timeout は `TimedOut`、接続/プロトコルエラーは retry 対象、認証・権限エラーや server の `max_payload` 超過は permanent failure として即 dead-letter になる。publish FFI の失敗は `publish_error.PublishError` (`Timeout` / `Permanent` / `Retryable`) として delivery へ渡され、既存の `last_error` / ログ文言を維持したまま分類される。Core NATS 自体は永続化も Ack も持たないため、Vectum の at-least-once 保証は「受理済み Event を dead-letter になるまで再試行する」ことで実現し、再送時の重複は Consumer が Envelope の `id` で冪等処理する前提。
 

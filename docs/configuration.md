@@ -399,6 +399,7 @@ auth_bearer_env = "NOTIFY_API_TOKEN"
 - NATS source の `subject` が wildcard 規則(`*` token、最終 `>` token)を満たし、NATS destination の `subject` が concrete であること
 - NATS source の `type_from_json` / `type_fixed` のいずれかが設定され(空・空白のみ不可)、`type_from_json` は有効な dotted path で、`queue_group` が有効であること
 - MQTT `broker` が `mqtt://` / `mqtts://` で、ホスト・port が有効、URL 内に credentials や path/query/fragment がないこと
+- NATS / MQTT の FFI も同じ broker URL 規則で解析し、直接呼び出した場合も credentials・query・fragment・`/` 以外の path を拒否する(末尾 `/` は許容)
 - MQTT source の `topic` が wildcard 規則(`+` は level 全体、`#` は最終 level かつ level 全体)を満たし、MQTT destination の `topic` が concrete であること
 - MQTT `qos` が `0` または `1` であること(QoS 2 は明示的にエラー)、`keepalive` が 1〜65535、`client_id` が非空・空白/制御文字なし・65535 bytes 以下であること
 - MQTT source の `type_from_json` / `type_fixed` のいずれかが設定され(空・空白のみ不可、`type_from_json` は有効な dotted path)、`retain` は destination 専用のため source では設定エラーであること

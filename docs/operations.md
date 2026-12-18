@@ -62,6 +62,8 @@ vectum deliveries show <delivery-id> --config router.toml
 読み取り専用接続で SELECT のみを行い、retry や削除などの操作は
 `dead retry` / `dead delete` を使う。DB に既知の status 以外の値が混入している行がある場合、参照コマンドはその行を `pending` とみなさず読み出しエラーで終了する。
 
+`events show` は Event の欠損(`no event with id <id>`)、保存 payload/metadata の JSON 破損(`failed to load event <id>: corrupt event: <detail>`)、storage 障害(`failed to load event <id>: ...`)を区別して終了コード 1 で終わる。corrupt detail は固定の非漏洩文言(`event payload is not valid JSON` / `event metadata is not a JSON object of strings`)。dispatcher も欠損/破損/障害を型で区別し、破損・障害は成功扱いせず通常の retry/dead-letter ポリシーに従う(`delivery_failed` ログの error は `corrupt event: ...` / `event unavailable: ...`)(#98)。
+
 ## Basic Replay (#32)
 
 保存済み Event を再投入したい場合は `vectum events replay <event-id>` を使う。
@@ -159,6 +161,7 @@ docker kill --signal=HUP <container>
   なる。destination を戻してから `vectum dead retry <delivery-id>` で再配送できる。
 - 変更可能な項目と既存 Delivery の意味論は
   [configuration.md](./configuration.md#configuration-hot-reload-40) を参照。
+- 起動時の reloader 準備は ready を最大 5 秒待ち、タイムアウト時は起動プロセスを kill して `failed to start config reloader: ready timeout` で exit 1 する(#98)。
 - shutdown 開始後の SIGHUP は無視される。SIGTERM / SIGINT の graceful shutdown は
   従来どおり。
 
@@ -199,6 +202,9 @@ LB や orchestrator は `/ready` を drain・再起動判定に使い、`/health
 - NATS source は broker 障害・切断時に capped backoff (500ms〜5000ms) で自動再接続し、
   同じ subject を再購読する。broker が起動する前から vectum を起動しておいても、
   broker 起動後に接続・処理を開始する
+- `source_start` (FFI 接続プロセスの起動) が連続失敗した場合は 250ms〜5000ms の capped
+  backoff で再試行し、成功で失敗状態をリセットする。失敗時は `nats_error` ログを出し、
+  確立済み接続プロセスの終了検知は即時再起動する(#99)
 - broker 障害や NATS worker の kill は HTTP Ingress / Dispatcher / Storage を止めない。
   NatsManager が worker を再起動し、`/health`・`/ready`・`/metrics` と HTTP POST は
   通常どおり応答する。NATS 接続状態は `/ready` には含めない(readiness は受付・DB のみ)
@@ -235,6 +241,9 @@ LB や orchestrator は `/ready` を drain・再起動判定に使い、`/health
   同じ topic filter を再購読する。keepalive 間隔 (既定 60 秒) で PINGREQ を送り、
   PINGRESP が返らなければ再接続する。broker が起動する前から vectum を起動しておいても、
   broker 起動後に接続・処理を開始する
+- `source_start` (FFI 接続プロセスの起動) が連続失敗した場合は 250ms〜5000ms の capped
+  backoff で再試行し、成功で失敗状態をリセットする。失敗時は `mqtt_error` ログを出し、
+  確立済み接続プロセスの終了検知は即時再起動する(#99)
 - broker 障害や MQTT worker の kill は HTTP Ingress / Dispatcher / Storage / NATS Adapter を
   止めない。MqttManager が worker を再起動し、`/health`・`/ready`・`/metrics` と HTTP POST は
   通常どおり応答する。MQTT 接続状態は `/ready` には含めない(readiness は受付・DB のみ)
