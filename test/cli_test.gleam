@@ -1,5 +1,6 @@
 import gleam/dict
 import gleam/dynamic/decode
+import gleam/int
 import gleam/option.{None, Some}
 import gleam/string
 import simplifile
@@ -492,6 +493,182 @@ events_days = 1
   let assert Ok(_) = sqlight.close(after)
 
   let _ = simplifile.delete(config_path)
+  remove_cli_prune_files(db_path)
+}
+
+/// 500 件を超える古い succeeded 行を 1 トランザクションで seed する。
+/// 1 イベントに destination の異なる Delivery を多数ぶら下げ、最後に
+/// 全 Delivery が消えたら孤児 Event も削除対象になる。
+fn seed_cli_large_prune_db(
+  conn: sqlight.Connection,
+  now_ms: Int,
+  count: Int,
+) -> Nil {
+  let old = now_ms - 2 * 86_400_000
+  let assert Ok(Nil) = sqlight.exec("begin immediate", conn)
+  let assert Ok(_) =
+    sqlight.query(
+      "insert into events
+       (id, source, event_type, timestamp, received_at, payload, metadata)
+       values ('e-large', 'internal', 'ping', '2026-01-01T00:00:00.000Z', ?, '{}', '{}')",
+      on: conn,
+      with: [sqlight.int(old)],
+      expecting: decode.success(Nil),
+    )
+  seed_cli_large_prune_rows(conn, old, 1, count)
+  let assert Ok(Nil) = sqlight.exec("commit", conn)
+  Nil
+}
+
+fn seed_cli_large_prune_rows(
+  conn: sqlight.Connection,
+  old: Int,
+  i: Int,
+  count: Int,
+) -> Nil {
+  case i > count {
+    True -> Nil
+    False -> {
+      let id = "d-large-" <> int.to_string(i)
+      let destination = "dest-" <> int.to_string(i)
+      let assert Ok(_) =
+        sqlight.query(
+          "insert into deliveries
+           (id, event_id, destination, status, attempts, next_attempt_at,
+            last_attempt_at, last_error, created_at, updated_at)
+           values (?, 'e-large', ?, 'succeeded', 0, 0, null, null, ?, ?)",
+          on: conn,
+          with: [
+            sqlight.text(id),
+            sqlight.text(destination),
+            sqlight.int(old),
+            sqlight.int(old + i),
+          ],
+          expecting: decode.success(Nil),
+        )
+      seed_cli_large_prune_rows(conn, old, i + 1, count)
+    }
+  }
+}
+
+/// 手動 prune は 500 件ずつ複数バッチで実行し、合計件数は従来の
+/// 一括 prune と同じ表示になる。最後の short batch で孤児 Event も消える。
+pub fn cli_prune_live_runs_multiple_batches_and_totals_match_test() {
+  let config_path = "tmp/vectum-cli-prune-large-test.toml"
+  let db_path = "tmp/vectum-cli-prune-large-test.db"
+  let _ = simplifile.create_directory("tmp")
+  remove_cli_prune_files(db_path)
+  let _ = simplifile.delete(config_path)
+
+  let total = storage.prune_batch_size + 1
+  let config_text =
+    "
+[storage]
+path = \"tmp/vectum-cli-prune-large-test.db\"
+
+[retention]
+succeeded_days = 1
+dead_letter_days = 0
+events_days = 1
+"
+  let assert Ok(_) = simplifile.write(config_path, config_text)
+
+  let now = clock.now_ms()
+  let assert Ok(conn) = storage.connect(db_path)
+  let assert Ok(_) = storage.migrate(conn)
+  seed_cli_large_prune_db(conn, now, total)
+  let assert Ok(_) = sqlight.close(conn)
+
+  let dry_output =
+    capture_output(fn() {
+      app.run_command(["prune", "--dry-run", "--config", config_path])
+      Nil
+    })
+  assert string.contains(
+    dry_output,
+    "would delete "
+      <> int.to_string(total)
+      <> " deliveries and 1 events (dry-run; no changes made)",
+  )
+  let assert Ok(check) = sqlight.open(db_path)
+  assert scalar(check, "select count(*) from deliveries") == total
+  assert scalar(check, "select count(*) from events") == 1
+  let assert Ok(_) = sqlight.close(check)
+
+  let live_output =
+    capture_output(fn() {
+      app.run_command(["prune", "--config", config_path])
+      Nil
+    })
+  assert string.contains(
+    live_output,
+    "succeeded_deliveries\t" <> int.to_string(total),
+  )
+  assert string.contains(
+    live_output,
+    "deleted " <> int.to_string(total) <> " deliveries and 1 events",
+  )
+  let assert Ok(after) = sqlight.open(db_path)
+  assert scalar(after, "select count(*) from deliveries") == 0
+  assert scalar(after, "select count(*) from events") == 0
+  let assert Ok(_) = sqlight.close(after)
+
+  let _ = simplifile.delete(config_path)
+  remove_cli_prune_files(db_path)
+}
+
+/// バッチ途中で storage エラーになった場合、ループは成功扱いせず
+/// コミット済みの partial counts とエラーを返し、CLI メッセージにも
+/// 部分削除件数が入る。SQLite trigger で 2 バッチ目だけを失敗させる。
+pub fn prune_batch_loop_reports_partial_counts_on_mid_run_failure_test() {
+  let db_path = "tmp/vectum-cli-prune-fail-test.db"
+  let _ = simplifile.create_directory("tmp")
+  remove_cli_prune_files(db_path)
+  let now = 100 * 86_400_000
+  let total = storage.prune_batch_size + 1
+  let assert Ok(conn) = storage.connect(db_path)
+  let assert Ok(_) = storage.migrate(conn)
+  seed_cli_large_prune_db(conn, now, total)
+  let fail_id = "d-large-" <> int.to_string(total)
+  let assert Ok(_) =
+    sqlight.query("create trigger fail_second_batch before delete on deliveries
+       when old.id = '" <> fail_id <> "'
+       begin select raise(abort, 'injected batch failure'); end", on: conn, with: [], expecting: decode.success(
+      Nil,
+    ))
+
+  let retention =
+    storage.Retention(succeeded_days: 1, dead_letter_days: 0, events_days: 1)
+  let result =
+    app.prune_batch_loop(
+      fn() {
+        storage.prune_batch(conn, now, retention, storage.prune_batch_size)
+      },
+      storage.PruneCounts(succeeded: 0, dead_letter: 0, events: 0),
+    )
+  case result {
+    Ok(_) -> panic as "expected second batch to fail"
+    Error(#(partial, error)) -> {
+      assert partial
+        == storage.PruneCounts(
+          succeeded: storage.prune_batch_size,
+          dead_letter: 0,
+          events: 0,
+        )
+      let message = app.prune_partial_failure_message(partial, error)
+      assert string.contains(
+        message,
+        "partially deleted "
+          <> int.to_string(storage.prune_batch_size)
+          <> " deliveries and 0 events",
+      )
+      assert string.contains(message, "injected batch failure")
+    }
+  }
+  // 1 バッチ目はコミット済み、失敗した 2 バッチ目はロールバック済み
+  assert scalar(conn, "select count(*) from deliveries") == 1
+  assert scalar(conn, "select count(*) from events") == 1
+  let assert Ok(_) = sqlight.close(conn)
   remove_cli_prune_files(db_path)
 }
 

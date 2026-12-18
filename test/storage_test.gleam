@@ -130,6 +130,160 @@ pub fn reap_stale_delivering_moves_only_old_rows_test() {
   let assert Ok(0) = storage.reap_stale_delivering(conn, 2000, 4000)
 }
 
+/// 宛先別閾値: 同じ DB 内でも速い宛先の stale 行は遅い宛先を待たずに
+/// 再キューされ、同じ宛先の複数行は同じ閾値で扱われる。
+pub fn reap_stale_with_thresholds_reaps_fast_destination_first_test() {
+  use conn <- with_db
+  insert_event_at(conn, "e-fast-1", 1000)
+  insert_event_at(conn, "e-fast-2", 1000)
+  insert_event_at(conn, "e-slow", 1000)
+  insert_event_at(conn, "e-pending", 1000)
+  insert_delivery_at(conn, "d-fast-1", "e-fast-1", "fast", "delivering", 1000)
+  insert_delivery_at(conn, "d-fast-2", "e-fast-2", "fast", "delivering", 1000)
+  insert_delivery_at(conn, "d-slow", "e-slow", "slow", "delivering", 1000)
+  // 対象外 status は古くても触らない
+  insert_delivery_at(conn, "d-pending", "e-pending", "fast", "pending", 1000)
+
+  let thresholds = [#("fast", 10_000), #("slow", 120_000)]
+  // fast はちょうど 10s 経過で stale、slow はまだ delivering のまま
+  let assert Ok(2) =
+    storage.reap_stale_delivering_with_thresholds(
+      conn,
+      thresholds,
+      120_000,
+      11_000,
+    )
+  let assert Ok(d_fast_1) = storage.get_delivery(conn, "d-fast-1")
+  let assert Ok(d_fast_2) = storage.get_delivery(conn, "d-fast-2")
+  let assert Ok(d_slow) = storage.get_delivery(conn, "d-slow")
+  assert d_fast_1.status == storage.Pending
+  assert d_fast_2.status == storage.Pending
+  assert d_slow.status == storage.Delivering
+
+  // slow も自身の閾値 120s に達したら次の reaper で再キューされる
+  let assert Ok(1) =
+    storage.reap_stale_delivering_with_thresholds(
+      conn,
+      thresholds,
+      120_000,
+      121_000,
+    )
+  let assert Ok(d_slow_after) = storage.get_delivery(conn, "d-slow")
+  assert d_slow_after.status == storage.Pending
+  let assert Ok(d_pending) = storage.get_delivery(conn, "d-pending")
+  assert d_pending.status == storage.Pending
+  assert d_pending.updated_at == 1000
+}
+
+/// 閾値ちょうどの境界: now - updated_at >= threshold で stale と判定する。
+pub fn reap_stale_with_thresholds_boundary_is_inclusive_test() {
+  use conn <- with_db
+  insert_event_at(conn, "e-edge", 5000)
+  insert_delivery_at(conn, "d-edge", "e-edge", "fast", "delivering", 5000)
+  let thresholds = [#("fast", 10_000)]
+  let assert Ok(0) =
+    storage.reap_stale_delivering_with_thresholds(
+      conn,
+      thresholds,
+      120_000,
+      14_999,
+    )
+  let assert Ok(1) =
+    storage.reap_stale_delivering_with_thresholds(
+      conn,
+      thresholds,
+      120_000,
+      15_000,
+    )
+  let assert Ok(d) = storage.get_delivery(conn, "d-edge")
+  assert d.status == storage.Pending
+  assert d.updated_at == 15_000
+}
+
+/// 現在の config に無い destination(削除済み等)は fallback 閾値を使う。
+/// 閾値表が空の場合も同じく fallback のみで判定する。
+pub fn reap_stale_with_thresholds_uses_fallback_for_unknown_destination_test() {
+  use conn <- with_db
+  insert_event_at(conn, "e-removed", 1000)
+  insert_delivery_at(
+    conn,
+    "d-removed",
+    "e-removed",
+    "removed",
+    "delivering",
+    1000,
+  )
+  let thresholds = [#("fast", 10_000)]
+  // fast の閾値 10s を過ぎても fallback 120s 未満なので残る
+  let assert Ok(0) =
+    storage.reap_stale_delivering_with_thresholds(
+      conn,
+      thresholds,
+      120_000,
+      11_001,
+    )
+  let assert Ok(still) = storage.get_delivery(conn, "d-removed")
+  assert still.status == storage.Delivering
+  // fallback 120s ちょうどで再キュー
+  let assert Ok(1) =
+    storage.reap_stale_delivering_with_thresholds(
+      conn,
+      thresholds,
+      120_000,
+      121_000,
+    )
+  let assert Ok(reaped) = storage.get_delivery(conn, "d-removed")
+  assert reaped.status == storage.Pending
+
+  // 閾値表が空なら全 destination が fallback 判定
+  insert_event_at(conn, "e-removed-2", 2000)
+  insert_delivery_at(
+    conn,
+    "d-removed-2",
+    "e-removed-2",
+    "other",
+    "delivering",
+    2000,
+  )
+  let assert Ok(0) =
+    storage.reap_stale_delivering_with_thresholds(conn, [], 10_000, 11_999)
+  let assert Ok(1) =
+    storage.reap_stale_delivering_with_thresholds(conn, [], 10_000, 12_000)
+  let assert Ok(reaped_2) = storage.get_delivery(conn, "d-removed-2")
+  assert reaped_2.status == storage.Pending
+}
+
+/// 宛先名はすべて placeholder で渡され、SQL 断片として解釈されない。
+pub fn reap_stale_with_thresholds_parameterizes_destination_names_test() {
+  use conn <- with_db
+  let evil = "x' or '1'='1"
+  let drop = "x'; drop table deliveries; --"
+  insert_event_at(conn, "e-evil", 1000)
+  insert_delivery_at(conn, "d-evil", "e-evil", evil, "delivering", 1000)
+  insert_event_at(conn, "e-drop", 1000)
+  insert_delivery_at(conn, "d-drop", "e-drop", drop, "delivering", 1000)
+  insert_event_at(conn, "e-other", 1000)
+  insert_delivery_at(conn, "d-other", "e-other", "x", "delivering", 1000)
+  // evil と drop だけ閾値 10s。x は fallback 120s で対象外。
+  let thresholds = [#(evil, 10_000), #(drop, 10_000)]
+  let assert Ok(2) =
+    storage.reap_stale_delivering_with_thresholds(
+      conn,
+      thresholds,
+      120_000,
+      11_000,
+    )
+  let assert Ok(d_evil) = storage.get_delivery(conn, "d-evil")
+  let assert Ok(d_drop) = storage.get_delivery(conn, "d-drop")
+  let assert Ok(d_other) = storage.get_delivery(conn, "d-other")
+  assert d_evil.status == storage.Pending
+  assert d_drop.status == storage.Pending
+  assert d_other.status == storage.Delivering
+  // テーブルと行は破壊されていない
+  let assert Ok(all) = storage.list_deliveries(conn, None, None, 100)
+  assert list.length(all) == 3
+}
+
 /// actor 再起動相当では recover が走らず、delivering が保持されること。
 pub fn actor_start_does_not_recover_test() {
   let path = "tmp/vectum-recover-test.db"

@@ -85,6 +85,99 @@ pub fn stale_after_uses_longest_destination_timeout_test() {
   assert dispatcher.stale_after_ms(config) == 120_000
 }
 
+pub fn stale_thresholds_are_per_destination_and_floor_at_ten_seconds_test() {
+  let config =
+    base(10_000, [
+      dest("fast", Some(5000)),
+      dest("slow", Some(60_000)),
+      dest("default", None),
+    ])
+  assert dispatcher.stale_thresholds(config)
+    == [#("fast", 10_000), #("slow", 120_000), #("default", 20_000)]
+
+  // 3s/4s ×2 = 6s/8s だが最低 10s
+  let low = base(3000, [dest("tiny", None), dest("slower", Some(4000))])
+  assert dispatcher.stale_thresholds(low)
+    == [#("tiny", 10_000), #("slower", 10_000)]
+
+  // Destination が無ければ閾値表も空(フォールバックのみ)
+  assert dispatcher.stale_thresholds(base(3000, [])) == []
+}
+
+/// 同じ DB に fast/slow/削除済み destination の delivering が同居しても、
+/// fast は遅い destination を待たずに自身の閾値で reaper される。
+/// 削除済み destination は global stale_after_ms (slow の 120s) を使う。
+pub fn reap_stale_uses_per_destination_thresholds_test() {
+  let assert Ok(store) = storage.start(":memory:")
+  let config =
+    base(10_000, [dest("fast", Some(5000)), dest("slow", Some(60_000))])
+  let assert Ok(_) =
+    storage.call_accept(
+      store,
+      evt("evt-reap-dest"),
+      ["fast", "slow", "removed"],
+      1000,
+      ["d-fast", "d-slow", "d-removed"],
+    )
+  // claim で updated_at = 1001。全行 delivering。
+  let assert Ok(claimed) = storage.call_claim_due(store, 1000, 10)
+  assert list.length(claimed) == 3
+
+  // fast の閾値 10_000 ちょうど: fast だけ再キュー、slow と removed は残る
+  let assert Ok(1) = dispatcher.reap_stale(store, config, 1001 + 10_000)
+  let assert Ok(d_fast) = storage.call_get_delivery(store, "d-fast")
+  let assert Ok(d_slow) = storage.call_get_delivery(store, "d-slow")
+  let assert Ok(d_removed) = storage.call_get_delivery(store, "d-removed")
+  assert d_fast.status == storage.Pending
+  assert d_slow.status == storage.Delivering
+  assert d_removed.status == storage.Delivering
+
+  // slow の 120s (= fallback でもある) に達したら両方再キュー
+  let assert Ok(2) = dispatcher.reap_stale(store, config, 1001 + 120_000)
+  let assert Ok(d_slow2) = storage.call_get_delivery(store, "d-slow")
+  let assert Ok(d_removed2) = storage.call_get_delivery(store, "d-removed")
+  assert d_slow2.status == storage.Pending
+  assert d_removed2.status == storage.Pending
+}
+
+/// config の timeout が変われば次の reaper 実行から新しい閾値が使われる。
+pub fn reap_stale_reflects_updated_config_thresholds_test() {
+  let assert Ok(store) = storage.start(":memory:")
+  let config_short =
+    base(10_000, [dest("reload", Some(5000)), dest("slow", Some(60_000))])
+  let config_long =
+    base(10_000, [
+      dest("reload", Some(60_000)),
+      dest("slow", Some(60_000)),
+    ])
+  let assert Ok(_) =
+    storage.call_accept(store, evt("evt-reap-hot"), ["reload", "slow"], 1000, [
+      "d-reload",
+      "d-slow",
+    ])
+  let assert Ok(_) = storage.call_claim_due(store, 1000, 10)
+
+  // 旧 config なら reload (閾値 10s) が stale、slow は残る
+  let assert Ok(1) = dispatcher.reap_stale(store, config_short, 1001 + 10_000)
+  let assert Ok(d_reload) = storage.call_get_delivery(store, "d-reload")
+  assert d_reload.status == storage.Pending
+  let assert Ok(d_slow) = storage.call_get_delivery(store, "d-slow")
+  assert d_slow.status == storage.Delivering
+
+  // 再度 claim して reload を delivering に戻す(updated_at = 11_002)
+  let assert Ok(_) = storage.call_claim_due(store, 11_001, 10)
+  // hot reload 後は reload の閾値も 120s に上がるため 10s では reaper されない
+  let assert Ok(0) = dispatcher.reap_stale(store, config_long, 11_002 + 10_000)
+  let assert Ok(d_reload2) = storage.call_get_delivery(store, "d-reload")
+  assert d_reload2.status == storage.Delivering
+  // 120s で両方再キュー(低速行も同じ 120s 閾値)
+  let assert Ok(2) = dispatcher.reap_stale(store, config_long, 11_002 + 120_000)
+  let assert Ok(d_reload3) = storage.call_get_delivery(store, "d-reload")
+  let assert Ok(d_slow2) = storage.call_get_delivery(store, "d-slow")
+  assert d_reload3.status == storage.Pending
+  assert d_slow2.status == storage.Pending
+}
+
 // ---- concurrency 上限の検証 ----
 
 const cap_toml = "
