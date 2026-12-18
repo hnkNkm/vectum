@@ -3,6 +3,7 @@ import gleam/int
 import gleam/list
 import gleam/otp/actor
 import gleam/string
+import vectum/rpc
 
 pub type Metrics {
   Metrics(subject: Subject(Message))
@@ -159,31 +160,13 @@ pub fn record_retention_prune_in_flight(
   process.send(metrics.subject, RetentionPruneInFlight(in_flight))
 }
 
-/// process.call は応答なし・先方死で panic するため、監視付き select で待つ。
-/// 輸送失敗は Error にして返し、呼出側(/metrics・監視木)は落とさない。
-type CallOutcome {
-  CallReply(Snapshot)
-  CalleeDown
-}
-
+/// 使い捨てリレー経由・監視付きでタイムアウト待ちする。遅延応答は
+/// 呼出側のメールボックスに残さない。輸送失敗は Error にして返し、
+/// 呼出側(/metrics・監視木)は落とさない。
 pub fn snapshot(metrics: Metrics) -> Result(Snapshot, Nil) {
-  let reply_subject = process.new_subject()
-  case process.subject_owner(metrics.subject) {
+  case rpc.call(metrics.subject, 1000, fn(reply) { Read(reply:) }) {
+    Ok(snapshot) -> Ok(snapshot)
     Error(_) -> Error(Nil)
-    Ok(callee) -> {
-      let monitor = process.monitor(callee)
-      process.send(metrics.subject, Read(reply_subject))
-      let selector =
-        process.new_selector()
-        |> process.select_map(reply_subject, CallReply)
-        |> process.select_specific_monitor(monitor, fn(_) { CalleeDown })
-      let outcome = process.selector_receive(selector, 1000)
-      process.demonitor_process(monitor)
-      case outcome {
-        Ok(CallReply(snap)) -> Ok(snap)
-        _ -> Error(Nil)
-      }
-    }
   }
 }
 

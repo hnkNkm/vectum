@@ -2,7 +2,7 @@ import gleam/dict
 import gleam/dynamic/decode
 import gleam/erlang/process
 import gleam/list
-import gleam/option.{None, Some}
+import gleam/option.{type Option, None, Some}
 import gleam/otp/actor
 import gleam/string
 import simplifile
@@ -893,6 +893,8 @@ pub fn prune_worker_singleton_survives_dispatcher_restart_test() {
         2000,
       )
       kill_actor_pid(pid2)
+      wait_until(fn() { !process.is_alive(pid2) }, 2000)
+      drain_store_messages(store_subject)
       Nil
     })
 
@@ -951,6 +953,8 @@ pub fn prune_stops_between_batches_when_shutting_down_test() {
       // 中断後は次バッチを要求しない(shutdown 中なので tick も claim しない)
       assert drain_without_prune(store_subject, clock.now_ms() + 300)
       kill_actor_pid(pid)
+      wait_until(fn() { !process.is_alive(pid) }, 2000)
+      drain_store_messages(store_subject)
       Nil
     })
 
@@ -1012,9 +1016,12 @@ pub fn prune_worker_panic_releases_task_and_logs_failure_test() {
         2000,
       )
       kill_actor_pid(pid)
+      wait_until(fn() { !process.is_alive(pid) }, 2000)
+      drain_store_messages(store_subject)
       Nil
     })
 
+  assert string.contains(logs, "retention_prune_failed")
   assert string.contains(logs, "retention_prune_failed")
   assert string.contains(logs, "prune worker panicked")
   assert !string.contains(logs, "retention_pruned")
@@ -1271,6 +1278,272 @@ pub fn prune_storage_failure_increments_failure_metric_once_test() {
   let assert Ok(snap) = metrics.snapshot(m)
   assert snap.retention_prune_failures == 1
   assert snap.retention_prune_in_flight == 0
+  kill_actor_subject(m.subject)
+  restore_registry(saved_registry)
+  restore_shutdown(saved_shutdown)
+}
+
+// ---- claim deadline tracking / hot reload / prune panic parity ----
+
+pub fn claim_deadlines_follow_effective_timeouts_and_budget_test() {
+  let cfg =
+    base(10_000, [
+      dest("fast", Some(5000)),
+      dest("slow", Some(60_000)),
+      dest("default", None),
+    ])
+  let now = 5000
+  let expected_fast = storage.claim_deadline_at(now, 5000)
+  let expected_slow = storage.claim_deadline_at(now, 60_000)
+  let expected_default = storage.claim_deadline_at(now, 10_000)
+  assert dispatcher.claim_deadlines(cfg, now)
+    == [
+      #("fast", expected_fast),
+      #("slow", expected_slow),
+      #("default", expected_default),
+    ]
+  assert dispatcher.claim_fallback_deadline(cfg, now)
+    == storage.claim_deadline_at(now, 60_000)
+}
+
+/// 実 store を使い、dispatcher.tick が claim 時に config から計算した
+/// 宛先別 deadline とフォールバックを storage へ渡すこと。
+pub fn tick_passes_claim_deadlines_from_config_test() {
+  let cfg = base(10_000, [dest("fast", Some(5000)), dest("slow", Some(60_000))])
+  let assert Ok(m) = metrics.start()
+  let ready: process.Subject(process.Subject(storage.Message)) =
+    process.new_subject()
+  let captured: process.Subject(#(Int, List(#(String, Int)), Option(Int))) =
+    process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      let subject: process.Subject(storage.Message) = process.new_subject()
+      process.send(ready, subject)
+      case process.receive(subject, 2000) {
+        Ok(storage.ClaimDue(
+          reply:,
+          now_ms:,
+          deadlines:,
+          fallback_deadline_ms:,
+          ..,
+        )) -> {
+          process.send(captured, #(now_ms, deadlines, fallback_deadline_ms))
+          process.send(reply, Ok([]))
+        }
+        _ -> panic as "expected ClaimDue"
+      }
+      Nil
+    })
+  let assert Ok(subject) = process.receive(ready, 1000)
+  let store = storage.Store(subject)
+  let assert Ok(0) = dispatcher.tick(cfg, store, m, fast_send)
+  let assert Ok(#(now_ms, deadlines, fallback_deadline_ms)) =
+    process.receive(captured, 2000)
+  assert deadlines == dispatcher.claim_deadlines(cfg, now_ms)
+  assert fallback_deadline_ms
+    == Some(dispatcher.claim_fallback_deadline(cfg, now_ms))
+  kill_actor_subject(m.subject)
+}
+
+/// body 取得(最大 10s)+送信(timeout)+mark(最大 10s)の予算を claim 期限が
+/// 覆うため、旧来の 10s 閾値を過ぎても live claim を reap しないこと。
+pub fn claim_deadline_covers_slow_body_and_send_budget_test() {
+  let assert Ok(store) = storage.start(":memory:")
+  let cfg = base(10_000, [dest("slow", Some(5000))])
+  let assert Ok(_) =
+    storage.call_accept(store, evt("evt-slow-budget"), ["slow"], 1000, [
+      "d-slow-budget",
+    ])
+  let t0 = 1000
+  let assert Ok(_) =
+    storage.call_claim_due_with_deadlines(
+      store,
+      t0,
+      10,
+      dispatcher.claim_deadlines(cfg, t0),
+      dispatcher.claim_fallback_deadline(cfg, t0),
+    )
+  let deadline = storage.claim_deadline_at(t0, 5000)
+  // 旧閾値 10s は過ぎ、body read 10s + send 5s も過ぎた時点でも期限前
+  assert dispatcher.reap_stale(store, cfg, t0 + 10_000 + 5000) == Ok(0)
+  assert dispatcher.reap_stale(store, cfg, deadline - 1) == Ok(0)
+  assert dispatcher.reap_stale(store, cfg, deadline) == Ok(1)
+  let assert Ok(row) = storage.call_get_delivery(store, "d-slow-budget")
+  assert row.status == storage.Pending
+  kill_actor_subject(store.subject)
+}
+
+/// hot reload で destination timeout が 60s → 1s に縮んでも、旧設定で
+/// claim した live row は旧 claim 期限まで reap されないこと。
+pub fn claim_deadline_survives_hot_reload_timeout_shrink_test() {
+  let assert Ok(store) = storage.start(":memory:")
+  let cfg_old = base(10_000, [dest("reload", Some(60_000))])
+  let cfg_new = base(10_000, [dest("reload", Some(1000))])
+  let assert Ok(_) =
+    storage.call_accept(store, evt("evt-hot-deadline"), ["reload"], 1000, [
+      "d-hot-deadline",
+    ])
+  let t0 = 1000
+  let assert Ok(_) =
+    storage.call_claim_due_with_deadlines(
+      store,
+      t0,
+      10,
+      dispatcher.claim_deadlines(cfg_old, t0),
+      dispatcher.claim_fallback_deadline(cfg_old, t0),
+    )
+  let old_deadline = storage.claim_deadline_at(t0, 60_000)
+  // 新 config の閾値(最低 10s)は過ぎているが旧 claim 期限前
+  assert dispatcher.reap_stale(store, cfg_new, t0 + 10_000 + 10) == Ok(0)
+  assert dispatcher.reap_stale(store, cfg_new, old_deadline - 1) == Ok(0)
+  let assert Ok(d_row) = storage.call_get_delivery(store, "d-hot-deadline")
+  assert d_row.status == storage.Delivering
+  // 旧 claim 期限到達でようやく reap される
+  assert dispatcher.reap_stale(store, cfg_new, old_deadline) == Ok(1)
+  let assert Ok(d_reaped) = storage.call_get_delivery(store, "d-hot-deadline")
+  assert d_reaped.status == storage.Pending
+  kill_actor_subject(store.subject)
+}
+
+/// prune worker が 1 バッチ目を commit した後に 2 バッチ目で panic しても、
+/// 1 バッチ目の削除メトリクスが保持され、失敗カウンタは 1 回だけ増えること。
+pub fn prune_worker_panic_preserves_committed_batch_metrics_test() {
+  let saved_registry = save_registry()
+  let saved_shutdown = save_shutdown()
+  let baseline = shutdown.active_tasks()
+  let store_subject = process.new_subject()
+  let fake_store = storage.Store(store_subject)
+  let assert Ok(m) = metrics.start()
+  registry.put_store(fake_store)
+  registry.put_metrics(m)
+  let cfg = retention_dispatch_cfg(":memory:")
+
+  let logs =
+    capture_output(fn() {
+      let assert Ok(actor.Started(pid, ..)) =
+        dispatcher.start_supervised(cfg, fast_send)
+      let first_reply = await_prune_batch_reply(store_subject, 4000)
+      process.send(
+        first_reply,
+        Ok(storage.PruneBatchOutcome(
+          counts: storage.PruneCounts(succeeded: 2, dead_letter: 1, events: 1),
+          more: True,
+        )),
+      )
+      // 1 バッチ目分が即時計上され、次バッチの要求が来ることを待つ。
+      let second_reply = await_prune_batch_reply(store_subject, 4000)
+      wait_until(
+        fn() {
+          case metrics.snapshot(m) {
+            Ok(snap) ->
+              snap.retention_deleted_deliveries == 3
+              && snap.retention_deleted_events == 1
+            Error(_) -> False
+          }
+        },
+        2000,
+      )
+      send_raw_reply(second_reply, "unexpected reply")
+      wait_until(fn() { shutdown.active_tasks() == baseline }, 3000)
+      wait_until(
+        fn() {
+          case metrics.snapshot(m) {
+            Ok(snap) ->
+              snap.retention_prune_failures == 1
+              && snap.retention_prune_in_flight == 0
+            Error(_) -> False
+          }
+        },
+        2000,
+      )
+      process.sleep(30)
+      let assert Ok(snap) = metrics.snapshot(m)
+      assert snap.retention_deleted_deliveries == 3
+      assert snap.retention_deleted_events == 1
+      assert snap.retention_prune_failures == 1
+      assert snap.retention_prune_in_flight == 0
+      kill_actor_pid(pid)
+      wait_until(fn() { !process.is_alive(pid) }, 2000)
+      drain_store_messages(store_subject)
+      Nil
+    })
+
+  assert string.contains(logs, "retention_prune_failed")
+  assert string.contains(logs, "prune worker panicked")
+  assert !string.contains(logs, "retention_pruned")
+  let assert Ok(snap) = metrics.snapshot(m)
+  assert snap.retention_deleted_deliveries == 3
+  assert snap.retention_deleted_events == 1
+  assert snap.retention_prune_failures == 1
+  kill_actor_subject(m.subject)
+  restore_registry(saved_registry)
+  restore_shutdown(saved_shutdown)
+}
+
+/// 1 バッチ目 commit 後の 2 バッチ目 SQL エラーでも、commit 済みメトリクスを
+/// 二重計上せず、失敗カウンタだけを 1 回増やすこと。
+pub fn prune_worker_error_after_committed_batch_counts_once_test() {
+  let saved_registry = save_registry()
+  let saved_shutdown = save_shutdown()
+  let baseline = shutdown.active_tasks()
+  let store_subject = process.new_subject()
+  let fake_store = storage.Store(store_subject)
+  let assert Ok(m) = metrics.start()
+  registry.put_store(fake_store)
+  registry.put_metrics(m)
+  let cfg = retention_dispatch_cfg(":memory:")
+
+  let logs =
+    capture_output(fn() {
+      let assert Ok(actor.Started(pid, ..)) =
+        dispatcher.start_supervised(cfg, fast_send)
+      let first_reply = await_prune_batch_reply(store_subject, 4000)
+      process.send(
+        first_reply,
+        Ok(storage.PruneBatchOutcome(
+          counts: storage.PruneCounts(succeeded: 2, dead_letter: 1, events: 1),
+          more: True,
+        )),
+      )
+      let second_reply = await_prune_batch_reply(store_subject, 4000)
+      process.send(
+        second_reply,
+        Error(sqlight.SqlightError(
+          sqlight.GenericError,
+          "injected second batch failure",
+          -1,
+        )),
+      )
+      wait_until(fn() { shutdown.active_tasks() == baseline }, 3000)
+      wait_until(
+        fn() {
+          case metrics.snapshot(m) {
+            Ok(snap) ->
+              snap.retention_prune_failures == 1
+              && snap.retention_prune_in_flight == 0
+            Error(_) -> False
+          }
+        },
+        2000,
+      )
+      process.sleep(50)
+      let assert Ok(snap) = metrics.snapshot(m)
+      assert snap.retention_deleted_deliveries == 3
+      assert snap.retention_deleted_events == 1
+      assert snap.retention_prune_failures == 1
+      assert snap.retention_prune_in_flight == 0
+      kill_actor_pid(pid)
+      wait_until(fn() { !process.is_alive(pid) }, 2000)
+      drain_store_messages(store_subject)
+      Nil
+    })
+
+  assert string.contains(logs, "retention_prune_failed")
+  assert !string.contains(logs, "retention_pruned")
+  let assert Ok(snap) = metrics.snapshot(m)
+  assert snap.retention_deleted_deliveries == 3
+  assert snap.retention_deleted_events == 1
+  assert snap.retention_prune_failures == 1
   kill_actor_subject(m.subject)
   restore_registry(saved_registry)
   restore_shutdown(saved_shutdown)
