@@ -836,10 +836,12 @@ session_pending(Pid) when is_pid(Pid) ->
             Count;
         {'DOWN', Mon, process, Pid, _} ->
             _ = erlang:unalias(Alias),
+            _ = flush_alias_message(session_info_reply, Ref),
             -1
     after 1000 ->
             _ = erlang:demonitor(Mon, [flush]),
             _ = erlang:unalias(Alias),
+            _ = flush_alias_message(session_info_reply, Ref),
             -1
     end;
 session_pending(_) ->
@@ -866,11 +868,24 @@ session_await_reply(Pid, Mon, Alias, Ref, Deadline) ->
             Result;
         {'DOWN', Mon, process, Pid, _Reason} ->
             _ = erlang:unalias(Alias),
+            _ = flush_alias_message(session_reply, Ref),
             {error, {retryable, <<"connect: connection unavailable">>}}
     after clamp_timeout(Rem) ->
             _ = erlang:demonitor(Mon, [flush]),
             _ = erlang:unalias(Alias),
+            _ = flush_alias_message(session_reply, Ref),
             {error, timeout}
+    end.
+
+%% A reply signal that reached the mailbox before unalias/1 was called is
+%% not removed by unalias/1 (only signals received after deactivation are
+%% dropped). Drain the matching stale reply after deactivation so a timed-out
+%% or DOWN caller never retains a late session message in its mailbox.
+flush_alias_message(Tag, Ref) ->
+    receive
+        {Tag, Ref, _Payload} -> ok
+    after 0 ->
+            ok
     end.
 
 session_init(Cfg) ->

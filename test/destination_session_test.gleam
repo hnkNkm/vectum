@@ -95,6 +95,9 @@ fn mqtt_send_raw(port: Int, bin: BitArray) -> Nil
 @external(erlang, "mqtt_test_ffi", "hex_to_bin")
 fn hex_to_bin(hex: String) -> BitArray
 
+@external(erlang, "process_ffi", "message_queue_len")
+fn mailbox_len(pid: process.Pid) -> Int
+
 fn nats_broker(port: Int) -> String {
   "nats://127.0.0.1:" <> int.to_string(port)
 }
@@ -887,4 +890,47 @@ pub fn mqtt_session_queue_bounds_at_256_test() {
     retryable_reason(result) == Some("connect: connection closed")
   })
   assert dead
+}
+
+pub fn timed_out_session_publish_leaves_no_stale_replies_in_mailbox_test() {
+  let port = nats_start_no_pong()
+  let assert Ok(session) =
+    nats_ffi.session_start(nats_broker(port), "", "", "", process.self())
+  list.each([1, 2, 3, 4, 5], fn(_i) {
+    let result = nats_ffi.session_publish(session, "timeout.a", "x", 15)
+    assert case result {
+      Error(publish_error.Timeout) -> True
+      _ -> False
+    }
+  })
+  process.sleep(80)
+  let after_nats = mailbox_len(process.self())
+  nats_ffi.session_stop(session)
+  nats_stop(port)
+
+  let mqtt_port = mqtt_start_no_puback()
+  list.each([1, 2, 3, 4, 5], fn(_i) {
+    let assert Ok(mqtt_session) =
+      mqtt_ffi.session_start(
+        mqtt_broker(mqtt_port),
+        "",
+        "",
+        "",
+        60,
+        process.self(),
+      )
+    let result =
+      mqtt_ffi.session_publish(mqtt_session, "timeout/a", "x", 1, False, 15)
+    assert case result {
+      Error(publish_error.Timeout) -> True
+      _ -> False
+    }
+    process.sleep(30)
+    mqtt_ffi.session_stop(mqtt_session)
+  })
+  process.sleep(50)
+  let after_mqtt = mailbox_len(process.self())
+  mqtt_stop(mqtt_port)
+  assert after_nats == 0
+  assert after_mqtt == 0
 }
