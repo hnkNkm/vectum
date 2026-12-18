@@ -828,3 +828,99 @@ pub fn source_invalid_utf8_payload_qos3_and_oversized_frame_test() {
   assert wait_until(fn() { server_active_connections(port) == 0 }, 2000)
   server_stop(port)
 }
+
+pub fn ffi_rejects_broker_urls_config_rejects_test() {
+  let invalid_urls = [
+    "mqtt://secret-user:secret-pass@127.0.0.1:1883",
+    "mqtt://127.0.0.1:1883/path",
+    "mqtt://127.0.0.1:1883?x=1",
+    "mqtt://127.0.0.1:1883#frag",
+    "mqtt://",
+    "mqtt://127.0.0.1:1883 bad",
+  ]
+  list.each(invalid_urls, fn(bad) {
+    assert mqtt_ffi.publish(
+        bad,
+        "",
+        "",
+        "",
+        "out/events",
+        "{}",
+        0,
+        False,
+        60,
+        100,
+      )
+      == Error(publish_error.Retryable("invalid broker url"))
+    assert mqtt_ffi.source_start(
+        bad,
+        "",
+        "",
+        "",
+        "sensors/#",
+        0,
+        30,
+        1024,
+        process.self(),
+      )
+      == Error("invalid broker url")
+  })
+
+  assert mqtt_ffi.publish(
+      "mqtt://127.0.0.1:0",
+      "",
+      "",
+      "",
+      "out/events",
+      "{}",
+      0,
+      False,
+      60,
+      100,
+    )
+    == Error(publish_error.Retryable("invalid broker port"))
+  assert mqtt_ffi.publish(
+      "mqtt://127.0.0.1:70000",
+      "",
+      "",
+      "",
+      "out/events",
+      "{}",
+      0,
+      False,
+      60,
+      100,
+    )
+    == Error(publish_error.Retryable("invalid broker port"))
+  assert mqtt_ffi.publish(
+      "ftp://127.0.0.1:1883",
+      "",
+      "",
+      "",
+      "out/events",
+      "{}",
+      0,
+      False,
+      60,
+      100,
+    )
+    == Error(publish_error.Retryable("unsupported broker scheme"))
+
+  // A single trailing slash is accepted (config allows path "" or "/").
+  let port = server_start()
+  let assert Ok(Nil) =
+    mqtt_ffi.publish(
+      broker(port) <> "/",
+      "",
+      "",
+      "",
+      "out/events",
+      "{}",
+      0,
+      False,
+      60,
+      3000,
+    )
+  assert list.length(server_published(port)) == 1
+  server_stop(port)
+}
