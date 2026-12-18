@@ -4,6 +4,7 @@ import gleam/erlang/process
 import gleam/option.{None}
 import gleam/result
 import vectum/config
+import vectum/config_store
 import vectum/delivery
 import vectum/metrics
 import vectum/registry
@@ -12,6 +13,8 @@ import vectum/supervisor
 
 @external(erlang, "process_ffi", "links")
 fn process_links(pid: process.Pid) -> List(process.Pid)
+
+const config_path = "tmp/vectum-supervisor-test.toml"
 
 /// `supervisor.start_tree` links the root supervisor to the calling process.
 /// Unlink and kill it after each test so its managers cannot react to later
@@ -26,6 +29,7 @@ fn cleanup_tree() -> Nil {
   process.unlink(sup_pid)
   process.kill(sup_pid)
   wait_until(fn() { !process.is_alive(sup_pid) }, 2000)
+  config_store.clear_reloader()
   Nil
 }
 
@@ -60,7 +64,7 @@ fn stub_send(_outgoing: delivery.Outgoing) -> delivery.SendResult {
 /// Storage actor を強制 kill しても、Supervisor が再起動し、
 /// registry 経由で新しい参照が手に入ること。
 pub fn supervisor_restarts_storage_after_kill_test() {
-  let assert Ok(_) = supervisor.start_tree(cfg(), stub_send)
+  let assert Ok(_) = supervisor.start_tree(cfg(), config_path, stub_send)
   let assert Ok(store) = registry.get_store()
   let assert Ok(metrics_handle) = registry.get_metrics()
 
@@ -85,7 +89,7 @@ pub fn supervisor_restarts_storage_after_kill_test() {
 /// Metrics actor も同様に再起動されること。単独実行でも動くよう
 /// 自分で監視木を起動する。
 pub fn supervisor_restarts_metrics_after_kill_test() {
-  let assert Ok(_) = supervisor.start_tree(cfg(), stub_send)
+  let assert Ok(_) = supervisor.start_tree(cfg(), config_path, stub_send)
   let assert Ok(m) = registry.get_metrics()
   let assert Ok(pid) = process.subject_owner(m.subject)
   process.kill(pid)
@@ -139,6 +143,27 @@ fn restarted_metrics_waiting(dead: process.Pid) -> Bool {
           }
         Error(_) -> False
       }
+    Error(_) -> False
+  }
+}
+
+/// Reloader は RootSupervisor の子として起動され、kill されても再起動されること。
+pub fn supervisor_restarts_reloader_after_kill_test() {
+  config_store.clear_reloader()
+  let assert Ok(_) = supervisor.start_tree(cfg(), config_path, stub_send)
+  let assert Ok(old_pid) = config_store.reloader_pid()
+  assert process.is_alive(old_pid)
+  process.kill(old_pid)
+  wait_until(fn() { restarted_reloader_waiting(old_pid) }, 5000)
+  let assert Ok(new_pid) = config_store.reloader_pid()
+  assert new_pid != old_pid
+  assert process.is_alive(new_pid)
+  cleanup_tree()
+}
+
+fn restarted_reloader_waiting(dead: process.Pid) -> Bool {
+  case config_store.reloader_pid() {
+    Ok(new_pid) -> new_pid != dead && process.is_alive(new_pid)
     Error(_) -> False
   }
 }

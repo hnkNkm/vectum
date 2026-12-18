@@ -72,22 +72,19 @@ pub fn run_server(path: String) -> Nil {
   config_store.publish(parsed)
   shutdown.init()
   // listen 前にハンドラを入れる。起動直後の SIGTERM / SIGHUP も扱う。
-  // SIGHUP は reloader に直列化して渡し、起動時に解決した path を読み直す。
-  case config_store.start_reloader(path) {
-    Ok(#(reloader, _reloader_pid)) ->
-      shutdown.install_handler(shutdown.run_shutdown_sequence, fn() {
-        config_store.request_reload(reloader)
-      })
-    Error(config_store.ReloaderStartTimeout) ->
-      fail("failed to start config reloader: ready timeout")
-  }
+  // SIGHUP は RootSupervisor 配下の supervised reloader に直列化して渡す。
+  // reloader 起動前/再起動中の SIGHUP は reloader_unavailable として記録される。
+  shutdown.install_handler(shutdown.run_shutdown_sequence, fn() {
+    let _ = config_store.request_reload_live()
+    Nil
+  })
   // 全件復旧はプロセス起動時に一度だけ。actor 再起動では reaper に委ねる
   case storage.open_and_recover(parsed.storage.path, clock.now_ms()) {
     Ok(_) -> Nil
     Error(error) ->
       fail("failed to open storage " <> parsed.storage.path <> ": " <> error)
   }
-  case supervisor.start_tree(parsed, delivery.send) {
+  case supervisor.start_tree(parsed, path, delivery.send) {
     Ok(_) -> Nil
     Error(error) -> fail("failed to start services: " <> error)
   }

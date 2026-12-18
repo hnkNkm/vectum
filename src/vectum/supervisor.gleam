@@ -1,14 +1,17 @@
-//// RootSupervisor。Storage / Metrics / Dispatcher を one_for_one で監視する。
+//// RootSupervisor。Storage / Metrics / Dispatcher / Reloader を one_for_one で監視する。
 ////
 //// 各子プロセスは permanent で再起動される。Storage / Metrics は起動後に
 //// registry へ自分の参照を登録し、Ingress / Dispatcher は registry から
 //// 毎回読み出すため、再起動で Subject が変わっても追従できる。
+//// Reloader は起動時に自身の subject/pid を persistent_term に登録し、
+//// SIGHUP からの reload 要求を直列処理する。
 
 import gleam/otp/static_supervisor
 import gleam/otp/supervision
 import gleam/result
 import gleam/string
 import vectum/config.{type Config}
+import vectum/config_store
 import vectum/delivery.{type Outgoing, type SendResult}
 import vectum/dispatcher
 import vectum/metrics
@@ -20,6 +23,7 @@ import vectum/storage
 /// 監視木を起動する。失敗時はエラーメッセージを返す。
 pub fn start_tree(
   config: Config,
+  config_path: String,
   send: fn(Outgoing) -> SendResult,
 ) -> Result(Nil, String) {
   static_supervisor.new(static_supervisor.OneForOne)
@@ -27,6 +31,7 @@ pub fn start_tree(
   |> static_supervisor.add(metrics_child())
   |> static_supervisor.add(storage_child(config.storage.path))
   |> static_supervisor.add(dispatcher_child(config, send))
+  |> static_supervisor.add(reloader_child(config_path))
   |> static_supervisor.add(nats_manager_child(config))
   |> static_supervisor.add(mqtt_manager_child(config))
   |> static_supervisor.start
@@ -60,6 +65,10 @@ fn storage_child(path: String) {
 
 fn dispatcher_child(config: Config, send: fn(Outgoing) -> SendResult) {
   supervision.worker(fn() { dispatcher.start_supervised(config, send) })
+}
+
+fn reloader_child(path: String) {
+  supervision.worker(fn() { config_store.start_supervised(path) })
 }
 
 fn nats_manager_child(config: Config) {
