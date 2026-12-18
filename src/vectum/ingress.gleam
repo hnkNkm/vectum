@@ -1,14 +1,18 @@
 import gleam/bit_array
 import gleam/bytes_tree
 import gleam/dict
+import gleam/erlang/process
 import gleam/http
 import gleam/http/request.{type Request}
 import gleam/http/response.{type Response}
+import gleam/int
 import gleam/json
 import gleam/list
 import gleam/result
 import gleam/string
 import mist.{type Connection, type ResponseData}
+import mist/internal/buffer as mist_buffer
+import mist/internal/http as mist_http
 import vectum/accept
 import vectum/clock
 import vectum/config.{type Config}
@@ -98,15 +102,16 @@ fn post_event(
   source: String,
   req: Request(Connection),
 ) -> Response(ResponseData) {
-  case shutdown.is_shutting_down() {
-    True -> json_error(503, "shutting down")
-    // 受付後は guard で数え、shutdown 側が猶予内に完了を待てるようにする。
-    // panic 時も枠は返し、例外は再送出して振る舞いを変えない。
-    False ->
-      shutdown.with_accept_guard(fn() {
-        read_and_persist(config, store, metrics, source, req)
-      })
-  }
+  // 受付判定は guard を取った後に停止フラグを読む。guard 取得を先にする
+  // ことで、shutdown が flag を立てた後に active_accepts 0 を観測して
+  // 終了する直前にこのリクエストが受付処理を始める競合を防ぐ。
+  // panic 時も枠は返し、例外は再送出して振る舞いを変えない。
+  shutdown.with_accept_guard(fn() {
+    case shutdown.is_shutting_down() {
+      True -> json_error(503, "shutting down")
+      False -> read_and_persist(config, store, metrics, source, req)
+    }
+  })
 }
 
 fn read_and_persist(
@@ -121,7 +126,52 @@ fn read_and_persist(
       metrics.record_rejected(metrics)
       json_error(413, "payload size exceeded")
     }
-    False -> read_body_with_limit(config, store, metrics, source, req)
+    False ->
+      case validate_content_length(req.headers, config.server.max_body_bytes) {
+        Error(error) -> body_error_response(metrics, error)
+        Ok(content_length) ->
+          case read_body_exact(req, content_length) {
+            Error(error) -> body_error_response(metrics, error)
+            Ok(body_bits) ->
+              case bit_array.to_string(body_bits) {
+                Error(_) -> body_error_response(metrics, MalformedBody)
+                Ok(body) -> {
+                  let content_type =
+                    request.get_header(req, "content-type")
+                    |> result.unwrap("")
+                  persist_admitted(
+                    config,
+                    store,
+                    metrics,
+                    source,
+                    content_type,
+                    req.headers,
+                    body,
+                  )
+                }
+              }
+          }
+      }
+  }
+}
+
+pub type BodyError {
+  MissingContentLength
+  InvalidContentLength
+  ExcessContentLength
+  MalformedBody
+}
+
+fn body_error_response(
+  metrics: Metrics,
+  error: BodyError,
+) -> Response(ResponseData) {
+  metrics.record_rejected(metrics)
+  case error {
+    MissingContentLength -> json_error(411, "length required")
+    InvalidContentLength -> json_error(400, "invalid content-length")
+    ExcessContentLength -> json_error(413, "payload size exceeded")
+    MalformedBody -> json_error(400, "invalid json")
   }
 }
 
@@ -135,43 +185,151 @@ fn is_chunked(headers: List(#(String, String))) -> Bool {
   })
 }
 
-fn read_body_with_limit(
-  config: Config,
-  store: Store,
-  metrics: Metrics,
-  source: String,
-  req: Request(Connection),
-) -> Response(ResponseData) {
-  case mist.read_body(req, config.server.max_body_bytes) {
-    Error(mist.ExcessBody) -> {
-      metrics.record_rejected(metrics)
-      json_error(413, "payload size exceeded")
-    }
-    Error(mist.MalformedBody) -> {
-      metrics.record_rejected(metrics)
-      json_error(400, "invalid json")
-    }
-    Ok(req) ->
-      case bit_array.to_string(req.body) {
-        Error(_) -> {
-          metrics.record_rejected(metrics)
-          json_error(400, "invalid json")
+/// Content-Length ヘッダを検証してボディの正確なバイト数を返す。
+/// 欠落は 411、複数・空・非数値・負数・0 は 400、max_body_bytes 超過は 413
+/// に対応する。ヘッダ名は大文字小文字を区別せず、複数値は保守的に拒否する。
+pub fn validate_content_length(
+  headers: List(#(String, String)),
+  max_body_bytes: Int,
+) -> Result(Int, BodyError) {
+  let values =
+    headers
+    |> list.filter(fn(header) { string.lowercase(header.0) == "content-length" })
+    |> list.map(fn(header) { header.1 })
+  case values {
+    [] -> Error(MissingContentLength)
+    [raw] ->
+      case parse_content_length_value(raw) {
+        Error(_) -> Error(InvalidContentLength)
+        Ok(0) -> Error(InvalidContentLength)
+        Ok(length) if length > max_body_bytes -> Error(ExcessContentLength)
+        Ok(length) -> Ok(length)
+      }
+    [_, _, ..] -> Error(InvalidContentLength)
+  }
+}
+
+fn parse_content_length_value(raw: String) -> Result(Int, Nil) {
+  let value = string.trim(raw)
+  case is_decimal_digits(value) {
+    False -> Error(Nil)
+    True -> int.parse(value) |> result.replace_error(Nil)
+  }
+}
+
+fn is_decimal_digits(value: String) -> Bool {
+  case value == "" {
+    True -> False
+    False ->
+      list.all(string.to_graphemes(value), fn(char) {
+        case char {
+          "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" -> True
+          _ -> False
         }
-        Ok(body) -> {
-          let content_type =
-            request.get_header(req, "content-type")
-            |> result.unwrap("")
-          persist_admitted(
-            config,
-            store,
-            metrics,
-            source,
-            content_type,
-            req.headers,
-            body,
-          )
+      })
+  }
+}
+
+/// 検証済み Content-Length ちょうどのボディだけを読む有界リーダー。
+/// 既にヘッダと一緒に届いているバッファが宣言長を超える場合は拒否し、
+/// 不足分だけをソケットから正確に読む。HTTP/2 の Stream ボディも同様に
+/// 宣言長までに制限して読む。Mist の `read_body` と違い、宣言長が
+/// 実際のバッファより短い場合に負の remaining で 500 になる経路を通らない。
+/// 公開 API では既受信バッファと宣言長の不一致を扱えないため、Mist の
+/// Connection body (Initial / Stream) と socket を直接使う。
+fn read_body_exact(
+  req: Request(Connection),
+  content_length: Int,
+) -> Result(BitArray, BodyError) {
+  case req.body.body {
+    mist_http.Initial(rest) -> read_initial_body(req, rest, content_length)
+    mist_http.Stream(selector:, data:, ..) ->
+      read_stream_body(selector, data, content_length)
+  }
+}
+
+const body_read_timeout_ms = 15_000
+
+fn read_initial_body(
+  req: Request(Connection),
+  initial: BitArray,
+  content_length: Int,
+) -> Result(BitArray, BodyError) {
+  let initial_size = bit_array.byte_size(initial)
+  case initial_size > content_length {
+    True -> Error(InvalidContentLength)
+    False ->
+      case initial_size == content_length {
+        True -> Ok(initial)
+        False -> {
+          case
+            mist_http.handle_continue(req)
+            |> result.replace_error(MalformedBody)
+          {
+            Error(error) -> Error(error)
+            Ok(_) -> {
+              let remaining = content_length - initial_size
+              mist_http.read_data(
+                req.body.socket,
+                req.body.transport,
+                mist_buffer.Buffer(remaining:, data: initial),
+                mist_http.InvalidBody,
+              )
+              |> result.replace_error(MalformedBody)
+            }
+          }
         }
       }
+  }
+}
+
+fn read_stream_body(
+  selector: process.Selector(BitArray),
+  initial: BitArray,
+  content_length: Int,
+) -> Result(BitArray, BodyError) {
+  let initial_size = bit_array.byte_size(initial)
+  case initial_size > content_length {
+    True -> Error(InvalidContentLength)
+    False ->
+      case initial_size == content_length {
+        True -> Ok(initial)
+        False ->
+          read_stream_loop(
+            selector,
+            initial,
+            content_length,
+            body_read_timeout_ms,
+          )
+      }
+  }
+}
+
+fn read_stream_loop(
+  selector: process.Selector(BitArray),
+  acc: BitArray,
+  content_length: Int,
+  timeout_ms: Int,
+) -> Result(BitArray, BodyError) {
+  case process.selector_receive(selector, timeout_ms) {
+    Error(_) -> Error(MalformedBody)
+    Ok(chunk) -> {
+      let total = bit_array.byte_size(acc) + bit_array.byte_size(chunk)
+      case total > content_length {
+        True -> Error(InvalidContentLength)
+        False ->
+          case total == content_length {
+            True -> Ok(bit_array.append(acc, chunk))
+            False ->
+              read_stream_loop(
+                selector,
+                bit_array.append(acc, chunk),
+                content_length,
+                timeout_ms,
+              )
+          }
+      }
+    }
   }
 }
 
@@ -184,19 +342,23 @@ pub fn persist_event(
   headers: List(#(String, String)),
   body: String,
 ) -> Response(ResponseData) {
-  case shutdown.is_shutting_down() {
-    True -> json_error(503, "shutting down")
-    False ->
-      persist_admitted(
-        config,
-        store,
-        metrics,
-        source,
-        content_type,
-        headers,
-        body,
-      )
-  }
+  // persist_event も guard 取得後に停止フラグを確認する。guard 内で
+  // 停止中なら 503 を返し、永続化しない。
+  shutdown.with_accept_guard(fn() {
+    case shutdown.is_shutting_down() {
+      True -> json_error(503, "shutting down")
+      False ->
+        persist_admitted(
+          config,
+          store,
+          metrics,
+          source,
+          content_type,
+          headers,
+          body,
+        )
+    }
+  })
 }
 
 /// 受付済み in-flight の永続化。停止フラグを再確認しない。

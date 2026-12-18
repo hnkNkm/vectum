@@ -158,7 +158,7 @@ fn loop(
       loop(state, selector, ops, pending)
     }
     Ok(WorkerCmd(source_event.Stop)) -> {
-      // pending batch は永続化も ACK もせず破棄する(少なくとも一度の配送)。
+      // pending batch は永続化も ACK もせず破棄する。
       close_socket(state.socket, ops)
       Nil
     }
@@ -300,19 +300,31 @@ fn flush_batch(
     None -> Nil
     Some(PendingBatch(items:, ..)) -> {
       let events = list.reverse(items)
-      case shutdown.is_shutting_down() {
-        True -> ops.drop_batch(state, events)
-        False ->
-          case run_admitted(fn() { ops.handle_batch(state, events) }) {
-            Ok(_) -> Nil
-            Error(_) ->
-              log_adapter_error(
-                ops.kind,
-                state.source.name,
-                ops.broker_of(state.source),
-                "message processing panicked",
-              )
-          }
+      // guard を取ってから停止フラグを確認する。shutdown が flag を立てて
+      // active_accepts 0 を観測する前に、この batch の persist / drop が
+      // 始まらない(または完了しない)ことを保証する。guard 内で停止中なら
+      // pending を永続化も ACK もせず drop する。
+      case
+        run_guarded_value(
+          fn() {
+            shutdown.with_accept_guard(fn() {
+              case shutdown.is_shutting_down() {
+                True -> ops.drop_batch(state, events)
+                False -> ops.handle_batch(state, events)
+              }
+            })
+          },
+          fn() { Nil },
+        )
+      {
+        Ok(_) -> Nil
+        Error(_) ->
+          log_adapter_error(
+            ops.kind,
+            state.source.name,
+            ops.broker_of(state.source),
+            "message processing panicked",
+          )
       }
     }
   }

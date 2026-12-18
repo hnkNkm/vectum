@@ -307,3 +307,95 @@ pub fn pending_batch_dropped_on_shutdown_before_flush_test() {
   shutdown.set_shutting_down(saved_shutdown)
   Nil
 }
+
+fn guard_observing_ops(
+  observed: process.Subject(Observed),
+  guard_counts: process.Subject(Int),
+  resumed: process.Subject(Nil),
+) -> source_worker.Ops(String) {
+  source_worker.Ops(
+    kind: source_worker.Nats,
+    broker_of: fn(_source) { "nats://127.0.0.1:4222" },
+    connecting_fields: fn(_source) { [] },
+    socket_start: fn(_cfg, _source, owner) {
+      source_worker.SocketStarted(owner)
+    },
+    socket_is_alive: fn(_pid) { True },
+    socket_set_max_bytes: fn(_pid, _max_bytes) { Nil },
+    socket_close: fn(_pid) { Nil },
+    resume: fn(_pid) { process.send(resumed, Nil) },
+    decode_event: decode_string,
+    handle_event: fn(_state, event) { process.send(observed, Immediate(event)) },
+    batchable: batchable,
+    handle_batch: fn(_state, events) {
+      process.send(guard_counts, shutdown.active_accepts())
+      process.send(observed, Batch(events))
+    },
+    drop_batch: fn(_state, events) {
+      process.send(guard_counts, shutdown.active_accepts())
+      process.send(observed, Dropped(events))
+    },
+  )
+}
+
+fn start_guard_test_worker(
+  observed: process.Subject(Observed),
+  guard_counts: process.Subject(Int),
+  resumed: process.Subject(Nil),
+) -> Pid {
+  let assert Ok(cfg) = config.parse_with(worker_toml, fn(_) { Error(Nil) })
+  let assert Ok(source) = config.find_source(cfg, "bus")
+  let manager = process.self()
+  process.spawn_unlinked(fn() {
+    source_worker.run(
+      cfg,
+      source,
+      manager,
+      guard_observing_ops(observed, guard_counts, resumed),
+    )
+  })
+}
+
+pub fn shutdown_drop_batch_runs_inside_accept_guard_test() {
+  let saved_shutdown = shutdown.is_shutting_down()
+  shutdown.set_shutting_down(False)
+  let base_accepts = shutdown.active_accepts()
+  let observed = process.new_subject()
+  let guard_counts = process.new_subject()
+  let resumed = process.new_subject()
+  let worker = start_guard_test_worker(observed, guard_counts, resumed)
+  suspend(worker)
+  send_raw_string(worker, "b:shutdown")
+  shutdown.set_shutting_down(True)
+  resume(worker)
+  // drop 判定が guard 取得後に行われていれば、drop_batch 実行中は
+  // active_accepts が 1 増えている(旧実装は guard 前判定で base のまま)。
+  let assert Ok(count) = process.receive(guard_counts, 2000)
+  assert count == base_accepts + 1
+  let assert Ok(Dropped(items)) = process.receive(observed, 1000)
+  assert items == ["b:shutdown"]
+  assert process.receive(observed, 50) == Error(Nil)
+  assert wait_until(fn() { shutdown.active_accepts() == base_accepts }, 2000)
+  process.kill(worker)
+  shutdown.set_shutting_down(saved_shutdown)
+  Nil
+}
+
+pub fn batch_handle_runs_inside_accept_guard_test() {
+  let saved_shutdown = shutdown.is_shutting_down()
+  shutdown.set_shutting_down(False)
+  let base_accepts = shutdown.active_accepts()
+  let observed = process.new_subject()
+  let guard_counts = process.new_subject()
+  let resumed = process.new_subject()
+  let worker = start_guard_test_worker(observed, guard_counts, resumed)
+  send_raw_string(worker, "b:guarded")
+  let assert Ok(count) = process.receive(guard_counts, 2000)
+  assert count == base_accepts + 1
+  let assert Ok(Batch(items)) = process.receive(observed, 1000)
+  assert items == ["b:guarded"]
+  assert wait_until(fn() { shutdown.active_accepts() == base_accepts }, 2000)
+  process.kill(worker)
+  shutdown.set_shutting_down(saved_shutdown)
+  Nil
+}
