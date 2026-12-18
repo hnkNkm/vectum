@@ -265,6 +265,9 @@ pub fn execute_persists_clone_re_routes_and_keeps_original_test() {
   assert dict.get(stored_new.metadata, "replayed_from") == Ok("evt-orig")
   assert dict.get(stored_new.metadata, "x-custom") == Ok("keep")
   assert event.equal(stored_new.data, original.data)
+  let assert Ok(replay_body) =
+    storage.call_get_event_body(store, "evt-replay-1")
+  assert replay_body == event.envelope_string(replayed.event)
 
   // 元 Event / Delivery は変更されない
   let assert Ok(stored_orig) = storage.call_get_event(store, "evt-orig")
@@ -765,6 +768,53 @@ pub fn replay_applies_current_transform_and_keeps_events_intact_test() {
   let assert Ok([pending_new]) = storage.call_claim_due(store, 5000, 10)
   assert pending_new.event_id == "evt-replay-transform"
   assert pending_new.payload == Some(payload)
+}
+
+/// replay で保存した新 Event にも envelope snapshot が入り、payload/metadata
+/// 列が壊れても配送本文は保存済み envelope を返す。
+pub fn execute_stores_envelope_snapshot_for_replay_event_test() {
+  let path = "tmp/vectum-replay-envelope-test.db"
+  let _ = simplifile.create_directory("tmp")
+  remove_db(path)
+
+  let assert Ok(setup) = storage.connect(path)
+  let assert Ok(_) = storage.migrate(setup)
+  let assert Ok(_) =
+    storage.accept(setup, original_event(), ["ci"], 1000, ["d-orig-env"])
+  let assert Ok(_) = sqlight.close(setup)
+
+  let assert Ok(store) = storage.start(path)
+  let cfg =
+    replay_config(["internal"], [
+      make_route("all", "internal", "*", ["ci"], []),
+    ])
+  let assert Ok(replayed) =
+    replay.execute(
+      cfg,
+      store,
+      "evt-orig",
+      5000,
+      "2026-02-02T00:00:00.000Z",
+      "evt-replay-env",
+    )
+
+  // 保存後に payload/metadata 列を壊しても、envelope snapshot で配送できる。
+  let assert Ok(conn) = storage.connect(path)
+  let assert Ok(Nil) =
+    sqlight.exec(
+      "update events
+       set payload = '{broken', metadata = '{broken'
+       where id = 'evt-replay-env'",
+      conn,
+    )
+  let assert Ok(_) = sqlight.close(conn)
+
+  let assert Ok(body) = storage.call_get_event_body(store, "evt-replay-env")
+  assert body == event.envelope_string(replayed.event)
+  let assert Ok(store_pid) = process.subject_owner(store.subject)
+  process.unlink(store_pid)
+  process.kill(store_pid)
+  remove_db(path)
 }
 
 pub fn replay_transform_failure_leaves_no_writes_test() {

@@ -79,6 +79,7 @@ pub type Message {
     delivery_ids: List(String),
   )
   GetEvent(reply: Subject(Result(Event, EventReadError)), id: String)
+  GetEventBody(reply: Subject(Result(String, EventReadError)), id: String)
   ClaimDue(
     reply: Subject(Result(List(Delivery), sqlight.Error)),
     now_ms: Int,
@@ -180,7 +181,8 @@ create table if not exists events (
   timestamp text not null,
   received_at integer not null,
   payload text not null,
-  metadata text not null
+  metadata text not null,
+  envelope text
 );
 
 create table if not exists deliveries (
@@ -338,7 +340,8 @@ pub fn open_and_recover(path: String, now_ms: Int) -> Result(Int, String) {
 
 pub fn migrate(conn: sqlight.Connection) -> Result(Nil, sqlight.Error) {
   use _ <- result.try(sqlight.exec(schema, conn))
-  ensure_delivery_payload_column(conn)
+  use _ <- result.try(ensure_delivery_payload_column(conn))
+  ensure_event_envelope_column(conn)
 }
 
 /// #35: 既存 DB の deliveries に payload 列を後方互換で追加する。
@@ -361,6 +364,24 @@ fn ensure_delivery_payload_column(
     True -> Ok(Nil)
     False ->
       sqlight.exec("alter table deliveries add column payload text", conn)
+  }
+}
+
+/// 既存 DB の events に envelope 列を後方互換で追加する。
+/// 新規 DB は schema で作成済みなので何もしない。既存行は NULL のまま
+/// 残し、読み出し時に従来経路で Envelope を再構成する。
+fn ensure_event_envelope_column(
+  conn: sqlight.Connection,
+) -> Result(Nil, sqlight.Error) {
+  use columns <- result.try(
+    sqlight.query("pragma table_info(events)", on: conn, with: [], expecting: {
+      use name <- decode.field(1, decode.string)
+      decode.success(name)
+    }),
+  )
+  case list.contains(columns, "envelope") {
+    True -> Ok(Nil)
+    False -> sqlight.exec("alter table events add column envelope text", conn)
   }
 }
 
@@ -409,9 +430,24 @@ pub fn accept_with_payloads(
   use unique <- result.try(
     prepare_deliveries(destinations, payloads, dict.new(), []),
   )
+  // JSON 整形はトランザクション開始前に 1 回だけ行い、lock 保持を短くする。
+  // envelope は Event ごとに 1 回だけ保存し Delivery ごとには持たない。
+  let serialized = serialize_event_row(event)
   in_transaction(conn, fn() {
-    insert_accepted(conn, event, unique, now_ms, delivery_ids)
+    insert_accepted(conn, event, serialized, unique, now_ms, delivery_ids)
   })
+}
+
+type SerializedEventRow {
+  SerializedEventRow(payload: String, metadata: String, envelope: String)
+}
+
+fn serialize_event_row(event: Event) -> SerializedEventRow {
+  SerializedEventRow(
+    payload: event.to_json_string(event.data),
+    metadata: metadata_json(event.metadata),
+    envelope: event.envelope_string(event),
+  )
 }
 
 /// `begin immediate` → body → `commit`。body または commit が失敗したら
@@ -469,13 +505,15 @@ fn prepare_deliveries(
 fn insert_accepted(
   conn: sqlight.Connection,
   event: Event,
+  serialized: SerializedEventRow,
   deliveries: List(#(String, Option(String))),
   now_ms: Int,
   delivery_ids: List(String),
 ) -> Result(List(Delivery), sqlight.Error) {
   use _ <- result.try(sqlight.query(
-    "insert into events (id, source, event_type, timestamp, received_at, payload, metadata)
-     values (?, ?, ?, ?, ?, ?, ?)",
+    "insert into events
+       (id, source, event_type, timestamp, received_at, payload, metadata, envelope)
+     values (?, ?, ?, ?, ?, ?, ?, ?)",
     on: conn,
     with: [
       sqlight.text(event.id),
@@ -483,8 +521,9 @@ fn insert_accepted(
       sqlight.text(event.event_type),
       sqlight.text(event.timestamp),
       sqlight.int(now_ms),
-      sqlight.text(event.to_json_string(event.data)),
-      sqlight.text(metadata_json(event.metadata)),
+      sqlight.text(serialized.payload),
+      sqlight.text(serialized.metadata),
+      sqlight.text(serialized.envelope),
     ],
     expecting: decode.success(Nil),
   ))
@@ -576,6 +615,41 @@ pub fn get_event(
         Ok(event) -> Ok(event)
         Error(detail) -> Error(EventCorrupt(detail))
       }
+    _ ->
+      Error(
+        EventUnavailable(sqlight.SqlightError(
+          sqlight.Misuse,
+          "multiple event rows for id",
+          -1,
+        )),
+      )
+  }
+}
+
+/// 配送に使う Event Envelope 本文を返す。新規 row は保存済み envelope を
+/// そのまま返し、payload/metadata を解析しない(封じ込め済み snapshot を
+/// 正とする)。envelope が NULL の既存 row だけ従来どおり get_event で
+/// 復号して Envelope を組み立てる。
+pub fn get_event_body(
+  conn: sqlight.Connection,
+  id: String,
+) -> Result(String, EventReadError) {
+  use rows <- result.try(
+    sqlight.query(
+      "select envelope from events where id = ?",
+      on: conn,
+      with: [sqlight.text(id)],
+      expecting: {
+        use envelope <- decode.field(0, decode.optional(decode.string))
+        decode.success(envelope)
+      },
+    )
+    |> result.map_error(EventUnavailable),
+  )
+  case rows {
+    [] -> Error(EventNotFound)
+    [Some(envelope)] -> Ok(envelope)
+    [None] -> get_event(conn, id) |> result.map(event.envelope_string)
     _ ->
       Error(
         EventUnavailable(sqlight.SqlightError(
@@ -1409,6 +1483,21 @@ pub fn call_get_event(
   }
 }
 
+pub fn call_get_event_body(
+  store: Store,
+  id: String,
+) -> Result(String, EventReadError) {
+  case
+    await_call(store.subject, call_timeout_ms, fn(reply) {
+      GetEventBody(reply:, id:)
+    })
+  {
+    Ok(Ok(body)) -> Ok(body)
+    Ok(Error(error)) -> Error(error)
+    Error(error) -> Error(EventUnavailable(call_failure_to_sqlight(error)))
+  }
+}
+
 pub fn call_claim_due(
   store: Store,
   now_ms: Int,
@@ -1561,6 +1650,7 @@ fn handle(
         ),
       )
     GetEvent(reply:, id:) -> process.send(reply, get_event(conn, id))
+    GetEventBody(reply:, id:) -> process.send(reply, get_event_body(conn, id))
     ClaimDue(reply:, now_ms:, limit:) ->
       process.send(reply, claim_due(conn, now_ms, limit))
     MarkSuccess(reply:, id:, attempts:, now_ms:, token:) ->

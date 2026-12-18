@@ -85,7 +85,7 @@ pub fn build_outgoing(
   default_timeout_ms: Int,
 ) -> Outgoing {
   let body = event.envelope_string(event)
-  build_outgoing_body(destination, event, body, default_timeout_ms)
+  build_outgoing_body_for_id(destination, event.id, body, default_timeout_ms)
 }
 
 /// 変換済み payload(#35)を本文として Outgoing を組み立てる。
@@ -100,7 +100,19 @@ pub fn build_outgoing_payload(
     Some(body) -> body
     None -> event.envelope_string(event)
   }
-  build_outgoing_body(destination, event, body, default_timeout_ms)
+  build_outgoing_body_for_id(destination, event.id, body, default_timeout_ms)
+}
+
+/// 変換済み payload や保存済み Event Envelope など、送信本文が確定して
+/// いる場合に Outgoing を組み立てる。Event 全体は要求せず、ヘッダと
+/// HMAC は渡された `event_id` と `body` から作る。
+pub fn build_outgoing_snapshot(
+  destination: Destination,
+  event_id: String,
+  body: String,
+  default_timeout_ms: Int,
+) -> Outgoing {
+  build_outgoing_body_for_id(destination, event_id, body, default_timeout_ms)
 }
 
 /// 変換済み payload(#35)を本文として Outgoing を組み立てる。
@@ -108,6 +120,15 @@ pub fn build_outgoing_payload(
 pub fn build_outgoing_body(
   destination: Destination,
   event: Event,
+  body: String,
+  default_timeout_ms: Int,
+) -> Outgoing {
+  build_outgoing_body_for_id(destination, event.id, body, default_timeout_ms)
+}
+
+fn build_outgoing_body_for_id(
+  destination: Destination,
+  event_id: String,
   body: String,
   default_timeout_ms: Int,
 ) -> Outgoing {
@@ -124,8 +145,8 @@ pub fn build_outgoing_body(
       let headers = [
         #("content-type", "application/json"),
         #("user-agent", "vectum/0.1.0"),
-        #("x-event-id", event.id),
-        #("idempotency-key", event.id),
+        #("x-event-id", event_id),
+        #("idempotency-key", event_id),
       ]
       let headers = case hmac_secret {
         None -> headers
