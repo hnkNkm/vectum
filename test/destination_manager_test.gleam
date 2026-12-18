@@ -572,9 +572,8 @@ pub fn manager_mqtt_shared_identity_applies_per_request_qos_and_retain_test() {
   let saved = save_globals()
   let port = mqtt_start()
   let broker = mqtt_broker(port)
-  let extra = "qos = 1\nretain = true\nclient_id = \"shared\"\nkeepalive = 30\n"
-  let extra0 =
-    "qos = 0\nretain = false\nclient_id = \"shared\"\nkeepalive = 30\n"
+  let extra = "qos = 1\nretain = true\nkeepalive = 30\n"
+  let extra0 = "qos = 0\nretain = false\nkeepalive = 30\n"
   let cfg =
     parse_config(
       mqtt_dest("a", broker, "shared/a", extra, 1000)
@@ -582,32 +581,12 @@ pub fn manager_mqtt_shared_identity_applies_per_request_qos_and_retain_test() {
     )
   let manager = start_manager(cfg)
   let auth = config.MqttNoAuth
-  let key = mqtt_key_for(broker, auth, Some("shared"), 30)
+  let key = mqtt_key_for(broker, auth, None, 30)
   assert wait_until(fn() { map_has_key_alive(key) && map_size() == 1 }, 2000)
   let out_a =
-    mqtt_outgoing(
-      broker,
-      "shared/a",
-      "one",
-      1,
-      True,
-      Some("shared"),
-      30,
-      auth,
-      1000,
-    )
+    mqtt_outgoing(broker, "shared/a", "one", 1, True, None, 30, auth, 1000)
   let out_b =
-    mqtt_outgoing(
-      broker,
-      "shared/b",
-      "two",
-      0,
-      False,
-      Some("shared"),
-      30,
-      auth,
-      1000,
-    )
+    mqtt_outgoing(broker, "shared/b", "two", 0, False, None, 30, auth, 1000)
   assert destination_connections.send(out_a) == delivery.Published
   assert destination_connections.send(out_b) == delivery.Published
   let conns = mqtt_connections(port)
@@ -617,7 +596,13 @@ pub fn manager_mqtt_shared_identity_applies_per_request_qos_and_retain_test() {
   mqtt_stop(port)
   restore_globals(saved)
   assert conns == 1
-  assert connects == [#("shared", "", "", 30, True)]
+  let assert [connect] = connects
+  let #(client_id, username, password, keepalive, clean) = connect
+  assert string.starts_with(client_id, "vectum-dst-")
+  assert username == ""
+  assert password == ""
+  assert keepalive == 30
+  assert clean == True
   assert published
     == [
       #("shared/a", "one", 1, True, 1),

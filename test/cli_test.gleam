@@ -2,6 +2,7 @@ import gleam/dict
 import gleam/dynamic/decode
 import gleam/erlang/process
 import gleam/int
+import gleam/list
 import gleam/option.{None, Some}
 import gleam/string
 import simplifile
@@ -11,10 +12,14 @@ import vectum/cli
 import vectum/clock
 import vectum/env
 import vectum/event
+import vectum/replay
 import vectum/storage.{Delivery}
 
 @external(erlang, "log_capture_ffi", "capture")
 fn capture_output(body: fn() -> Nil) -> String
+
+@external(erlang, "fs_ffi", "chmod")
+fn chmod(path: String, mode: Int) -> Result(Nil, String)
 
 pub fn parse_run_and_validate_test() {
   let assert cli.Run("router.toml") = cli.parse([])
@@ -1018,4 +1023,258 @@ pub fn default_config_path_uses_vectum_config_env_test() {
     Ok(value) -> env.set("VECTUM_CONFIG", value)
     Error(_) -> env.unset("VECTUM_CONFIG")
   }
+}
+
+// --- Audit fixes: TSV escaping and read-only prune dry-run ---
+
+pub fn format_events_escapes_tsv_controls_test() {
+  let dirty =
+    event.Event(
+      id: "evt\t1",
+      source: "source\nwith\rcontrol\u{001b}",
+      event_type: "push\ttype\u{001b}",
+      timestamp: "2026-01-01T00:00:00.000Z",
+      data: event.Object(dict.from_list([#("ref", event.String("main"))])),
+      metadata: dict.new(),
+    )
+  let text = cli.format_events([dirty, sample_event("evt-2")])
+  let lines = string.split(text, "\n")
+  assert list.length(lines) == 3
+  let assert [_, row1, row2] = lines
+  assert row1
+    == "evt\\t1\tsource\\nwith\\rcontrol\\x1B\tpush\\ttype\\x1B\t2026-01-01T00:00:00.000Z\t{\"ref\":\"main\"}"
+  assert row2
+    == "evt-2\tgithub\tpush\t2026-01-01T00:00:00.000Z\t{\"ref\":\"main\"}"
+  assert !string.contains(row1, "\u{001b}")
+}
+
+pub fn format_deliveries_and_dead_escape_tsv_controls_test() {
+  let dirty =
+    Delivery(
+      id: "d\t1",
+      event_id: "e\n1",
+      destination: "dest\r\u{001b}",
+      status: storage.DeadLetter,
+      attempts: 8,
+      next_attempt_at: 1,
+      last_attempt_at: Some(1),
+      last_error: Some("line1\nline2\t\u{001b}[31m\\tail"),
+      created_at: 1,
+      updated_at: 1,
+      payload: None,
+    )
+  let delivery_text = cli.format_deliveries([dirty, sample_delivery("del-2")])
+  let delivery_lines = string.split(delivery_text, "\n")
+  assert list.length(delivery_lines) == 3
+  let assert [_, drow1, drow2] = delivery_lines
+  assert drow1
+    == "d\\t1\te\\n1\tdest\\r\\x1B\tdead_letter\t8\t1\t1\t1\t1\tline1\\nline2\\t\\x1B[31m\\\\tail"
+  assert drow2
+    == "del-2\te1\tci\tretry_scheduled\t3\t5000\t4000\t1000\t4000\ttimeout"
+
+  let dead_text = cli.format_dead([dirty, sample_delivery("del-2")])
+  let dead_lines = string.split(dead_text, "\n")
+  assert list.length(dead_lines) == 3
+  let assert [_, dead1, dead2] = dead_lines
+  assert dead1
+    == "d\\t1\te\\n1\tdest\\r\\x1B\t8\tline1\\nline2\\t\\x1B[31m\\\\tail"
+  assert dead2 == "del-2\te1\tci\t3\ttimeout"
+}
+
+pub fn format_replay_escapes_tsv_controls_test() {
+  let replayed =
+    replay.Replayed(
+      original_id: "orig\nid",
+      event: sample_event("evt-1"),
+      deliveries: [
+        Delivery(
+          id: "del\t1",
+          event_id: "evt-1",
+          destination: "dest\r\u{001b}",
+          status: storage.Pending,
+          attempts: 0,
+          next_attempt_at: 1,
+          last_attempt_at: None,
+          last_error: None,
+          created_at: 1,
+          updated_at: 1,
+          payload: None,
+        ),
+      ],
+    )
+  let text = cli.format_replay(replayed)
+  let lines = string.split(text, "\n")
+  assert list.length(lines) == 5
+  assert string.contains(text, "original_event_id\torig\\nid\n")
+  assert string.contains(text, "event_id\tevt-1\n")
+  assert string.contains(
+    text,
+    "destination\tdelivery_id\ndest\\r\\x1B\tdel\\t1",
+  )
+  assert !string.contains(text, "\u{001b}")
+}
+
+fn table_column_names(conn: sqlight.Connection, table: String) -> List(String) {
+  let assert Ok(columns) =
+    sqlight.query(
+      "pragma table_info(" <> table <> ")",
+      on: conn,
+      with: [],
+      expecting: {
+        use name <- decode.field(1, decode.string)
+        decode.success(name)
+      },
+    )
+  columns
+}
+
+fn file_absent(path: String) -> Bool {
+  case simplifile.file_info(path) {
+    Error(_) -> True
+    Ok(_) -> False
+  }
+}
+
+/// prune dry-run は旧スキーマ DB を migrate せず、列・行・journal mode を
+/// 変更しない。dry-run 自体は読み取り専用接続で成功する。
+pub fn cli_prune_dry_run_on_old_schema_does_not_migrate_test() {
+  let config_path = "tmp/vectum-cli-prune-old-schema-test.toml"
+  let db_path = "tmp/vectum-cli-prune-old-schema-test.db"
+  let _ = simplifile.create_directory("tmp")
+  remove_cli_prune_files(db_path)
+  let _ = simplifile.delete(config_path)
+  let config_text =
+    "
+[storage]
+path = \"tmp/vectum-cli-prune-old-schema-test.db\"
+
+[retention]
+succeeded_days = 1
+dead_letter_days = 1
+events_days = 1
+"
+  let assert Ok(_) = simplifile.write(config_path, config_text)
+
+  let now = clock.now_ms()
+  let assert Ok(conn) = storage.connect(db_path)
+  let assert Ok(Nil) = sqlight.exec(old_schema_sql, conn)
+  seed_cli_prune_db(conn, now)
+  let assert Ok(_) = sqlight.close(conn)
+  let columns_before = {
+    let assert Ok(check) = sqlight.open(db_path)
+    let deliveries = table_column_names(check, "deliveries")
+    let events = table_column_names(check, "events")
+    let assert Ok(_) = sqlight.close(check)
+    #(deliveries, events)
+  }
+  assert !list.contains(columns_before.0, "payload")
+  assert !list.contains(columns_before.1, "envelope")
+
+  let dry_output =
+    capture_output(fn() {
+      app.run_command(["prune", "--dry-run", "--config", config_path])
+      Nil
+    })
+  assert string.contains(dry_output, "succeeded_deliveries\t1")
+  assert string.contains(dry_output, "dead_letter_deliveries\t1")
+  assert string.contains(dry_output, "events\t3")
+  assert string.contains(
+    dry_output,
+    "would delete 2 deliveries and 3 events (dry-run; no changes made)",
+  )
+
+  let assert Ok(check) = sqlight.open(db_path)
+  assert table_column_names(check, "deliveries") == columns_before.0
+  assert table_column_names(check, "events") == columns_before.1
+  assert scalar(check, "select count(*) from deliveries") == 5
+  assert scalar(check, "select count(*) from events") == 6
+  let assert Ok(modes) =
+    sqlight.query("pragma journal_mode", on: check, with: [], expecting: {
+      use mode <- decode.field(0, decode.string)
+      decode.success(mode)
+    })
+  assert modes == ["delete"]
+  let assert Ok(_) = sqlight.close(check)
+
+  let _ = simplifile.delete(config_path)
+  remove_cli_prune_files(db_path)
+}
+
+/// 存在しない DB への dry-run は read-only store のオープン失敗になり、
+/// DB / WAL / shm / journal を新規作成しない。
+pub fn cli_prune_dry_run_missing_db_is_not_created_test() {
+  let db_path = "tmp/vectum-cli-prune-missing-test.db"
+  let _ = simplifile.create_directory("tmp")
+  remove_cli_prune_files(db_path)
+
+  let assert Error(message) = app.open_prune_store(db_path, True)
+  assert string.contains(message, "failed to open storage")
+  assert string.contains(message, "read-only")
+  assert file_absent(db_path)
+  assert file_absent(db_path <> "-wal")
+  assert file_absent(db_path <> "-shm")
+  assert file_absent(db_path <> "-journal")
+}
+
+/// DB (444) とディレクトリ (555) が読み取り専用でも dry-run が動作し、
+/// カウントを返す(immutable read-only フォールバック経由)。
+pub fn cli_prune_dry_run_works_on_readonly_db_test() {
+  let dir = "tmp/vectum-cli-prune-ro-dir"
+  let db_path = dir <> "/router.db"
+  let config_path = "tmp/vectum-cli-prune-ro-test.toml"
+  let _ = simplifile.create_directory("tmp")
+  let _ = chmod(dir, 493)
+  let _ =
+    simplifile.delete_all([
+      db_path,
+      db_path <> "-wal",
+      db_path <> "-shm",
+      db_path <> "-journal",
+    ])
+  let _ = simplifile.delete(dir)
+  let assert Ok(_) = simplifile.create_directory_all(dir)
+  remove_cli_prune_files(db_path)
+  let _ = simplifile.delete(config_path)
+  let config_text =
+    "
+[storage]
+path = \"tmp/vectum-cli-prune-ro-dir/router.db\"
+
+[retention]
+succeeded_days = 1
+dead_letter_days = 1
+events_days = 1
+"
+  let assert Ok(_) = simplifile.write(config_path, config_text)
+
+  let now = clock.now_ms()
+  let assert Ok(conn) = storage.connect(db_path)
+  let assert Ok(_) = storage.migrate(conn)
+  seed_cli_prune_db(conn, now)
+  let assert Ok(_) = sqlight.exec("pragma wal_checkpoint(truncate)", conn)
+  let assert Ok(_) = sqlight.close(conn)
+  let _ = simplifile.delete(db_path <> "-wal")
+  let _ = simplifile.delete(db_path <> "-shm")
+  let _ = simplifile.delete(db_path <> "-journal")
+
+  let assert Ok(_) = chmod(db_path, 292)
+  let assert Ok(_) = chmod(dir, 365)
+  let dry_output =
+    capture_output(fn() {
+      app.run_command(["prune", "--dry-run", "--config", config_path])
+      Nil
+    })
+  let _ = chmod(dir, 493)
+  let _ = chmod(db_path, 420)
+  let _ = simplifile.delete(config_path)
+  remove_cli_prune_files(db_path)
+  let _ = simplifile.delete(dir)
+
+  assert string.contains(dry_output, "succeeded_deliveries\t1")
+  assert string.contains(dry_output, "dead_letter_deliveries\t1")
+  assert string.contains(dry_output, "events\t3")
+  assert string.contains(
+    dry_output,
+    "would delete 2 deliveries and 3 events (dry-run; no changes made)",
+  )
 }

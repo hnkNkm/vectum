@@ -176,16 +176,21 @@ fn ops_prune(path: String, dry_run: Bool, json: Bool, progress: Bool) -> Nil {
               )
           }
         True -> {
-          let store = require_store(storage_path)
-          let now_ms = clock.now_ms()
           case dry_run {
-            True ->
+            True -> {
+              // dry-run は読み取り専用接続のみを使い、migrate / WAL 設定 /
+              // 新規 DB 作成などの書き込み・スキーマ変更を行わない。
+              let store = require_prune_store(storage_path, True)
+              let now_ms = clock.now_ms()
               case storage.call_prune_dry_run(store, now_ms, retention) {
                 Ok(counts) -> io.println(prune_result_text(counts, True, json))
                 Error(error) ->
                   fail("failed to prune: " <> string.inspect(error))
               }
+            }
             False -> {
+              let store = require_prune_store(storage_path, False)
+              let now_ms = clock.now_ms()
               // 手動 prune も自動 prune と同じ有界バッチで実行し、
               // 1 トランザクションで長時間 write lock を保持しない。
               let on_progress: fn(storage.PruneCounts) -> Nil = case progress {
@@ -289,6 +294,37 @@ fn require_readonly_store(storage_path: String) -> storage.Store {
     Ok(store) -> store
     Error(error) ->
       fail("failed to open storage " <> storage_path <> " read-only: " <> error)
+  }
+}
+
+/// prune 用の store を開く。dry-run は読み取り専用接続を使い、migrate・
+/// WAL 設定・新規 DB 作成を行わない。live prune は migrate 済みの通常 store を使う。
+pub fn open_prune_store(
+  storage_path: String,
+  dry_run: Bool,
+) -> Result(storage.Store, String) {
+  case dry_run {
+    True ->
+      case storage.start_readonly(storage_path) {
+        Ok(store) -> Ok(store)
+        Error(error) ->
+          Error(
+            "failed to open storage " <> storage_path <> " read-only: " <> error,
+          )
+      }
+    False ->
+      case storage.start(storage_path) {
+        Ok(store) -> Ok(store)
+        Error(error) ->
+          Error("failed to open storage " <> storage_path <> ": " <> error)
+      }
+  }
+}
+
+fn require_prune_store(storage_path: String, dry_run: Bool) -> storage.Store {
+  case open_prune_store(storage_path, dry_run) {
+    Ok(store) -> store
+    Error(message) -> fail(message)
   }
 }
 
