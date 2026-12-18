@@ -15,6 +15,8 @@ import vectum/config_store
 import vectum/delivery.{type Outgoing, type SendResult}
 import vectum/destination_manager
 import vectum/dispatcher
+import vectum/log
+import vectum/log_worker
 import vectum/metrics
 import vectum/mqtt_manager
 import vectum/nats_manager
@@ -27,8 +29,12 @@ pub fn start_tree(
   config_path: String,
   send: fn(Outgoing) -> SendResult,
 ) -> Result(Nil, String) {
+  // 起動時の `[log]` 設定を適用する。logger actor は同期モードでも常に
+  // 起動し、ホットリロードで async=true に切り替えても即座に使える。
+  log.configure(config.log)
   static_supervisor.new(static_supervisor.OneForOne)
   |> static_supervisor.restart_tolerance(intensity: 10, period: 5)
+  |> static_supervisor.add(logger_child())
   |> static_supervisor.add(metrics_child())
   |> static_supervisor.add(storage_child(config.storage.path))
   |> static_supervisor.add(destination_manager_child(config))
@@ -39,6 +45,10 @@ pub fn start_tree(
   |> static_supervisor.start
   |> result.map(fn(_) { Nil })
   |> result.map_error(fn(error) { string.inspect(error) })
+}
+
+fn logger_child() {
+  supervision.worker(fn() { log_worker.start_supervised() })
 }
 
 fn metrics_child() {

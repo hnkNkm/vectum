@@ -152,11 +152,21 @@ pub fn run_shutdown_sequence() -> Nil {
   // 締切は monotonic 基準。wall-clock (NTP ステップ) の影響を受けない。
   let deadline = monotonic_ms() + grace_ms()
   wait_for_drain(deadline)
+  finish_shutdown(deadline)
+  env.halt(0)
+}
+
+/// drain 完了後の終了処理。永続 destination session を締切内で閉じ、
+/// `shutdown_complete` を記録した後、残り猶予 (最大 2000ms) で async ログを
+/// フラッシュする。env.halt を含まないためテストからも検証できる。
+pub fn finish_shutdown(deadline_ms: Int) -> Nil {
   // 配送ワーカーの drain が完了してから永続 destination session を閉じる。
   // 残り猶予を超えない範囲で socket close / exit を待つ。
-  run_post_drain_hook(int.max(deadline - monotonic_ms(), 0))
+  run_post_drain_hook(int.max(deadline_ms - monotonic_ms(), 0))
   log.info([#("msg", "shutdown_complete")])
-  env.halt(0)
+  let remaining_ms = int.max(deadline_ms - monotonic_ms(), 0)
+  let _ = log.flush(int.min(remaining_ms, 2000))
+  Nil
 }
 
 /// 配送ワーカー・起動中予約・in-flight POST 受付・非同期タスクが全て

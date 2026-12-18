@@ -29,6 +29,7 @@ import vectum/dispatcher
 import vectum/event
 import vectum/hmac
 import vectum/ingress
+import vectum/log
 import vectum/metrics
 import vectum/registry
 import vectum/shutdown
@@ -37,6 +38,9 @@ import vectum/supervisor
 
 @external(erlang, "log_capture_ffi", "capture")
 fn capture_output(body: fn() -> Nil) -> String
+
+@external(erlang, "vectum_log_ffi", "config_get")
+fn log_config_ffi() -> #(Int, Bool, Int)
 
 @external(erlang, "process_ffi", "links")
 fn process_links(pid: process.Pid) -> List(process.Pid)
@@ -416,6 +420,130 @@ pub fn reload_rejects_immutable_changes_test() {
   Nil
 }
 
+pub fn reload_applies_log_config_and_failed_reloads_preserve_old_test() {
+  let saved_live = config_store.current()
+  log.clear_worker()
+  log.configure(config.default_log_config())
+  let path = prepare_path("log-reload.toml")
+  let old_toml = basic_old_toml()
+  let assert Ok(old_cfg) = config.parse_with(old_toml, no_env)
+  config_store.publish(old_cfg)
+  log.configure(old_cfg.log)
+
+  let new_toml =
+    old_toml <> "\n[log]\nlevel = \"debug\"\nasync = true\nqueue_limit = 16\n"
+  write_file(path, new_toml)
+  let logs =
+    capture_output(fn() {
+      let assert Ok(refreshed) = config_store.reload_with(path, no_env)
+      assert refreshed.log == config.LogConfig(config.Debug, True, 16)
+      assert log_config_ffi() == #(0, True, 16)
+      assert config_store.current() == Ok(refreshed)
+      // logger 未起動の async は同期フォールバックで出力される。
+      log.debug([#("msg", "after_reload_debug")])
+      Nil
+    })
+  assert string.contains(logs, "config_reloaded")
+  assert string.contains(logs, "after_reload_debug")
+
+  // 不正な reload: 次設定の [log] は適用されず旧 log 設定を維持する。
+  let invalid_toml =
+    "[server]\nhost = \"127.0.0.1\"\nport = 8080\n\n"
+    <> "[storage]\npath = \":memory:\"\n\n"
+    <> "[log]\nlevel = \"error\"\nasync = false\nqueue_limit = 8\n\n"
+    <> "[[sources]]\nname = \"internal\"\ntype_from_json = \"type\"\n\n"
+    <> "[[destinations]]\nname = \"audit\"\nurl = \"http://127.0.0.1:9/events\"\n\n"
+    <> "[[routes]]\nname = \"bad\"\nsource = \"internal\"\nevent = \"*\"\ndestinations = [\"missing\"]\n"
+  write_file(path, invalid_toml)
+  let invalid_logs =
+    capture_output(fn() {
+      let assert Error(config_store.ConfigInvalid(messages)) =
+        config_store.reload_with(path, no_env)
+      assert list.any(messages, fn(message) {
+        string.contains(message, "unknown destination")
+      })
+      assert log_config_ffi() == #(0, True, 16)
+      let assert Ok(live) = config_store.current()
+      assert live.log == config.LogConfig(config.Debug, True, 16)
+      Nil
+    })
+  assert string.contains(invalid_logs, "config_reload_failed")
+  assert string.contains(invalid_logs, "invalid_config")
+
+  // immutable 変更を含む reload: [log] も含めて一切適用しない。
+  let immutable_toml =
+    new_toml
+    |> string.replace("port = 8080", "port = 8081")
+    |> string.replace("level = \"debug\"", "level = \"error\"")
+    |> string.replace("async = true", "async = false")
+    |> string.replace("queue_limit = 16", "queue_limit = 8")
+  write_file(path, immutable_toml)
+  let immutable_logs =
+    capture_output(fn() {
+      let assert Error(config_store.ImmutableChange(changes)) =
+        config_store.reload_with(path, no_env)
+      assert list.any(changes, fn(message) {
+        string.contains(message, "server.port")
+      })
+      assert log_config_ffi() == #(0, True, 16)
+      let assert Ok(live) = config_store.current()
+      assert live.log == config.LogConfig(config.Debug, True, 16)
+      log.info([#("msg", "still_debug_after_reject")])
+      Nil
+    })
+  assert string.contains(immutable_logs, "config_reload_failed")
+  assert string.contains(immutable_logs, "immutable_change")
+  assert string.contains(immutable_logs, "still_debug_after_reject")
+
+  log.clear_worker()
+  log.configure(config.default_log_config())
+  restore_live(saved_live)
+  let _ = simplifile.delete(path)
+  Nil
+}
+
+pub fn supervisor_hot_reload_switches_log_async_and_level_test() {
+  let saved_live = config_store.current()
+  log.clear_worker()
+  log.configure(config.default_log_config())
+  let path = prepare_path("hot-log.toml")
+  let base = basic_old_toml()
+  write_file(path, base)
+  let assert Ok(initial) = config.parse_with(base, no_env)
+  config_store.publish(initial)
+
+  let logs =
+    capture_output(fn() {
+      let assert Ok(_) =
+        supervisor.start_tree(initial, path, fn(_outgoing) {
+          delivery.Status(200, None)
+        })
+      assert log_config_ffi() == #(1, False, 1024)
+      log.info([#("msg", "hot_before_sync")])
+
+      let new_toml =
+        base <> "\n[log]\nlevel = \"debug\"\nasync = true\nqueue_limit = 8\n"
+      write_file(path, new_toml)
+      let assert Ok(reloaded) = config_store.reload_with(path, no_env)
+      assert reloaded.log == config.LogConfig(config.Debug, True, 8)
+      assert log_config_ffi() == #(0, True, 8)
+      log.debug([#("msg", "hot_debug_async")])
+      log.info([#("msg", "hot_info_async")])
+      assert log.flush(2000) == True
+      cleanup_root_tree()
+    })
+  assert string.contains(logs, "\"msg\":\"hot_before_sync\"")
+  assert string.contains(logs, "\"msg\":\"config_reloaded\"")
+  assert string.contains(logs, "\"msg\":\"hot_debug_async\"")
+  assert string.contains(logs, "\"msg\":\"hot_info_async\"")
+
+  log.clear_worker()
+  log.configure(config.default_log_config())
+  restore_live(saved_live)
+  let _ = simplifile.delete(path)
+  Nil
+}
+
 pub fn reload_resolves_secret_env_at_reload_time_test() {
   let saved_live = config_store.current()
   let path = prepare_path("secret-env.toml")
@@ -633,6 +761,8 @@ fn cleanup_root_tree() -> Nil {
       }
     Error(_) -> Nil
   }
+  log.clear_worker()
+  log.configure(config.default_log_config())
   Nil
 }
 

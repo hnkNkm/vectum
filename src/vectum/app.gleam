@@ -68,6 +68,8 @@ pub fn validate(path: String) -> Nil {
 pub fn run_server(path: String) -> Nil {
   let parsed = require_config(path)
   print_warnings(parsed)
+  // 起動直後のログから `[log]` 設定を反映する(supervisor 起動時にも再適用)。
+  log.configure(parsed.log)
   // live snapshot を先に公開し、SIGHUP reload も常に旧設定と比較できるようにする。
   config_store.publish(parsed)
   shutdown.init()

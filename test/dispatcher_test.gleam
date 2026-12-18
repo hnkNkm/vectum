@@ -52,6 +52,7 @@ fn base(timeout_ms: Int, destinations: List(config.Destination)) -> Config {
     delivery: Policy(8, 1000, 60_000, timeout_ms, False),
     concurrency: 8,
     retention: storage.Retention(0, 0, 0),
+    log: config.LogConfig(config.Info, False, 1024),
     warnings: [],
   )
 }

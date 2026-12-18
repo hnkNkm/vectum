@@ -3,13 +3,19 @@
 import gleam/erlang/process
 import gleam/option.{None}
 import gleam/result
+import gleam/string
 import vectum/config
 import vectum/config_store
 import vectum/delivery
+import vectum/log
+import vectum/log_worker
 import vectum/metrics
 import vectum/registry
 import vectum/storage
 import vectum/supervisor
+
+@external(erlang, "log_capture_ffi", "capture")
+fn capture_output(body: fn() -> Nil) -> String
 
 @external(erlang, "process_ffi", "links")
 fn process_links(pid: process.Pid) -> List(process.Pid)
@@ -30,6 +36,8 @@ fn cleanup_tree() -> Nil {
   process.kill(sup_pid)
   wait_until(fn() { !process.is_alive(sup_pid) }, 2000)
   config_store.clear_reloader()
+  log.clear_worker()
+  log.configure(config.default_log_config())
   Nil
 }
 
@@ -163,6 +171,48 @@ pub fn supervisor_restarts_reloader_after_kill_test() {
 
 fn restarted_reloader_waiting(dead: process.Pid) -> Bool {
   case config_store.reloader_pid() {
+    Ok(new_pid) -> new_pid != dead && process.is_alive(new_pid)
+    Error(_) -> False
+  }
+}
+
+/// Logger は同期モードでも RootSupervisor の子として常に起動し、登録される。
+/// kill されても再起動して新しい Pid を登録し、非同期ログが継続する。
+pub fn supervisor_logger_restarts_and_reregisters_test() {
+  log.clear_worker()
+  log.configure(config.default_log_config())
+  let async_cfg =
+    config.Config(..cfg(), log: config.LogConfig(config.Info, True, 32))
+  let logs =
+    capture_output(fn() {
+      let assert Ok(_) =
+        supervisor.start_tree(async_cfg, config_path, stub_send)
+      let assert Ok(first_pid) = log_worker.worker_pid()
+      assert process.is_alive(first_pid)
+      assert log.flush(2000) == True
+      log.info([#("msg", "logger_before_restart")])
+      assert log.flush(2000) == True
+
+      process.kill(first_pid)
+      wait_until(fn() { restarted_logger_waiting(first_pid) }, 5000)
+      let assert Ok(second_pid) = log_worker.worker_pid()
+      assert second_pid != first_pid
+      assert process.is_alive(second_pid)
+
+      // 再起動後も producer は新 Pid へ非同期出力できる。
+      log.info([#("msg", "logger_after_restart")])
+      assert log.flush(2000) == True
+      cleanup_tree()
+    })
+  assert string.contains(logs, "\"msg\":\"logger_before_restart\"")
+  assert string.contains(logs, "\"msg\":\"logger_after_restart\"")
+  assert string.contains(logs, "\"level\":\"info\"")
+  assert log_worker.worker_pid() == Error(Nil)
+  log.configure(config.default_log_config())
+}
+
+fn restarted_logger_waiting(dead: process.Pid) -> Bool {
+  case log_worker.worker_pid() {
     Ok(new_pid) -> new_pid != dead && process.is_alive(new_pid)
     Error(_) -> False
   }

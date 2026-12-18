@@ -41,6 +41,7 @@ fn cfg() -> Config {
     delivery: Policy(2, 1000, 60_000, default_timeout_ms, False),
     concurrency: 8,
     retention: storage.Retention(0, 0, 0),
+    log: config.LogConfig(config.Info, False, 1024),
     warnings: [],
   )
 }
