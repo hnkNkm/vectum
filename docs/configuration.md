@@ -113,6 +113,8 @@
 `X-Vectum-Signature`。Destination の `timeout_ms` は省略時 `[delivery].timeout_ms`。
 NATS / MQTT の既定値は各 Adapter の節を参照。
 
+HTTP Destination は inets httpc の既定プロファイルで keep-alive を有効化する(#101)。初回のみ `{ipfamily, inet6fb4}` と `{max_sessions, 16}` を設定し、per-request の `socket_opts` は渡さない。サーバが `Connection: close` を返す場合はリクエストごとに新規接続になる。NATS / MQTT Source のバックプレッシャー watermark(high=128 / low=64)は固定値で設定キーではない。TCP/TLS の送信タイムアウトは Source 接続が既定 5000ms、Destination は `timeout_ms` の残り予算で制御される(#103)。
+
 ## 全体例
 
 秘密を含まない最小例は `examples/minimal.toml`。HMAC 付きの例は `examples/router.toml`。

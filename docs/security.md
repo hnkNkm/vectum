@@ -67,6 +67,12 @@ secret がログ・エラーに漏れないこと)、テスト用 CA を `public
 (テスト CA はテスト専用で、注入後は元の CA ストアへ復元する。本番の検証設定は
 `verify_peer` + `public_key:cacerts_get()` のままで、自己署名証明書は信頼しない)。
 
+NATS / MQTT の TCP / TLS 接続は `{send_timeout, ...}` と `{send_timeout_close, true}` を設定し、
+宛先 publish は呼び出し元の `timeout_ms` の残り予算で各送信を都度制限する(#103)。送信タイムアウトは
+既存の型付きエラー(`Timeout` / `Retryable`)へ分類される。エラー終了時は送信タイムアウト/エラー経路に
+限り、`linger {true, 0}` + 短い `send_timeout` で abortive close して未送信バッファ待ちによる
+close ハングを避ける(成功時の close は従来どおり graceful)。Source 接続の既定送信タイムアウトは 5000ms。
+
 ## NATS 認証情報 (#34)
 
 NATS Adapter の認証は `token` / `token_env`、または `username` + `password` /

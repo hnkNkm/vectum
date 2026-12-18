@@ -5,6 +5,8 @@ SQS / Kafka / WebSocket は将来 Adapter。どの経路も受理後の Event �
 `route.plan_deliveries`(transform 含む)、SQLite 永続化、metrics / ログは共通の
 `accept` / `ingest` を使う。
 
+NATS / MQTT Source の接続プロセスは、オーナー worker のメールボックス長による送信側バックプレッシャーを持つ(#103)。ウォーターマークは high=128 / low=64 で固定。`{active, once}` を再設定する前に worker の `message_queue_len` を確認し、high 以上ならソケット読み取りを一時停止する。worker は各 Raw イベントを処理した後(厳密デコードで破棄された不正イベントを含む)に `source_resume` で `resume` を送り、キューが low 以下(または境界付きタイマー確認で低水位を確認)のときだけ再開する。一時停止中もソケットバッファとパーサ状態(NATS の `buf` / `discard`、MQTT の `buf` / `discard` / `pending`)を保持し、FIFO 順序とメッセージ損失ゼロを維持する。一時停止中も stop、owner の DOWN、`max_bytes` 変更、MQTT の `mqtt_ack`、keepalive タイマーは処理するため、停止・設定変更・owner 死亡で大量バックログを待たない。broker からの切断通知や PING/PONG 応答の処理は低水位到達まで遅延し得る(NATS の keepalive PING 送信は継続し、MQTT は一時停止中に outstanding PINGREQ のタイムアウトを抑止する)。ソース接続の TCP/TLS には `{send_timeout, 5000}` と `{send_timeout_close, true}` を設定し、エラー終了時は abortive close でソケットを閉じる。
+
 ## HTTP Ingress
 
 ### エンドポイント

@@ -38,7 +38,12 @@ CREATE TABLE deliveries (
 );
 ```
 
-`UNIQUE(event_id, destination)` により同一 Event × Destination の重複配送レコードを防ぐ。retention prune 用に `events(received_at)` と `deliveries(status, updated_at)` の索引も持つ。
+`UNIQUE(event_id, destination)` により同一 Event × Destination の重複配送レコードを防ぐ。索引は migrate で `CREATE INDEX IF NOT EXISTS` により冪等に作成され、旧 DB にも起動時に追加される。
+
+- claim / reaper / prune 用: `idx_deliveries_due(status, next_attempt_at)`、`idx_events_received_at(received_at)`、`idx_deliveries_status_updated_at(status, updated_at)`
+- 運用 CLI の一覧クエリ用 (#101): `idx_events_source_received_at(source, received_at)`、`idx_events_type_received_at(event_type, received_at)`、`idx_deliveries_destination_updated_at(destination, updated_at)`、`idx_deliveries_updated_at(updated_at)`
+
+`list_events` / `list_deliveries` は指定されたフィルタ条件だけを述語に含む動的 SQL を組み立て、値はすべてプレースホルダにバインドする(値を埋め込まない)。フィルタ付きクエリは対応する索引の `SEARCH ... USING INDEX` を使い、無フィルタでも `received_at` / `updated_at` 索引で並び順を賄う。`DESC` 順・`LIMIT`・デコード/エラー挙動は従来どおり。
 
 `deliveries.payload` は Event Transformation(#35) の受理時 / replay 時に生成した送信 body の snapshot。元 Event は `events` に変換前のまま 1 行だけ保存し、配送先ごとに異なる変換結果を `deliveries.payload` に持たせる。NULL は transform なし(または移行前の既存行)を意味し、dispatcher が Event から Envelope を組み立てる。既存 DB には起動時の migrate が `ALTER TABLE deliveries ADD COLUMN payload TEXT` を 1 度だけ実行して後方互換で列を追加する。既存行の payload は NULL のままなので、従来どおり元 Event の Envelope が配送される。
 
@@ -48,7 +53,9 @@ Event 受理と Delivery 作成は同一トランザクション。永続化完�
 
 SQLite は WAL モードかつ `synchronous = full` で運用する。各コミットはディスクへの fsync 完了後にのみ応答へ進むため、`202` を返した時点で受理は電源断に対しても耐久(コミット後の停電・プロセス死亡でも失われない)。`succeeded` / `retry_scheduled` / `dead_letter` への遷移(配送結果の確定)も同じコミット経路で fsync される。
 
-Read-only 運用 CLI (`status` / `events show|list` / `deliveries show|list`) は SQLite を URI の `mode=ro` で開き、migrate せず SELECT のみ行う。これらの SELECT は `deliveries.payload` 列を参照しないため、payload 列追加前の DB でもそのまま参照できる。表示される Event は元 Event(変換前)、Delivery の列構成も従来どおり。
+Storage actor の初期化タイムアウトは 10 秒(大きな旧 DB の migrate / 索引作成向け)、呼び出しタイムアウトも 10 秒(`busy_timeout=5000ms` + 余裕)とする。書き込み・読み取り専用の両接続で `pragma busy_timeout = 5000` を設定する(#101)。
+
+Read-only 運用 CLI (`status` / `events show|list` / `deliveries show|list`) は SQLite を URI の `mode=ro` で開き、migrate せず SELECT のみ行う。接続時にも `pragma busy_timeout = 5000` を設定し、一覧クエリは上記の索引付き動的 SQL を使う(#101)。これらの SELECT は `deliveries.payload` 列を参照しないため、payload 列追加前の DB でもそのまま参照できる。表示される Event は元 Event(変換前)、Delivery の列構成も従来どおり。
 
 Basic Replay(#32) も Event 受理と同じトランザクション境界を使う。`vectum events replay` は新しい Event と現行ルートで選択された pending Delivery を 1 トランザクションで挿入し、元 Event / Delivery には触れない。Event metadata は `replayed_from` を含む JSON として保存される。#35 の transform も現行ルートで再評価し、新しい Delivery の `payload` に変換後 Envelope JSON を保存する。変換失敗・destination 衝突時は書き込み前にエラー終了する。write コマンドなので migrate 済みの書き込み可能な接続を使う(`mode=ro` 接続では実行できない)。
 
@@ -74,6 +81,10 @@ terminal 状態の行は `[retention]` 設定に従って自動 / 手動で削�
 
 手動の `vectum prune` は 1 トランザクションで「Delivery → 孤児になった Event」の
 順に実行する(外部キー制約を壊さない)。途中で失敗すると全体がロールバックされる。
+`--dry-run` は `BEGIN DEFERRED` の読み取りトランザクションで `SELECT COUNT(*)` のみを
+実行し、DELETE も rollback も write lock も取らない(#101)。protected status と
+`events_days=0` の意味を含め live prune と同じ件数を返すが、読み取りスナップショット
+時点の状態に基づくため並行書き込み中は live 実行時とずれ得る。
 自動 prune は dispatcher が起動後の最初の tick で 1 回実行し、以降 1 時間に
 最大 1 回、別プロセスから各区分最大 500 行の有界バッチに分割して同じ順序で
 削除する(1 バッチ = 1 トランザクション)。これにより storage actor を長時間

@@ -27,12 +27,13 @@
 - `delivery_reaped` — 滞留 delivering を pending に戻した(reaper)
 - `reap_failed` — reaper の再開処理が失敗
 - `retention_pruned` — 自動 retention prune が完了(`succeeded` / `dead_letter` / `events` の削除件数)
-- `retention_prune_failed` — retention prune が失敗。先行バッチでコミット済みの削除があればメトリクスへ計上される
+- `retention_prune_failed` — retention prune が失敗(`error`)。先行バッチでコミット済みの削除があればメトリクスへ計上される
+- `retention_prune_interrupted` — shutdown により自動 retention prune がバッチ境界で中断(`succeeded` / `dead_letter` / `events` はその時点でコミット済みの部分件数)。コミット済み分のみメトリクスへ計上される(#102)
 - `invalid_shutdown_grace` — `VECTUM_SHUTDOWN_GRACE_MS` が不正
-- `shutdown_started` — graceful shutdown 開始
+- `shutdown_started` — graceful shutdown 開始(`grace_ms` / `active_workers` / `pending_spawns` / `active_accepts` / `active_tasks`)。`active_tasks` は自動 prune などの非同期タスク数(#102)
 - `shutdown_complete` — graceful shutdown 完了
 - `config_reloaded` — 設定 hot reload 成功(`config`: 設定パス、`sources` / `destinations` / `routes` / `warnings` 件数)。secret 値は含まない(#40)
-- `config_reload_failed` — 設定 hot reload 失敗(`config`: 設定パス、`reason`: `invalid_config` / `immutable_change`、`error`)。旧設定を維持し、secret 値は含まない(#40)
+- `config_reload_failed` — 設定 hot reload 失敗(`config`: 設定パス、`reason`: `invalid_config` / `immutable_change`、`error`)。旧設定を維持し、secret 値は含まない(#40)。supervised reloader が未登録・死亡中の場合は `config` を含まず `reason = "reloader_unavailable"` / `error` で記録する(#102)
 - `nats_worker_started` / `nats_worker_stopped` — NatsManager による source worker の起動(`source`, `broker`)・停止(`source`, `reason`)
 - `nats_worker_exited` / `nats_worker_restarting` — source worker の異常終了検知(`source`)と backoff 再起動(`source`, `failures`, `delay_ms`)
 - `nats_connecting` — source worker が FFI 接続プロセスを起動(`source`, `broker`)

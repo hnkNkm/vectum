@@ -24,12 +24,14 @@ Amazon EventBridge の完全互換実装ではありません。Kafka / RabbitMQ
 - Basic Replay(保存済み Event の clone / 現行ルート再評価、`vectum events replay`、#32)
 - SQLite 永続化 (外部 DB 不要)
 - HMAC / Bearer Token 認証（Source の受信検証 / Destination への付与。併用時は AND）
-- 自動 retention / 手動 prune (`vectum prune`、#30)
-- SIGHUP による設定 Hot Reload(#40)
+- 自動 retention / 手動 prune (`vectum prune`、#30。`--dry-run` は書き込みロックを取らず件数のみ確認)
+- SIGHUP による設定 Hot Reload(#40、RootSupervisor 配下の supervised reloader)
+- HTTP Destination の keep-alive 接続再利用と SQLite 運用クエリの索引化
+- NATS / MQTT Source の送信側バックプレッシャー(high=128 / low=64)とソケット送信タイムアウト
 - Prometheus 互換メトリクス
 - TOML 設定と CLI
 - オフライン / 閉域網で運用可能
-- SIGTERM / SIGINT での graceful shutdown
+- SIGTERM / SIGINT での graceful shutdown(自動 prune などの非同期タスクも drain)
 
 ## 必要環境
 
