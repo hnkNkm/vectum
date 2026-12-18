@@ -45,6 +45,7 @@ pub fn persist_event_rejects_when_shutting_down_test() {
   let saved = reset_global_state()
   let assert Ok(store) = storage.start(":memory:")
   let assert Ok(m) = metrics.start()
+  let base_accepts = shutdown.active_accepts()
   shutdown.set_shutting_down(True)
 
   let response =
@@ -58,6 +59,8 @@ pub fn persist_event_rejects_when_shutting_down_test() {
       "{\"type\":\"ping\"}",
     )
   assert response.status == 503
+  let assert Ok(0) = storage.call_pending_count(store)
+  assert shutdown.active_accepts() == base_accepts
 
   shutdown.set_shutting_down(False)
   let response =
@@ -71,6 +74,8 @@ pub fn persist_event_rejects_when_shutting_down_test() {
       "{\"type\":\"ping\"}",
     )
   assert response.status == 202
+  let assert Ok(1) = storage.call_pending_count(store)
+  assert shutdown.active_accepts() == base_accepts
   restore_flag(saved)
 }
 

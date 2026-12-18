@@ -1,5 +1,5 @@
 -module(http_ffi).
--export([send_raw/2, send_raw_fast/2]).
+-export([send_raw/2, send_raw_fast/2, send_raw_split/3]).
 
 %% Connect to 127.0.0.1:Port, send the raw HTTP packet, and return the
 %% full response bytes. Unread request bodies are fine: the server answers
@@ -20,6 +20,20 @@ send_raw_fast(Port, Packet) when is_integer(Port), is_binary(Packet) ->
         {127, 0, 0, 1}, Port, [binary, {active, false}, {packet, raw}], 5000
     ),
     ok = gen_tcp:send(Sock, Packet),
+    Resp = recv_http_response(Sock, <<>>),
+    gen_tcp:close(Sock),
+    Resp.
+
+%% Send headers and body in two separate writes (with a short pause so they
+%% are parsed separately) and return the full response. Used to exercise
+%% split headers/body framing.
+send_raw_split(Port, Headers, Body) ->
+    {ok, Sock} = gen_tcp:connect(
+        {127, 0, 0, 1}, Port, [binary, {active, false}, {packet, raw}], 5000
+    ),
+    ok = gen_tcp:send(Sock, Headers),
+    timer:sleep(25),
+    ok = gen_tcp:send(Sock, Body),
     Resp = recv_http_response(Sock, <<>>),
     gen_tcp:close(Sock),
     Resp.
