@@ -4,6 +4,7 @@ import gleam/list
 import gleam/string
 import vectum/nats_ffi
 import vectum/publish_error
+import vectum/source_error
 
 @external(erlang, "nats_ffi", "start")
 fn server_start() -> Int
@@ -264,7 +265,7 @@ pub fn ffi_rejects_broker_urls_config_rejects_test() {
         1024,
         process.self(),
       )
-      == Error("invalid broker url")
+      == Error(source_error.InvalidBrokerUrl)
   })
 
   assert nats_ffi.publish(
@@ -297,6 +298,28 @@ pub fn ffi_rejects_broker_urls_config_rejects_test() {
       100,
     )
     == Error(publish_error.Retryable("unsupported broker scheme"))
+  assert nats_ffi.source_start(
+      "nats://127.0.0.1:0",
+      "",
+      "",
+      "",
+      "events",
+      "",
+      1024,
+      process.self(),
+    )
+    == Error(source_error.InvalidBrokerPort)
+  assert nats_ffi.source_start(
+      "http://127.0.0.1:4222",
+      "",
+      "",
+      "",
+      "events",
+      "",
+      1024,
+      process.self(),
+    )
+    == Error(source_error.UnsupportedBrokerScheme)
 
   // A single trailing slash is accepted (config allows path "" or "/").
   let port = server_start()

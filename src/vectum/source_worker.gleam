@@ -20,6 +20,7 @@ import vectum/log
 import vectum/metrics
 import vectum/registry
 import vectum/shutdown
+import vectum/source_error
 import vectum/source_event
 
 const poll_interval_ms = 200
@@ -50,7 +51,7 @@ pub type State {
 
 pub type SocketStart {
   SocketStarted(pid: Pid)
-  SocketFailed(reason: String)
+  SocketFailed(reason: source_error.SourceError)
   SocketSkipped
 }
 
@@ -546,7 +547,7 @@ fn start_socket(state: State, ops: Ops(event)) -> State {
         #("msg", kind_prefix(ops.kind) <> "_error"),
         #("source", state.source.name),
         #("broker", ops.broker_of(state.source)),
-        #("reason", reason),
+        #("reason", source_error.message(reason)),
       ])
       let failures = state.socket_start_failures + 1
       let delay = socket_start_retry_delay_ms(failures)

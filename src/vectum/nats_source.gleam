@@ -312,7 +312,7 @@ fn start_socket(
         )
       {
         Ok(pid) -> source_worker.SocketStarted(pid)
-        Error(reason) -> source_worker.SocketFailed(reason)
+        Error(error) -> source_worker.SocketFailed(error)
       }
     }
     HttpSource | MqttSource(..) -> source_worker.SocketSkipped
