@@ -986,15 +986,11 @@ pub fn source_backpressure_bounds_mailbox_acks_while_paused_and_preserves_order_
     3000,
   )
   let assert #("connected", _broker, _, _, _, _, _, _) = receive_mqtt_any(3000)
-  list.each(int_range(1, total), fn(n) {
-    server_publish_qos(
-      port,
-      "sensors/burst",
-      "m-" <> int.to_string(n),
-      1,
-      False,
-    )
-  })
+  // Publish from a separate process so the owner mailbox (this test process)
+  // contains only source events. The watermark measures message_queue_len, and
+  // synchronous fake-broker call replies here would transiently count toward it.
+  let publisher = spawn_mqtt_burst(port, "sensors/burst", "m-", 1, total)
+  assert wait_until(fn() { !process.is_alive(publisher) }, 3000)
   assert wait_until(fn() { queue_len(process.self()) >= high }, 3000)
   process.sleep(150)
   let paused_len = queue_len(process.self())
@@ -1054,6 +1050,22 @@ pub fn source_backpressure_bounds_mailbox_acks_while_paused_and_preserves_order_
   flush_mqtt_events()
 }
 
+/// Publishes the fake-broker burst in a linked helper so the test process's
+/// owner mailbox contains only source events while backpressure is asserted.
+fn spawn_mqtt_burst(
+  port: Int,
+  topic: String,
+  prefix: String,
+  qos: Int,
+  total: Int,
+) -> process.Pid {
+  process.spawn(fn() {
+    list.each(int_range(1, total), fn(n) {
+      server_publish_qos(port, topic, prefix <> int.to_string(n), qos, False)
+    })
+  })
+}
+
 pub fn source_close_while_paused_exits_without_waiting_for_backlog_test() {
   flush_mqtt_events()
   let high = high_watermark()
@@ -1072,15 +1084,8 @@ pub fn source_close_while_paused_exits_without_waiting_for_backlog_test() {
     )
   assert wait_until(fn() { server_active_connections(port) == 1 }, 3000)
   let assert #("connected", _broker, _, _, _, _, _, _) = receive_mqtt_any(3000)
-  list.each(int_range(1, 220), fn(n) {
-    server_publish_qos(
-      port,
-      "sensors/paused",
-      "p-" <> int.to_string(n),
-      0,
-      False,
-    )
-  })
+  let publisher = spawn_mqtt_burst(port, "sensors/paused", "p-", 0, 220)
+  assert wait_until(fn() { !process.is_alive(publisher) }, 3000)
   assert wait_until(fn() { queue_len(process.self()) >= high }, 3000)
   process.sleep(100)
   assert queue_len(process.self()) == high

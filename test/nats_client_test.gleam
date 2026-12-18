@@ -375,9 +375,11 @@ pub fn source_backpressure_bounds_owner_mailbox_and_preserves_order_test() {
   )
   let assert #("connected", _broker, _, _, _) = receive_nats_event(3000)
   let total = 320
-  list.each(int_range(1, total), fn(n) {
-    server_publish(port, "events.burst", "m-" <> int.to_string(n))
-  })
+  // Publish from a separate process so the owner mailbox (this test process)
+  // contains only source events. The watermark measures message_queue_len, and
+  // synchronous fake-broker call replies here would transiently count toward it.
+  let publisher = spawn_nats_burst(port, "events.burst", "m-", total)
+  assert wait_until(fn() { !process.is_alive(publisher) }, 3000)
   assert wait_until(fn() { queue_len(process.self()) >= high }, 3000)
   process.sleep(150)
   let paused_len = queue_len(process.self())
@@ -414,11 +416,25 @@ pub fn source_backpressure_bounds_owner_mailbox_and_preserves_order_test() {
   flush_nats_events()
 }
 
+/// Publishes the fake-broker burst in a linked helper so the test process's
+/// owner mailbox contains only source events while backpressure is asserted.
+fn spawn_nats_burst(
+  port: Int,
+  subject: String,
+  prefix: String,
+  total: Int,
+) -> process.Pid {
+  process.spawn(fn() {
+    list.each(int_range(1, total), fn(n) {
+      server_publish(port, subject, prefix <> int.to_string(n))
+    })
+  })
+}
+
 fn fill_paused_nats_owner(port: Int) -> Nil {
   let high = high_watermark()
-  list.each(int_range(1, 220), fn(n) {
-    server_publish(port, "events.paused", "p-" <> int.to_string(n))
-  })
+  let publisher = spawn_nats_burst(port, "events.paused", "p-", 220)
+  assert wait_until(fn() { !process.is_alive(publisher) }, 3000)
   assert wait_until(fn() { queue_len(process.self()) >= high }, 3000)
   process.sleep(100)
   assert queue_len(process.self()) == high
