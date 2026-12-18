@@ -20,6 +20,8 @@ import gleam/otp/actor
 import gleam/string
 import vectum/config.{type Config, ConfigError}
 import vectum/log
+import vectum/metrics
+import vectum/registry
 
 pub type ReloadMessage {
   Reload
@@ -119,6 +121,7 @@ pub fn request_reload_live() -> Result(Nil, ReloadRequestError) {
 }
 
 fn reloader_unavailable() -> Result(Nil, ReloadRequestError) {
+  record_reload_failure()
   log.error([
     #("msg", "config_reload_failed"),
     #("reason", "reloader_unavailable"),
@@ -189,10 +192,20 @@ fn log_reload_failed(
   reason: String,
   messages: List(String),
 ) -> Nil {
+  record_reload_failure()
   log.error([
     #("msg", "config_reload_failed"),
     #("config", path),
     #("reason", reason),
     #("error", string.join(messages, "; ")),
   ])
+}
+
+/// 失敗した reload 要求を 1 回だけ計上する。CLI / テストなど Metrics actor が
+/// 無い環境では何もしない(ログは従来どおり呼出側が出す)。
+fn record_reload_failure() -> Nil {
+  case registry.get_metrics_alive() {
+    Ok(metrics) -> metrics.record_config_reload_failure(metrics)
+    Error(_) -> Nil
+  }
 }

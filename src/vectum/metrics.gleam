@@ -25,6 +25,13 @@ pub type Snapshot {
     // #30: retention prune で削除した行数(累積)。
     retention_deleted_deliveries: Int,
     retention_deleted_events: Int,
+    // バックグラウンド処理の失敗回数(累積)。
+    delivery_claim_failures: Int,
+    delivery_reap_failures: Int,
+    retention_prune_failures: Int,
+    config_reload_failures: Int,
+    // retention prune ワーカー実行中は 1、待機中は 0。
+    retention_prune_in_flight: Int,
   )
 }
 
@@ -37,6 +44,11 @@ pub type Message {
   DeliveryDead
   Reaped(Int)
   RetentionDeleted(deliveries: Int, events: Int)
+  DeliveryClaimFailed
+  DeliveryReapFailed
+  RetentionPruneFailed
+  ConfigReloadFailed
+  RetentionPruneInFlight(active: Bool)
   Read(reply: Subject(Snapshot))
 }
 
@@ -73,6 +85,11 @@ pub fn empty() -> Snapshot {
     reaped: 0,
     retention_deleted_deliveries: 0,
     retention_deleted_events: 0,
+    delivery_claim_failures: 0,
+    delivery_reap_failures: 0,
+    retention_prune_failures: 0,
+    config_reload_failures: 0,
+    retention_prune_in_flight: 0,
   )
 }
 
@@ -112,6 +129,34 @@ pub fn record_retention_deleted(
   events: Int,
 ) -> Nil {
   process.send(metrics.subject, RetentionDeleted(deliveries:, events:))
+}
+
+/// dispatcher の claim tick が失敗したことを記録する。
+pub fn record_delivery_claim_failure(metrics: Metrics) -> Nil {
+  process.send(metrics.subject, DeliveryClaimFailed)
+}
+
+/// reaper の stale 再キュー試行が失敗したことを記録する。
+pub fn record_delivery_reap_failure(metrics: Metrics) -> Nil {
+  process.send(metrics.subject, DeliveryReapFailed)
+}
+
+/// retention prune の実行が失敗(または panic)したことを記録する。
+pub fn record_retention_prune_failure(metrics: Metrics) -> Nil {
+  process.send(metrics.subject, RetentionPruneFailed)
+}
+
+/// 設定 reload 要求が失敗したことを記録する。
+pub fn record_config_reload_failure(metrics: Metrics) -> Nil {
+  process.send(metrics.subject, ConfigReloadFailed)
+}
+
+/// retention prune ワーカーの実行中/待機中を記録する。
+pub fn record_retention_prune_in_flight(
+  metrics: Metrics,
+  in_flight: Bool,
+) -> Nil {
+  process.send(metrics.subject, RetentionPruneInFlight(in_flight))
 }
 
 /// process.call は応答なし・先方死で panic するため、監視付き select で待つ。
@@ -183,6 +228,24 @@ pub fn prometheus(snapshot: Snapshot, pending: Int) -> String {
     ),
     type_line("retention_deleted_events_total", "counter"),
     metric("retention_deleted_events_total", snapshot.retention_deleted_events),
+    comment("delivery_claim_failures_total", "Failed delivery claim ticks"),
+    type_line("delivery_claim_failures_total", "counter"),
+    metric("delivery_claim_failures_total", snapshot.delivery_claim_failures),
+    comment(
+      "delivery_reap_failures_total",
+      "Failed stale-delivery reap attempts",
+    ),
+    type_line("delivery_reap_failures_total", "counter"),
+    metric("delivery_reap_failures_total", snapshot.delivery_reap_failures),
+    comment("retention_prune_failures_total", "Failed retention prune runs"),
+    type_line("retention_prune_failures_total", "counter"),
+    metric("retention_prune_failures_total", snapshot.retention_prune_failures),
+    comment(
+      "config_reload_failures_total",
+      "Failed configuration reload requests",
+    ),
+    type_line("config_reload_failures_total", "counter"),
+    metric("config_reload_failures_total", snapshot.config_reload_failures),
     comment("delivery_latency_milliseconds_sum", "Delivery latency sum"),
     type_line("delivery_latency_milliseconds_sum", "counter"),
     metric("delivery_latency_milliseconds_sum", snapshot.latency_sum_ms),
@@ -195,6 +258,12 @@ pub fn prometheus(snapshot: Snapshot, pending: Int) -> String {
     comment("pending_deliveries", "Incomplete deliveries"),
     type_line("pending_deliveries", "gauge"),
     metric("pending_deliveries", pending),
+    comment(
+      "retention_prune_in_flight",
+      "Retention prune currently in flight (1) or idle (0)",
+    ),
+    type_line("retention_prune_in_flight", "gauge"),
+    metric("retention_prune_in_flight", snapshot.retention_prune_in_flight),
   ]
   lines(
     counters
@@ -220,6 +289,31 @@ fn handle(state: Snapshot, message: Message) -> actor.Next(Snapshot, Message) {
           + deliveries,
         retention_deleted_events: state.retention_deleted_events + events,
       )
+    DeliveryClaimFailed ->
+      Snapshot(
+        ..state,
+        delivery_claim_failures: state.delivery_claim_failures + 1,
+      )
+    DeliveryReapFailed ->
+      Snapshot(
+        ..state,
+        delivery_reap_failures: state.delivery_reap_failures + 1,
+      )
+    RetentionPruneFailed ->
+      Snapshot(
+        ..state,
+        retention_prune_failures: state.retention_prune_failures + 1,
+      )
+    ConfigReloadFailed ->
+      Snapshot(
+        ..state,
+        config_reload_failures: state.config_reload_failures + 1,
+      )
+    RetentionPruneInFlight(active) ->
+      Snapshot(..state, retention_prune_in_flight: case active {
+        True -> 1
+        False -> 0
+      })
     DeliverySuccess(latency_ms) ->
       Snapshot(
         ..state,
