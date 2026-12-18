@@ -20,6 +20,9 @@ fn nats_start() -> Int
 @external(erlang, "nats_ffi", "start_auth_error")
 fn nats_start_auth_error() -> Int
 
+@external(erlang, "nats_ffi", "start_permission_error")
+fn nats_start_permission_error(subject: String, close_after: Bool) -> Int
+
 @external(erlang, "nats_ffi", "start_max_payload")
 fn nats_start_max_payload(limit: Int) -> Int
 
@@ -97,6 +100,9 @@ fn hex_to_bin(hex: String) -> BitArray
 
 @external(erlang, "process_ffi", "message_queue_len")
 fn mailbox_len(pid: process.Pid) -> Int
+
+@external(erlang, "source_test_ffi", "repeat_binary")
+fn repeat_binary(chunk: String, times: Int) -> String
 
 fn nats_broker(port: Int) -> String {
   "nats://127.0.0.1:" <> int.to_string(port)
@@ -489,6 +495,101 @@ pub fn nats_active_protocol_error_attributes_oldest_unconfirmed_publish_test() {
   assert retryable_reason(first_result)
     == Some("protocol: Unknown Protocol Operation")
   assert retryable_reason(second_result) == Some("connect: connection closed")
+}
+
+pub fn nats_active_publish_permission_error_isolated_to_publish_test() {
+  let port = nats_start_permission_error("denied", False)
+  let assert Ok(session) =
+    nats_ffi.session_start(nats_broker(port), "", "", "", process.self())
+  let allowed_a = nats_ffi.session_publish(session, "allowed.a", "a", 2000)
+  let denied = nats_ffi.session_publish(session, "denied", "d", 2000)
+  let allowed_b = nats_ffi.session_publish(session, "allowed.b", "b", 2000)
+  let conns = nats_connections(port)
+  let active = nats_active_connections(port)
+  let published = nats_published(port)
+  nats_ffi.session_stop(session)
+  nats_stop(port)
+  assert is_ok(allowed_a)
+  assert permanent_reason(denied)
+    == Some("Permissions Violation for Publish to \"denied\"")
+  assert is_ok(allowed_b)
+  assert conns == 1
+  assert active == 1
+  assert published == [#("allowed.a", "a"), #("allowed.b", "b")]
+}
+
+pub fn nats_active_publish_permission_error_server_close_reconnects_test() {
+  let port = nats_start_permission_error("denied", True)
+  let assert Ok(session) =
+    nats_ffi.session_start(nats_broker(port), "", "", "", process.self())
+  let allowed_a = nats_ffi.session_publish(session, "allowed.a", "a", 2000)
+  let denied = nats_ffi.session_publish(session, "denied", "d", 2000)
+  let recovered =
+    wait_until(
+      fn() {
+        case nats_ffi.session_publish(session, "allowed.b", "b", 1000) {
+          Ok(Nil) -> True
+          Error(_) -> False
+        }
+      },
+      5000,
+    )
+  let conns = nats_connections(port)
+  let active = nats_active_connections(port)
+  let published = nats_published(port)
+  nats_ffi.session_stop(session)
+  nats_stop(port)
+  assert is_ok(allowed_a)
+  assert permanent_reason(denied)
+    == Some("Permissions Violation for Publish to \"denied\"")
+  assert recovered
+  assert conns >= 2
+  assert active == 1
+  assert list.contains(published, #("allowed.b", "b"))
+  assert !list.contains(published, #("denied", "d"))
+}
+
+pub fn nats_session_control_line_size_limit_applies_when_crlf_buffered_test() {
+  let max_line = "INFO " <> repeat_binary("a", 1_048_576 - 5)
+  let port = nats_start()
+  let assert Ok(session) =
+    nats_ffi.session_start(nats_broker(port), "", "", "", process.self())
+  let assert Ok(Nil) = nats_ffi.session_publish(session, "pre.max", "0", 2000)
+
+  // Exact max line accepted even when CRLF is delivered separately.
+  let _ = nats_send_raw(port, max_line)
+  process.sleep(40)
+  let _ = nats_send_raw(port, "\r\n")
+  let _ = nats_send_ping(port)
+  assert wait_until(fn() { nats_pongs(port) >= 1 }, 3000)
+  assert nats_active_connections(port) == 1
+  let assert Ok(Nil) = nats_ffi.session_publish(session, "after.max", "1", 2000)
+  assert nats_connections(port) == 1
+
+  // Oversized line with CRLF buffered fails the pending publish with the
+  // control-line-too-long reason instead of being parsed as a server line.
+  nats_set_mode(port, "no_pong")
+  let done = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      let result =
+        nats_ffi.session_publish(session, "pending.before.oversize", "2", 1500)
+      process.send(done, result)
+      Nil
+    })
+  assert wait_until(
+    fn() {
+      list.contains(nats_published(port), #("pending.before.oversize", "2"))
+    },
+    2000,
+  )
+  let _ = nats_send_raw(port, max_line)
+  process.sleep(40)
+  let _ = nats_send_raw(port, "x\r\n")
+  let assert Ok(result) = process.receive(done, 3000)
+  nats_ffi.session_stop(session)
+  nats_stop(port)
+  assert retryable_reason(result) == Some("protocol: control line too long")
 }
 
 pub fn nats_max_payload_is_permanent_without_publishing_test() {

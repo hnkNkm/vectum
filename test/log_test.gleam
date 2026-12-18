@@ -430,6 +430,86 @@ pub fn async_flush_dead_worker_emits_pending_drops_test() {
   reset_log()
 }
 
+pub fn async_to_sync_configure_drains_queue_before_sync_write_test() {
+  reset_log()
+  let logs =
+    capture_output(fn() {
+      log.configure(config.LogConfig(config.Info, True, 8))
+      let assert Ok(actor.Started(pid:, ..)) = log_worker.start_supervised()
+      log.info([#("msg", "queued_hello")])
+      log.info([#("msg", "queued_world")])
+      log.configure(config.LogConfig(config.Info, False, 8))
+      assert queue_count() == 0
+      log.info([#("msg", "sync_after")])
+      assert log.flush(2000) == True
+      assert queue_count() == 0
+      stop_logger(pid)
+    })
+  assert count_occurrences(logs, "\n") == 3
+  let assert Ok(#(_before, rest)) =
+    string.split_once(logs, "\"msg\":\"queued_hello\"")
+  assert string.contains(rest, "\"msg\":\"queued_world\"")
+  let assert Ok(#(_before2, rest2)) =
+    string.split_once(rest, "\"msg\":\"queued_world\"")
+  assert string.contains(rest2, "\"msg\":\"sync_after\"")
+  reset_log()
+}
+
+pub fn async_to_sync_suspended_worker_serializes_queue_and_sync_flush_test() {
+  reset_log()
+  let logs =
+    capture_output(fn() {
+      log.configure(config.LogConfig(config.Info, True, 8))
+      let assert Ok(actor.Started(pid:, ..)) = log_worker.start_supervised()
+      suspend(pid)
+      log.info([#("msg", "queued_one")])
+      log.info([#("msg", "queued_two")])
+      assert queue_count() == 2
+      // configure cannot drain a suspended worker, but must preserve the
+      // queued reservations for sync flush.
+      log.configure(config.LogConfig(config.Info, False, 8))
+      assert queue_count() == 2
+      // A sync record must serialize behind the pending async queue.
+      log.info([#("msg", "sync_after")])
+      assert queue_count() == 3
+      resume(pid)
+      assert log.flush(2000) == True
+      assert queue_count() == 0
+      stop_logger(pid)
+    })
+  assert count_occurrences(logs, "\n") == 3
+  let assert Ok(#(_before, rest)) =
+    string.split_once(logs, "\"msg\":\"queued_one\"")
+  assert string.contains(rest, "\"msg\":\"queued_two\"")
+  let assert Ok(#(_before2, rest2)) =
+    string.split_once(rest, "\"msg\":\"queued_two\"")
+  assert string.contains(rest2, "\"msg\":\"sync_after\"")
+  reset_log()
+}
+
+pub fn finish_shutdown_flushes_after_async_to_sync_reload_test() {
+  reset_log()
+  let logs =
+    capture_output(fn() {
+      log.configure(config.LogConfig(config.Info, True, 8))
+      let assert Ok(actor.Started(pid:, ..)) = log_worker.start_supervised()
+      suspend(pid)
+      log.info([#("msg", "queued_before_shutdown_reload")])
+      assert queue_count() == 1
+      log.configure(config.LogConfig(config.Info, False, 8))
+      assert queue_count() == 1
+      resume(pid)
+      shutdown.finish_shutdown(monotonic_ms() + 1000)
+      assert queue_count() == 0
+      stop_logger(pid)
+    })
+  assert count_occurrences(logs, "queued_before_shutdown_reload") == 1
+  let assert Ok(#(_before, rest)) =
+    string.split_once(logs, "\"msg\":\"queued_before_shutdown_reload\"")
+  assert string.contains(rest, "\"msg\":\"shutdown_complete\"")
+  reset_log()
+}
+
 // ---------------------------------------------------------------------------
 // シャットダウン連携
 // ---------------------------------------------------------------------------

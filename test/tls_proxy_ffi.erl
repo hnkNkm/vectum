@@ -6,7 +6,8 @@
     handshake_failed/1,
     connections/1,
     active_connections/1,
-    with_trusted_ca/1
+    with_trusted_ca/1,
+    with_missing_cacerts/1
 ]).
 
 -include_lib("public_key/include/public_key.hrl").
@@ -83,6 +84,31 @@ with_trusted_ca(Fun) when is_function(Fun, 0) ->
         Fun()
     after
         restore_cacerts(Old)
+    end.
+
+with_missing_cacerts(Fun) when is_function(Fun, 0) ->
+    {ok, _} = application:ensure_all_started(public_key),
+    OldEnv = application:get_env(public_key, cacerts_path),
+    Old = try public_key:cacerts_get() of
+              Certs when is_list(Certs) -> Certs;
+              _ -> []
+          catch _:_ -> []
+          end,
+    BadPath = tmp_file("vectum-missing-ca"),
+    _ = file:delete(BadPath),
+    _ = public_key:cacerts_clear(),
+    ok = application:set_env(public_key, cacerts_path, BadPath),
+    try
+        Fun()
+    after
+        case OldEnv of
+            undefined ->
+                application:unset_env(public_key, cacerts_path);
+            {ok, Value} ->
+                application:set_env(public_key, cacerts_path, Value)
+        end,
+        _ = restore_cacerts(Old),
+        ok
     end.
 
 call_stat(Port, Query) ->

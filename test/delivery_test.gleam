@@ -3,7 +3,7 @@ import gleam/dynamic.{type Dynamic}
 import gleam/erlang/process
 import gleam/int
 import gleam/list
-import gleam/option.{None, Some}
+import gleam/option.{type Option, None, Some}
 import gleam/string
 import vectum/config.{
   type Destination, HttpDestination, MqttDestination, MqttNoAuth,
@@ -527,6 +527,18 @@ pub fn https_self_signed_server_reachable_without_verification_test() {
 @external(erlang, "vectum_httpc_ffi", "tls_options")
 fn httpc_tls_options(url: String) -> List(Dynamic)
 
+@external(erlang, "tls_proxy_ffi", "with_missing_cacerts")
+fn with_missing_cacerts(fun: fn() -> Nil) -> Nil
+
+@external(erlang, "vectum_httpc_ffi", "post")
+fn httpc_post(
+  url: String,
+  headers: List(#(String, String)),
+  content_type: String,
+  body: String,
+  timeout_ms: Int,
+) -> Result(#(Int, Option(Int)), String)
+
 /// F1 follow-up: URL スキームの大小文字に関わらず https なら明示 TLS オプションを
 /// 適用する。スキームが小文字の "https" でないと http 扱いでオプションが
 /// 空になっていた回帰を検出する。
@@ -534,4 +546,36 @@ pub fn tls_options_applied_for_uppercase_https_scheme_test() {
   let assert [_] = httpc_tls_options("https://example.com/events")
   let assert [_] = httpc_tls_options("HTTPS://example.com/events")
   assert httpc_tls_options("http://example.com/events") == []
+}
+
+/// A missing/invalid OS CA store must not raise out of tls_options/post:
+/// tls_options falls back to an empty CA list (verify_peer + hostname check
+/// remain), and post returns a normal httpc connect error.
+pub fn https_missing_cacerts_returns_normal_httpc_error_test() {
+  let port = tls_server_start()
+  let url = "https://127.0.0.1:" <> int.to_string(port) <> "/events"
+  let observed = process.new_subject()
+  with_missing_cacerts(fn() {
+    let assert [_] = httpc_tls_options(url)
+    let result =
+      httpc_post(
+        url,
+        [#("content-type", "application/json")],
+        "application/json",
+        "{}",
+        1000,
+      )
+    process.send(observed, result)
+    Nil
+  })
+  let count = tls_server_count(port)
+  tls_server_stop(port)
+  let assert Ok(result) = process.receive(observed, 1000)
+  case result {
+    Error(reason) -> {
+      assert string.length(reason) > 0
+    }
+    Ok(_) -> panic as "expected httpc error when CA store is missing"
+  }
+  assert count == 0
 }

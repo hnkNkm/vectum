@@ -1091,6 +1091,74 @@ fn spawn_mqtt_burst(
   })
 }
 
+pub fn source_backpressure_paused_keepalive_pings_repeatedly_and_resumes_test() {
+  flush_mqtt_events()
+  let high = high_watermark()
+  let port = server_start()
+  let assert Ok(pid) =
+    mqtt_ffi.source_start(
+      broker(port),
+      "",
+      "",
+      "",
+      "sensors/#",
+      0,
+      1,
+      1024,
+      process.self(),
+    )
+  assert wait_until(
+    fn() {
+      server_active_connections(port) == 1
+      && list.length(server_subscribes(port)) == 1
+    },
+    3000,
+  )
+  let assert #("connected", _broker, _, _, _, _, _, _) = receive_mqtt_any(3000)
+  let publisher = spawn_mqtt_burst(port, "sensors/paused", "p-", 0, 220)
+  assert wait_until(fn() { !process.is_alive(publisher) }, 3000)
+  assert wait_until(fn() { queue_len(process.self()) >= high }, 3000)
+  process.sleep(150)
+  assert queue_len(process.self()) == high
+
+  // Keepalive must keep sending PINGREQ while reads are paused, not stop
+  // after the first outstanding PINGREQ.
+  let before = server_pingreqs(port)
+  assert wait_until(fn() { server_pingreqs(port) - before >= 2 }, 4500)
+  assert wait_until(fn() { server_pingreqs(port) - before >= 3 }, 4500)
+  assert server_active_connections(port) == 1
+  assert server_connections(port) == 1
+  assert mqtt_ffi.source_is_alive(pid)
+
+  // Draining the owner mailbox resumes the socket without a spurious
+  // keepalive timeout/reconnect; the connection remains usable.
+  flush_mqtt_events()
+  mqtt_ffi.source_resume(pid)
+  let after_resume_ping = server_pingreqs(port)
+  assert wait_until(fn() { server_pingreqs(port) > after_resume_ping }, 2500)
+  assert server_connections(port) == 1
+  assert server_active_connections(port) == 1
+  assert mqtt_ffi.source_is_alive(pid)
+  // Resuming parses any frames buffered while paused; drain those before
+  // publishing the post-resume probe.
+  flush_mqtt_events()
+  assert queue_len(process.self()) == 0
+  server_publish_qos(port, "sensors/after", "resumed", 0, False)
+  let assert #("message", topic, payload, qos, _retain, packet_id, size, gen) =
+    receive_mqtt_any(3000)
+  assert topic == "sensors/after"
+  assert payload == "resumed"
+  assert qos == 0
+  assert packet_id == 0
+  assert size == string.byte_size("resumed")
+  assert gen > 0
+
+  mqtt_ffi.source_close(pid)
+  assert wait_until(fn() { server_active_connections(port) == 0 }, 2000)
+  server_stop(port)
+  flush_mqtt_events()
+}
+
 pub fn source_close_while_paused_exits_without_waiting_for_backlog_test() {
   flush_mqtt_events()
   let high = high_watermark()
