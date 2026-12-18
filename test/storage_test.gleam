@@ -3418,3 +3418,143 @@ pub fn legacy_null_claim_deadline_falls_back_to_threshold_test() {
   let assert Ok(d_null) = storage.get_delivery(conn, "d-null-dl")
   assert d_null.status == storage.Pending
 }
+
+// ---- read-only WAL sidecar behavior ----
+
+/// checkpoint 済みで -wal/-shm が無い WAL モード DB を読み取り専用で開いても、
+/// dry-run を含め sidecar を作成せず、DB とディレクトリのファイル状態を変えないこと。
+pub fn readonly_prune_dry_run_does_not_create_wal_sidecars_test() {
+  let dir = "tmp/vectum-readonly-no-sidecars-test"
+  let path = dir <> "/router.db"
+  let _ = simplifile.create_directory("tmp")
+  let _ = simplifile.delete(dir)
+  let assert Ok(_) = simplifile.create_directory_all(dir)
+
+  let assert Ok(conn) = storage.connect(path)
+  let assert Ok(Nil) = storage.migrate(conn)
+  let assert Ok([_]) =
+    storage.accept(conn, sample_event("evt-ro-nosidecar"), ["ci"], 1000, [
+      "ro-nosidecar",
+    ])
+  let assert Ok([claimed]) = storage.claim_due(conn, 1000, 10)
+  let assert Ok(1) =
+    storage.mark_success(conn, claimed.id, 1, 1500, claimed.updated_at)
+  let assert Ok(_) = sqlight.exec("pragma wal_checkpoint(truncate)", conn)
+  let assert Ok(Nil) = sqlight.close(conn)
+  // checkpoint 済みの WAL DB 本体だけにする(sidecar は存在しない)。
+  let _ =
+    simplifile.delete_all([
+      path <> "-wal",
+      path <> "-shm",
+      path <> "-journal",
+    ])
+  let assert Ok(["router.db"]) = simplifile.read_directory(dir)
+  let assert Ok(info_before) = simplifile.file_info(path)
+  let assert Ok(dir_before) = simplifile.file_info(dir)
+
+  let assert Ok(store) = storage.start_readonly(path)
+  let assert Ok(events) = storage.call_list_events(store, None, None, 10)
+  assert list.map(events, fn(e) { e.id }) == ["evt-ro-nosidecar"]
+  let retention =
+    storage.Retention(succeeded_days: 1, dead_letter_days: 0, events_days: 1)
+  let assert Ok(counts) =
+    storage.call_prune_dry_run(store, 5 * day_ms, retention)
+  assert counts == storage.PruneCounts(succeeded: 1, dead_letter: 0, events: 1)
+  // 接続が開いている間も sidecar が作られていないこと。
+  let assert Ok(["router.db"]) = simplifile.read_directory(dir)
+  assert simplifile.is_file(path <> "-wal") == Ok(False)
+  assert simplifile.is_file(path <> "-shm") == Ok(False)
+  let assert Ok(store_pid) = process.subject_owner(store.subject)
+  process.unlink(store_pid)
+  process.kill(store_pid)
+  assert wait_until(fn() { !process.is_alive(store_pid) }, 1000)
+
+  // dry-run・読み取り後に WAL/SHM/journal が作られていないこと。
+  let assert Ok(["router.db"]) = simplifile.read_directory(dir)
+  assert simplifile.is_file(path <> "-wal") == Ok(False)
+  assert simplifile.is_file(path <> "-shm") == Ok(False)
+  assert simplifile.is_file(path <> "-journal") == Ok(False)
+  let assert Ok(info_after) = simplifile.file_info(path)
+  let assert Ok(dir_after) = simplifile.file_info(dir)
+  assert info_after.size == info_before.size
+  assert info_after.inode == info_before.inode
+  assert info_after.mtime_seconds == info_before.mtime_seconds
+  assert dir_after.mtime_seconds == dir_before.mtime_seconds
+
+  let _ =
+    simplifile.delete_all([
+      path,
+      path <> "-wal",
+      path <> "-shm",
+      path <> "-journal",
+    ])
+  let _ = simplifile.delete(dir)
+}
+
+/// WAL sidecar に未 checkpoint の commit 済みデータがある場合、
+/// 読み取り専用ストアは immutable で古い本体だけを見ず、WAL の最新行を読めること。
+pub fn readonly_store_reads_committed_wal_content_test() {
+  let dir = "tmp/vectum-readonly-wal-content-test"
+  let path = dir <> "/router.db"
+  let snap_dir = "tmp/vectum-readonly-wal-snapshot-test"
+  let snap = snap_dir <> "/router.db"
+  let _ = simplifile.create_directory("tmp")
+  let _ = simplifile.delete(dir)
+  let _ = simplifile.delete(snap_dir)
+  let assert Ok(_) = simplifile.create_directory_all(dir)
+  let assert Ok(_) = simplifile.create_directory_all(snap_dir)
+
+  // writer 接続を開いたまま WAL にだけ commit を残す。
+  let assert Ok(writer) = storage.connect(path)
+  let assert Ok(Nil) = storage.migrate(writer)
+  let assert Ok(Nil) = sqlight.exec("pragma wal_autocheckpoint = 0", writer)
+  let assert Ok([_]) =
+    storage.accept(writer, sample_event("evt-wal-base"), ["ci"], 1000, [
+      "d-wal-base",
+    ])
+  let assert Ok(Nil) = sqlight.exec("pragma wal_checkpoint(truncate)", writer)
+  let assert Ok([_]) =
+    storage.accept(writer, sample_event("evt-wal-recent"), ["ci"], 2000, [
+      "d-wal-recent",
+    ])
+  let assert Ok(wal_info) = simplifile.file_info(path <> "-wal")
+  assert wal_info.size > 0
+
+  // WAL + SHM が実在する状態で読み取り専用接続が最新行を見えること。
+  let assert Ok(store) = storage.start_readonly(path)
+  let assert Ok(events) = storage.call_list_events(store, None, None, 10)
+  let ids = list.map(events, fn(e) { e.id })
+  assert list.contains(ids, "evt-wal-base")
+  assert list.contains(ids, "evt-wal-recent")
+  let assert Ok(store_pid) = process.subject_owner(store.subject)
+  process.unlink(store_pid)
+  process.kill(store_pid)
+  assert wait_until(fn() { !process.is_alive(store_pid) }, 1000)
+
+  // WAL だけをコピーした SHM 無しのスナップショットでも、WAL の commit 済み
+  // データを失わずに読めること(immutable ではなく mode=ro を選ぶ)。
+  let assert Ok(_) = simplifile.copy_file(path, snap)
+  let assert Ok(_) = simplifile.copy_file(path <> "-wal", snap <> "-wal")
+  assert simplifile.is_file(snap <> "-shm") == Ok(False)
+  let assert Ok(ro) = storage.connect_readonly(snap)
+  let assert Ok(snap_events) = storage.list_events(ro, None, None, 10)
+  let snap_ids = list.map(snap_events, fn(e) { e.id })
+  assert list.contains(snap_ids, "evt-wal-base")
+  assert list.contains(snap_ids, "evt-wal-recent")
+  let assert Ok(Nil) = sqlight.close(ro)
+
+  let assert Ok(Nil) = sqlight.close(writer)
+  let _ =
+    simplifile.delete_all([
+      path,
+      path <> "-wal",
+      path <> "-shm",
+      path <> "-journal",
+      snap,
+      snap <> "-wal",
+      snap <> "-shm",
+      snap <> "-journal",
+    ])
+  let _ = simplifile.delete(dir)
+  let _ = simplifile.delete(snap_dir)
+}
