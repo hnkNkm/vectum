@@ -33,9 +33,13 @@ import vectum/metrics
 import vectum/registry
 import vectum/shutdown
 import vectum/storage
+import vectum/supervisor
 
 @external(erlang, "log_capture_ffi", "capture")
 fn capture_output(body: fn() -> Nil) -> String
+
+@external(erlang, "process_ffi", "links")
+fn process_links(pid: process.Pid) -> List(process.Pid)
 
 @external(erlang, "http_ffi", "send_raw")
 fn send_raw(port: Int, packet: BitArray) -> BitArray
@@ -469,30 +473,57 @@ pub fn reloader_processes_repeated_requests_test() {
   let base = basic_old_toml()
   let assert Ok(initial) = config.parse_with(base, no_env)
   config_store.publish(initial)
+  config_store.clear_reloader()
 
-  let assert Ok(#(reloader, reloader_pid)) = config_store.start_reloader(path)
+  let assert Ok(started) = config_store.start_supervised(path)
   write_file(path, string.replace(base, "path = \"/old\"", "path = \"/v1\""))
-  config_store.request_reload(reloader)
-  config_store.request_reload(reloader)
+  config_store.request_reload(started.data)
+  config_store.request_reload(started.data)
   let first_ok = wait_until(fn() { live_source_path() == Some("/v1") }, 3000)
 
   write_file(path, string.replace(base, "path = \"/old\"", "path = \"/v2\""))
-  config_store.request_reload(reloader)
+  config_store.request_reload(started.data)
   let second_ok = wait_until(fn() { live_source_path() == Some("/v2") }, 3000)
 
-  process.kill(reloader_pid)
+  kill_pid(started.pid)
+  config_store.clear_reloader()
   restore_live(saved_live)
   let _ = simplifile.delete(path)
   assert first_ok
   assert second_ok
 }
 
-pub fn reloader_start_timeout_kills_process_test() {
-  let ready = process.new_subject()
-  let pid = process.spawn_unlinked(fn() { process.sleep_forever() })
-  let assert Error(config_store.ReloaderStartTimeout) =
-    config_store.await_reloader(ready, pid, 10)
-  assert wait_until(fn() { !process.is_alive(pid) }, 1000)
+/// reloader が未登録のときはクラッシュせず明確な失敗ログを出して Error を返す。
+pub fn request_reload_live_unavailable_logs_without_crash_test() {
+  config_store.clear_reloader()
+  let logs =
+    capture_output(fn() {
+      let assert Error(config_store.ReloaderUnavailable) =
+        config_store.request_reload_live()
+      Nil
+    })
+  assert string.contains(logs, "config_reload_failed")
+  assert string.contains(logs, "reloader_unavailable")
+}
+
+/// 登録済み reloader が死んでいる場合も生存確認で検出して Error を返す。
+pub fn request_reload_live_dead_reloader_logs_without_crash_test() {
+  let path = prepare_path("dead-reloader.toml")
+  config_store.clear_reloader()
+  let assert Ok(started) = config_store.start_supervised(path)
+  kill_pid(started.pid)
+  wait_until(fn() { !process.is_alive(started.pid) }, 2000)
+  let logs =
+    capture_output(fn() {
+      let assert Error(config_store.ReloaderUnavailable) =
+        config_store.request_reload_live()
+      Nil
+    })
+  assert string.contains(logs, "config_reload_failed")
+  assert string.contains(logs, "reloader_unavailable")
+  config_store.clear_reloader()
+  let _ = simplifile.delete(path)
+  Nil
 }
 
 pub fn sighup_reloads_config_and_keeps_process_alive_test() {
@@ -502,9 +533,11 @@ pub fn sighup_reloads_config_and_keeps_process_alive_test() {
   write_file(path, old_toml)
   let assert Ok(old_cfg) = config.parse_with(old_toml, no_env)
   config_store.publish(old_cfg)
-  let assert Ok(#(reloader, reloader_pid)) = config_store.start_reloader(path)
+  config_store.clear_reloader()
+  let assert Ok(started) = config_store.start_supervised(path)
   shutdown.install_handler(fn() { Nil }, fn() {
-    config_store.request_reload(reloader)
+    let _ = config_store.request_reload_live()
+    Nil
   })
 
   write_file(
@@ -523,12 +556,84 @@ pub fn sighup_reloads_config_and_keeps_process_alive_test() {
   let second_ok =
     wait_until(fn() { live_source_path() == Some("/second") }, 5000)
 
-  process.kill(reloader_pid)
+  kill_pid(started.pid)
+  config_store.clear_reloader()
   restore_default_handler()
   restore_live(saved_live)
   let _ = simplifile.delete(path)
   assert first_ok
   assert second_ok
+}
+
+/// reloader を RootSupervisor 配下で起動し、kill されても再起動されて
+/// reload を継続できること。
+pub fn supervisor_restarts_killed_reloader_and_reload_still_works_test() {
+  let saved_live = config_store.current()
+  let saved_registry = save_registry()
+  let saved_shutdown = save_shutdown()
+  let path = prepare_path("supervised-reloader.toml")
+  let base = basic_old_toml()
+  write_file(path, base)
+  let assert Ok(initial) = config.parse_with(base, no_env)
+  config_store.publish(initial)
+  config_store.clear_reloader()
+
+  let assert Ok(_) =
+    supervisor.start_tree(initial, path, fn(_outgoing) {
+      delivery.Status(200, None)
+    })
+  let assert Ok(first_pid) = config_store.reloader_pid()
+  assert process.is_alive(first_pid)
+  process.kill(first_pid)
+  let restarted =
+    wait_until(
+      fn() {
+        case config_store.reloader_pid() {
+          Ok(pid) -> pid != first_pid && process.is_alive(pid)
+          Error(_) -> False
+        }
+      },
+      5000,
+    )
+
+  write_file(
+    path,
+    string.replace(base, "path = \"/old\"", "path = \"/after-restart\""),
+  )
+  let requested = config_store.request_reload_live()
+  let reloaded =
+    wait_until(fn() { live_source_path() == Some("/after-restart") }, 5000)
+
+  cleanup_root_tree()
+  config_store.clear_reloader()
+  restore_registry(saved_registry)
+  restore_live(saved_live)
+  restore_shutdown(saved_shutdown)
+  let _ = simplifile.delete(path)
+  assert restarted
+  assert requested == Ok(Nil)
+  assert reloaded
+}
+
+fn cleanup_root_tree() -> Nil {
+  case registry.get_store() {
+    Ok(store) ->
+      case process.subject_owner(store.subject) {
+        Ok(store_pid) ->
+          case process_links(store_pid) {
+            [sup_pid] -> {
+              process.unlink(sup_pid)
+              process.kill(sup_pid)
+              let _ = wait_until(fn() { !process.is_alive(sup_pid) }, 2000)
+              Nil
+            }
+            _ -> Nil
+          }
+        Error(_) -> Nil
+      }
+    Error(_) -> Nil
+  }
+  Nil
 }
 
 // ---------------------------------------------------------------------------

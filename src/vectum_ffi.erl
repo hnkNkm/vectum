@@ -14,12 +14,20 @@
     accept_finished/0,
     active_accept_count/0,
     with_accept_guard/1,
+    task_started/0,
+    task_finished/0,
+    active_task_count/0,
+    register_prune_worker/0,
+    unregister_prune_worker/0,
     install_signal_handlers/2,
     run_guarded/2,
     run_guarded_value/2,
     config_put/1,
     config_get/0,
     config_clear/0,
+    reloader_put/2,
+    reloader_get/0,
+    reloader_clear/0,
     registry_put_store/1,
     registry_get_store/0,
     registry_put_metrics/1,
@@ -143,6 +151,43 @@ vectum_worker_counter() ->
             Ref
     end.
 
+%% 非同期バックグラウンドタスク(自動 prune ワーカー等)の実行数。
+%% shutdown の drain は配送ワーカーと同様にこのカウンタも待つ。
+task_started() ->
+    atomics:add(vectum_active_tasks_counter(), 1, 1),
+    nil.
+
+task_finished() ->
+    atomics:add(vectum_active_tasks_counter(), 1, -1),
+    nil.
+
+active_task_count() ->
+    atomics:get(vectum_active_tasks_counter(), 1).
+
+vectum_active_tasks_counter() ->
+    case persistent_term:get(vectum_active_tasks, undefined) of
+        undefined ->
+            Ref = atomics:new(1, [{signed, true}]),
+            _ = persistent_term:put(vectum_active_tasks, Ref),
+            Ref;
+        Ref ->
+            Ref
+    end.
+
+%% 自動 prune ワーカーの単一実行ガード。登録名はプロセス終了時に自動解放される。
+%% 既に実行中なら false を返し、呼出側は重複起動をスキップする。
+register_prune_worker() ->
+    try
+        register(vectum_prune_worker, self()),
+        true
+    catch
+        error:badarg -> false
+    end.
+
+unregister_prune_worker() ->
+    _ = catch unregister(vectum_prune_worker),
+    nil.
+
 %% 既定の erl_signal_handler(init:stop するだけ)を外し、
 %% SIGTERM / SIGINT は graceful shutdown シーケンスへ、SIGHUP は設定 reload へ
 %% 委譲するハンドラに差し替える。
@@ -180,6 +225,22 @@ config_get() ->
 
 config_clear() ->
     _ = persistent_term:erase(vectum_live_config),
+    nil.
+
+%% Supervisor 配下の reloader actor の subject と pid を保持する。
+%% SIGHUP ハンドラはここから取得し、生存確認してから reload を依頼する。
+reloader_put(Subject, Pid) ->
+    _ = persistent_term:put(vectum_reloader, {Subject, Pid}),
+    nil.
+
+reloader_get() ->
+    case persistent_term:get(vectum_reloader, undefined) of
+        undefined -> {error, nil};
+        {Subject, Pid} -> {ok, {Subject, Pid}}
+    end.
+
+reloader_clear() ->
+    _ = persistent_term:erase(vectum_reloader),
     nil.
 
 %% ワーカー枠の解放を panic でも保証するためのガード(vectum/dispatcher.gleam)。

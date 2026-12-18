@@ -77,9 +77,18 @@ terminal 状態の行は `[retention]` 設定に従って自動 / 手動で削�
 自動 prune は dispatcher が起動後の最初の tick で 1 回実行し、以降 1 時間に
 最大 1 回、別プロセスから各区分最大 500 行の有界バッチに分割して同じ順序で
 削除する(1 バッチ = 1 トランザクション)。これにより storage actor を長時間
-占有せず、受付・claim がバッチ間に割り込める。
+占有せず、受付・claim がバッチ間に割り込める。自動 prune ワーカーは登録名で
+単一実行に制限され、dispatcher が再起動しても実行中のワーカーと重複せず継続する。
 
-自動実行はログ `retention_pruned` / `retention_prune_failed` とメトリクス
+自動 prune ワーカーは shutdown の drain 対象(`active_tasks`)に含まれ、shutdown
+中は各バッチの境界で中断する。中断時は `retention_prune_interrupted` ログに部分
+件数を出し、コミット済みバッチ分のメトリクスのみ計上する(実行中の 1 バッチは
+トランザクションとして完了/ロールバックされる)。バッチが一時失敗した場合は
+`retention_prune_failed` を出し、コミット済みの先行バッチ分をメトリクスに計上
+したうえで、次の 1 時間周期を待たず 60 秒後に再試行する。
+
+自動実行はログ `retention_pruned` / `retention_prune_failed` /
+`retention_prune_interrupted` とメトリクス
 `retention_deleted_deliveries_total` / `retention_deleted_events_total` で
 観測できる。手動実行は `vectum prune [--dry-run]`(HMAC secret 不要、
 `[storage] path` と `[retention]` だけ読む)。詳細は [cli.md](./cli.md) /

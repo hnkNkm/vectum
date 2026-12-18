@@ -1,7 +1,8 @@
 //// Graceful shutdown の調整。
 ////
 //// - 受付停止フラグ(persistent_term):Ingress と dispatcher が参照する
-//// - 実行中配送ワーカー / in-flight POST 受付のカウンタ:終了時に完了を待つために使う
+//// - 実行中配送ワーカー / in-flight POST 受付 / 非同期タスク(自動 prune 等)の
+////   カウンタ:終了時に完了を待つために使う
 //// - SIGTERM / SIGINT の graceful shutdown と SIGHUP の設定 reload ハンドラのインストール
 ////
 //// ワーカーが panic してカウンタを減らし忘れた場合でも、猶予時間で打ち切り
@@ -50,6 +51,18 @@ pub fn active_accepts() -> Int
 @external(erlang, "vectum_ffi", "with_accept_guard")
 pub fn with_accept_guard(body: fn() -> a) -> a
 
+/// 非同期バックグラウンドタスク(自動 prune ワーカー等)の開始を記録する。
+/// 対応する終了は `task_finished()` で必ず呼ぶ(panic 時はガードの after で解放)。
+@external(erlang, "vectum_ffi", "task_started")
+pub fn task_started() -> Nil
+
+@external(erlang, "vectum_ffi", "task_finished")
+pub fn task_finished() -> Nil
+
+/// 実行中の非同期タスク数。shutdown の drain 対象に含める。
+@external(erlang, "vectum_ffi", "active_task_count")
+pub fn active_tasks() -> Int
+
 /// カウンタの参照を起動時に一本化しておく。
 /// 初回アクセスが複数プロセスから同時に起こると参照が分裂し得るため、
 /// run_server 冒頭で必ず呼ぶ。
@@ -57,6 +70,7 @@ pub fn init() -> Nil {
   let _ = active_workers()
   let _ = pending_spawns()
   let _ = active_accepts()
+  let _ = active_tasks()
   Nil
 }
 
@@ -94,7 +108,8 @@ pub fn grace_ms() -> Int {
 /// シグナル受信時の停止シーケンス。
 ///
 /// 1. 受付停止フラグを立てる(Ingress は 503、dispatcher は新規 claim を止める)
-/// 2. 実行中ワーカーと in-flight POST 受付の完了を猶予時間内で待つ
+/// 2. 実行中ワーカー・spawn 予約・in-flight POST 受付・非同期タスク(prune 等)の
+///    完了を猶予時間内で待つ
 /// 3. プロセス全体を正常終了させる
 pub fn run_shutdown_sequence() -> Nil {
   set_shutting_down(True)
@@ -104,6 +119,7 @@ pub fn run_shutdown_sequence() -> Nil {
     #("active_workers", int.to_string(active_workers())),
     #("pending_spawns", int.to_string(pending_spawns())),
     #("active_accepts", int.to_string(active_accepts())),
+    #("active_tasks", int.to_string(active_tasks())),
   ])
   // 締切は monotonic 基準。wall-clock (NTP ステップ) の影響を受けない。
   wait_for_drain(monotonic_ms() + grace_ms())
@@ -111,11 +127,16 @@ pub fn run_shutdown_sequence() -> Nil {
   env.halt(0)
 }
 
-/// 配送ワーカー・起動中予約・in-flight POST 受付が全て終わっているか。
-/// spawn 直後のワーカーがまだ worker_started() を呼ぶ前でも pending_spawns が
-/// 残るため、drain 対象が 0 と誤認しない(F5)。
+/// 配送ワーカー・起動中予約・in-flight POST 受付・非同期タスクが全て
+/// 終わっているか。spawn 直後のワーカーがまだ worker_started() を呼ぶ前でも
+/// pending_spawns が残るため、drain 対象が 0 と誤認しない(F5)。
+/// 自動 prune ワーカーは active_tasks に計上され、shutdown 中はバッチ境界で
+/// 停止するため、中断後の終了まで drain が待つ。
 pub fn draining_complete() -> Bool {
-  active_workers() <= 0 && pending_spawns() <= 0 && active_accepts() <= 0
+  active_workers() <= 0
+  && pending_spawns() <= 0
+  && active_accepts() <= 0
+  && active_tasks() <= 0
 }
 
 fn wait_for_drain(deadline_ms: Int) -> Nil {

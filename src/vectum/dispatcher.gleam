@@ -24,6 +24,16 @@ import vectum/storage.{
 @external(erlang, "vectum_ffi", "run_guarded")
 fn run_guarded(body: fn() -> a, after: fn() -> Nil) -> Bool
 
+@external(erlang, "vectum_ffi", "run_guarded_value")
+fn run_guarded_value(body: fn() -> a, after: fn() -> Nil) -> Result(a, Nil)
+
+/// 自動 prune ワーカーの単一実行ガード。登録名はプロセス終了時に自動解放される。
+@external(erlang, "vectum_ffi", "register_prune_worker")
+fn register_prune_worker() -> Bool
+
+@external(erlang, "vectum_ffi", "unregister_prune_worker")
+fn unregister_prune_worker() -> Nil
+
 /// claim 間隔(ミリ秒)。
 const poll_interval_ms = 200
 
@@ -36,6 +46,9 @@ const retention_interval_ms = 3_600_000
 /// 自動 prune の 1 バッチで各区分から削除する最大行数(#80)。
 /// storage actor を長時間占有しないため、少なめのトランザクションに分割する。
 const prune_batch_size = 500
+
+/// prune が一時失敗した際の再試行間隔(ミリ秒)。次の 1 時間周期を待たない。
+pub const prune_retry_interval_ms = 60_000
 
 /// delivering が滞留と見なすまでの時間。
 /// Destination の実効タイムアウト(個別指定、無ければ [delivery].timeout_ms)
@@ -62,9 +75,18 @@ type State {
   )
 }
 
+/// 非同期 prune ワーカーの結果。失敗は短い間隔で再試行し、shutdown による
+/// 中断はバッチ境界で停止し、既に別ワーカーが実行中なら重複起動をスキップする。
+pub type PruneOutcome {
+  PruneCompleted
+  PruneFailed
+  PruneInterrupted
+  PruneSkipped
+}
+
 pub type Msg {
   Tick
-  PruneFinished
+  PruneFinished(PruneOutcome)
 }
 
 /// Supervisor 配下で dispatcher loop を起動する。
@@ -97,7 +119,14 @@ pub fn start_supervised(
 
 fn handle(state: State, message: Msg) -> actor.Next(State, Msg) {
   case message {
-    PruneFinished -> actor.continue(State(..state, prune_in_flight: False))
+    PruneFinished(outcome) ->
+      actor.continue(
+        State(
+          ..state,
+          prune_in_flight: False,
+          last_retention_ms: retention_marker_after(outcome, clock.now_ms()),
+        ),
+      )
     Tick -> {
       case registry.get_store_alive(), registry.get_metrics_alive() {
         Ok(store), Ok(metrics) -> {
@@ -135,6 +164,11 @@ fn current_config(fallback: Config) -> Config {
   }
 }
 
+/// reaper を実行してよいか。shutdown 中は stale の再開を行わない。
+pub fn reap_due(shutting_down: Bool, now_ms: Int, last_reap_ms: Int) -> Bool {
+  !shutting_down && now_ms - last_reap_ms >= reap_interval_ms
+}
+
 fn reap_if_due(
   state: State,
   config: Config,
@@ -142,7 +176,7 @@ fn reap_if_due(
   metrics: Metrics,
 ) -> State {
   let now = clock.now_ms()
-  case now - state.last_reap_ms >= reap_interval_ms {
+  case reap_due(shutdown.is_shutting_down(), now, state.last_reap_ms) {
     False -> state
     True -> {
       let cutoff = now - stale_after_ms(config)
@@ -169,6 +203,15 @@ fn reap_if_due(
 pub fn prune_due(retention: Retention, now_ms: Int, last_run_ms: Int) -> Bool {
   storage.retention_enabled(retention)
   && now_ms - last_run_ms >= retention_interval_ms
+}
+
+/// prune worker の結果に応じて `last_retention_ms` に記録する基準時刻。
+/// 失敗時は 1 時間後を待たず `prune_retry_interval_ms` 後に再試行する。
+pub fn retention_marker_after(outcome: PruneOutcome, now_ms: Int) -> Int {
+  case outcome {
+    PruneFailed -> now_ms - retention_interval_ms + prune_retry_interval_ms
+    _ -> now_ms
+  }
 }
 
 /// [retention] が設定されていれば、起動後最初の tick を含め 1 時間に
@@ -206,29 +249,41 @@ fn launch_prune(
   let dispatcher = state.self
   let _ =
     process.spawn_unlinked(fn() {
-      let completed =
-        run_guarded(
-          fn() {
-            prune_worker(
-              retention,
-              store,
-              metrics,
-              now_ms,
-              storage.PruneCounts(succeeded: 0, dead_letter: 0, events: 0),
+      // dispatcher 再起動後も旧ワーカーが継続している場合、登録名が既に
+      // 取られているため重複起動せず即座に PruneFinished を返す。
+      // 旧ワーカーはそのまま継続し、グローバルな active_tasks に計上される。
+      case register_prune_worker() {
+        False -> process.send(dispatcher, PruneFinished(PruneSkipped))
+        True -> {
+          shutdown.task_started()
+          let completed =
+            run_guarded_value(
+              fn() {
+                prune_worker(
+                  retention,
+                  store,
+                  metrics,
+                  now_ms,
+                  storage.PruneCounts(succeeded: 0, dead_letter: 0, events: 0),
+                )
+              },
+              fn() {
+                shutdown.task_finished()
+                unregister_prune_worker()
+              },
             )
-          },
-          fn() {
-            process.send(dispatcher, PruneFinished)
-            Nil
-          },
-        )
-      case completed {
-        True -> Nil
-        False ->
-          log.error([
-            #("msg", "retention_prune_failed"),
-            #("error", "prune worker panicked"),
-          ])
+          let outcome = case completed {
+            Ok(outcome) -> outcome
+            Error(_) -> {
+              log.error([
+                #("msg", "retention_prune_failed"),
+                #("error", "prune worker panicked"),
+              ])
+              PruneFailed
+            }
+          }
+          process.send(dispatcher, PruneFinished(outcome))
+        }
       }
     })
   Nil
@@ -240,45 +295,71 @@ fn prune_worker(
   metrics: Metrics,
   now_ms: Int,
   totals: PruneCounts,
-) -> Nil {
-  case storage.call_prune_batch(store, now_ms, retention, prune_batch_size) {
-    Ok(batch) -> {
-      let totals =
-        storage.PruneCounts(
-          succeeded: totals.succeeded + batch.counts.succeeded,
-          dead_letter: totals.dead_letter + batch.counts.dead_letter,
-          events: totals.events + batch.counts.events,
-        )
-      case batch.more {
-        True -> prune_worker(retention, store, metrics, now_ms, totals)
-        False -> {
-          log_retention_pruned(totals)
-          metrics.record_retention_deleted(
-            metrics,
-            totals.succeeded + totals.dead_letter,
-            totals.events,
-          )
+) -> PruneOutcome {
+  // 各バッチの実行前に shutdown を確認し、バッチ境界で安全に中断する。
+  case shutdown.is_shutting_down() {
+    True -> {
+      log_retention_prune_interrupted(totals)
+      record_retention_metrics(metrics, totals)
+      PruneInterrupted
+    }
+    False ->
+      case
+        storage.call_prune_batch(store, now_ms, retention, prune_batch_size)
+      {
+        Ok(batch) -> {
+          let totals =
+            storage.PruneCounts(
+              succeeded: totals.succeeded + batch.counts.succeeded,
+              dead_letter: totals.dead_letter + batch.counts.dead_letter,
+              events: totals.events + batch.counts.events,
+            )
+          case batch.more {
+            True -> prune_worker(retention, store, metrics, now_ms, totals)
+            False -> {
+              log_retention_pruned(totals)
+              metrics.record_retention_deleted(
+                metrics,
+                totals.succeeded + totals.dead_letter,
+                totals.events,
+              )
+              PruneCompleted
+            }
+          }
+        }
+        Error(error) -> {
+          log.error([
+            #("msg", "retention_prune_failed"),
+            #("error", string.inspect(error)),
+          ])
+          // コミット済みの先行バッチがあれば実削除数として計上する。
+          record_retention_metrics(metrics, totals)
+          PruneFailed
         }
       }
-    }
-    Error(error) -> {
-      log.error([
-        #("msg", "retention_prune_failed"),
-        #("error", string.inspect(error)),
-      ])
-      // コミット済みの先行バッチがあれば実削除数として計上する。
-      let deleted_deliveries = totals.succeeded + totals.dead_letter
-      case deleted_deliveries > 0 || totals.events > 0 {
-        True ->
-          metrics.record_retention_deleted(
-            metrics,
-            deleted_deliveries,
-            totals.events,
-          )
-        False -> Nil
-      }
-    }
   }
+}
+
+fn record_retention_metrics(metrics: Metrics, totals: PruneCounts) -> Nil {
+  let deleted_deliveries = totals.succeeded + totals.dead_letter
+  case deleted_deliveries > 0 || totals.events > 0 {
+    True ->
+      metrics.record_retention_deleted(
+        metrics,
+        deleted_deliveries,
+        totals.events,
+      )
+    False -> Nil
+  }
+}
+
+fn log_retention_prune_interrupted(counts: PruneCounts) -> Nil {
+  log.info([
+    #("msg", "retention_prune_interrupted"),
+    #("succeeded", int.to_string(counts.succeeded)),
+    #("dead_letter", int.to_string(counts.dead_letter)),
+    #("events", int.to_string(counts.events)),
+  ])
 }
 
 fn log_retention_pruned(counts: PruneCounts) -> Nil {
@@ -299,8 +380,9 @@ pub fn tick(
   case shutdown.is_shutting_down() {
     True -> Ok(0)
     False -> {
-      // concurrency は同時実行ワーカー数の上限。空き枠だけ claim する
-      let active = shutdown.active_workers()
+      // concurrency は同時実行ワーカー数の上限。spawn 予約(pending_spawns)も
+      // 枠として数え、空き枠だけ claim する。
+      let active = shutdown.active_workers() + shutdown.pending_spawns()
       let capacity = int.max(config.concurrency - active, 0)
       case capacity {
         0 -> Ok(0)
