@@ -122,33 +122,36 @@ fn read_and_persist(
   req: Request(Connection),
 ) -> Response(ResponseData) {
   case is_chunked(req.headers) {
-    True -> {
-      metrics.record_rejected(metrics)
-      json_error(413, "payload size exceeded")
-    }
+    True -> rejection_response(metrics, 413, "payload size exceeded")
     False ->
-      case validate_content_length(req.headers, config.server.max_body_bytes) {
-        Error(error) -> body_error_response(metrics, error)
-        Ok(content_length) ->
-          case read_body_exact(req, content_length) {
+      case has_transfer_encoding(req.headers) {
+        True -> rejection_response(metrics, 400, "invalid transfer-encoding")
+        False ->
+          case
+            validate_content_length(req.headers, config.server.max_body_bytes)
+          {
             Error(error) -> body_error_response(metrics, error)
-            Ok(body_bits) ->
-              case bit_array.to_string(body_bits) {
-                Error(_) -> body_error_response(metrics, MalformedBody)
-                Ok(body) -> {
-                  let content_type =
-                    request.get_header(req, "content-type")
-                    |> result.unwrap("")
-                  persist_admitted(
-                    config,
-                    store,
-                    metrics,
-                    source,
-                    content_type,
-                    req.headers,
-                    body,
-                  )
-                }
+            Ok(content_length) ->
+              case read_body_exact(req, content_length) {
+                Error(error) -> body_error_response(metrics, error)
+                Ok(body_bits) ->
+                  case bit_array.to_string(body_bits) {
+                    Error(_) -> body_error_response(metrics, MalformedBody)
+                    Ok(body) -> {
+                      let content_type =
+                        request.get_header(req, "content-type")
+                        |> result.unwrap("")
+                      persist_admitted(
+                        config,
+                        store,
+                        metrics,
+                        source,
+                        content_type,
+                        req.headers,
+                        body,
+                      )
+                    }
+                  }
               }
           }
       }
@@ -168,11 +171,32 @@ fn body_error_response(
 ) -> Response(ResponseData) {
   metrics.record_rejected(metrics)
   case error {
-    MissingContentLength -> json_error(411, "length required")
-    InvalidContentLength -> json_error(400, "invalid content-length")
-    ExcessContentLength -> json_error(413, "payload size exceeded")
-    MalformedBody -> json_error(400, "invalid json")
+    MissingContentLength -> framing_error_response(411, "length required")
+    InvalidContentLength ->
+      framing_error_response(400, "invalid content-length")
+    ExcessContentLength -> framing_error_response(413, "payload size exceeded")
+    MalformedBody -> framing_error_response(400, "invalid json")
   }
+}
+
+fn rejection_response(
+  metrics: Metrics,
+  status: Int,
+  reason: String,
+) -> Response(ResponseData) {
+  metrics.record_rejected(metrics)
+  framing_error_response(status, reason)
+}
+
+/// フレーミングエラー応答は未読ボディを残したまま接続を再利用しない。
+/// Mist の HTTP/1.1 は response の `connection: close` を見て切断するため、
+/// 後続のボディや pipelined リクエストが次リクエストとして解釈されない。
+fn framing_error_response(
+  status: Int,
+  reason: String,
+) -> Response(ResponseData) {
+  json_error(status, reason)
+  |> response.set_header("connection", "close")
 }
 
 /// mist 6 の read_body は Content-Length 無しを 0 とみなし、
@@ -182,6 +206,15 @@ fn is_chunked(headers: List(#(String, String))) -> Bool {
   list.any(headers, fn(header) {
     string.lowercase(header.0) == "transfer-encoding"
     && string.contains(string.lowercase(header.1), "chunked")
+  })
+}
+
+/// 任意の Transfer-Encoding ヘッダを検出する。Mist は同名ヘッダを Dict で
+/// 潰すため、重複した Transfer-Encoding の最後の値が非 chunked でも
+/// ヘッダ自体は残り、ここで保守的に拒否できる(400)。
+fn has_transfer_encoding(headers: List(#(String, String))) -> Bool {
+  list.any(headers, fn(header) {
+    string.lowercase(header.0) == "transfer-encoding"
   })
 }
 
