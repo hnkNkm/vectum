@@ -61,10 +61,7 @@ pub fn validate(path: String) -> Nil {
         <> " routes)",
       )
     }
-    Error(ConfigError(messages)) -> {
-      print_errors(path, messages)
-      env.halt(1)
-    }
+    Error(ConfigError(messages)) -> halt_config_error(path, messages)
   }
 }
 
@@ -76,10 +73,14 @@ pub fn run_server(path: String) -> Nil {
   shutdown.init()
   // listen 前にハンドラを入れる。起動直後の SIGTERM / SIGHUP も扱う。
   // SIGHUP は reloader に直列化して渡し、起動時に解決した path を読み直す。
-  let #(reloader, _reloader_pid) = config_store.start_reloader(path)
-  shutdown.install_handler(shutdown.run_shutdown_sequence, fn() {
-    config_store.request_reload(reloader)
-  })
+  case config_store.start_reloader(path) {
+    Ok(#(reloader, _reloader_pid)) ->
+      shutdown.install_handler(shutdown.run_shutdown_sequence, fn() {
+        config_store.request_reload(reloader)
+      })
+    Error(config_store.ReloaderStartTimeout) ->
+      fail("failed to start config reloader: ready timeout")
+  }
   // 全件復旧はプロセス起動時に一度だけ。actor 再起動では reaper に委ねる
   case storage.open_and_recover(parsed.storage.path, clock.now_ms()) {
     Ok(_) -> Nil
@@ -156,11 +157,7 @@ fn require_dead_store(path: String) -> storage.Store {
 /// だけ読む(config.load_retention)。--dry-run は削除せず件数だけ表示する。
 fn ops_prune(path: String, dry_run: Bool) -> Nil {
   case config.load_retention(path) {
-    Error(ConfigError(messages)) -> {
-      print_errors(path, messages)
-      env.halt(1)
-      panic as "unreachable"
-    }
+    Error(ConfigError(messages)) -> halt_config_error(path, messages)
     Ok(#(storage_path, retention)) ->
       case storage.retention_enabled(retention) {
         False ->
@@ -196,11 +193,7 @@ fn require_readonly_store(storage_path: String) -> storage.Store {
 fn ops_storage_path(path: String) -> String {
   case config.load_storage_path(path) {
     Ok(storage_path) -> storage_path
-    Error(ConfigError(messages)) -> {
-      print_errors(path, messages)
-      env.halt(1)
-      panic as "unreachable"
-    }
+    Error(ConfigError(messages)) -> halt_config_error(path, messages)
   }
 }
 
@@ -241,10 +234,22 @@ fn ops_events_show(path: String, id: String) -> Nil {
             <> string.inspect(error),
           )
       }
-    Error(sqlight.SqlightError(sqlight.Notfound, _, _)) ->
-      fail("no event with id " <> id)
-    Error(error) ->
-      fail("failed to load event " <> id <> ": " <> string.inspect(error))
+    Error(error) -> fail(events_show_error_message(id, error))
+  }
+}
+
+/// `events show` の Event 読み出しエラーを CLI の表示メッセージにする。
+/// 欠損時は従来の `no event with id <id>` を維持する。
+pub fn events_show_error_message(
+  id: String,
+  error: storage.EventReadError,
+) -> String {
+  case error {
+    storage.EventNotFound -> "no event with id " <> id
+    storage.EventCorrupt(detail) ->
+      "failed to load event " <> id <> ": corrupt event: " <> detail
+    storage.EventUnavailable(error) ->
+      "failed to load event " <> id <> ": " <> string.inspect(error)
   }
 }
 
@@ -254,11 +259,7 @@ fn ops_events_show(path: String, id: String) -> Nil {
 /// migrate 済み store を使い、secret は要求しない(config.load_replay)。
 fn ops_events_replay(path: String, event_id: String) -> Nil {
   case config.load_replay(path) {
-    Error(ConfigError(messages)) -> {
-      print_errors(path, messages)
-      env.halt(1)
-      panic as "unreachable"
-    }
+    Error(ConfigError(messages)) -> halt_config_error(path, messages)
     Ok(replay_config) -> {
       let store = require_store(replay_config.storage.path)
       let now_ms = clock.now_ms()
@@ -306,12 +307,15 @@ fn ops_deliveries_show(path: String, id: String) -> Nil {
 fn require_config(path: String) -> config.Config {
   case config.load(path) {
     Ok(parsed) -> parsed
-    Error(ConfigError(messages)) -> {
-      print_errors(path, messages)
-      env.halt(1)
-      panic as "unreachable"
-    }
+    Error(ConfigError(messages)) -> halt_config_error(path, messages)
   }
+}
+
+/// 設定読み込みエラーを stderr に表示し、終了コード 1 で halt する。
+fn halt_config_error(path: String, messages: List(String)) -> a {
+  print_errors(path, messages)
+  env.halt(1)
+  panic as "unreachable"
 }
 
 fn require_store(path: String) -> storage.Store {

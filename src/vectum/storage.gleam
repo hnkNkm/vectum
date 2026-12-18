@@ -4,7 +4,7 @@ import gleam/erlang/process.{type Subject}
 import gleam/int
 import gleam/json
 import gleam/list
-import gleam/option.{type Option, None}
+import gleam/option.{type Option, None, Some}
 import gleam/otp/actor
 import gleam/result
 import gleam/string
@@ -39,6 +39,15 @@ pub type Delivery {
   )
 }
 
+/// 1 件の Event 読み出しの型付きエラー。
+/// 欠損は `EventNotFound`、保存 payload/metadata の JSON 破損は
+/// `EventCorrupt`、SQLite/actor 呼び出し障害は `EventUnavailable`。
+pub type EventReadError {
+  EventNotFound
+  EventCorrupt(detail: String)
+  EventUnavailable(error: sqlight.Error)
+}
+
 pub type Store {
   Store(subject: Subject(Message))
 }
@@ -69,7 +78,7 @@ pub type Message {
     now_ms: Int,
     delivery_ids: List(String),
   )
-  GetEvent(reply: Subject(Result(Event, sqlight.Error)), id: String)
+  GetEvent(reply: Subject(Result(Event, EventReadError)), id: String)
   ClaimDue(
     reply: Subject(Result(List(Delivery), sqlight.Error)),
     now_ms: Int,
@@ -521,17 +530,43 @@ fn pad_ids(
 pub fn get_event(
   conn: sqlight.Connection,
   id: String,
-) -> Result(Event, sqlight.Error) {
-  use rows <- result.try(sqlight.query(
-    "select id, source, event_type, timestamp, payload, metadata
-     from events where id = ?",
-    on: conn,
-    with: [sqlight.text(id)],
-    expecting: event_row_decoder(),
-  ))
+) -> Result(Event, EventReadError) {
+  // payload/metadata は SQLite の decoder に任せず生文字列で受け取り、
+  // event の JSON parser の Result で破損を判定する(エラー文言に依存しない)。
+  use rows <- result.try(
+    sqlight.query(
+      "select id, source, event_type, timestamp, payload, metadata
+       from events where id = ?",
+      on: conn,
+      with: [sqlight.text(id)],
+      expecting: raw_event_row_decoder(),
+    )
+    |> result.map_error(EventUnavailable),
+  )
   case rows {
-    [event] -> Ok(event)
-    _ -> Error(sqlight.SqlightError(sqlight.Notfound, "event not found", -1))
+    [] -> Error(EventNotFound)
+    [row] ->
+      case
+        parse_event_columns(
+          row.id,
+          row.source,
+          row.event_type,
+          row.timestamp,
+          row.payload,
+          row.metadata,
+        )
+      {
+        Ok(event) -> Ok(event)
+        Error(detail) -> Error(EventCorrupt(detail))
+      }
+    _ ->
+      Error(
+        EventUnavailable(sqlight.SqlightError(
+          sqlight.Misuse,
+          "multiple event rows for id",
+          -1,
+        )),
+      )
   }
 }
 
@@ -572,7 +607,17 @@ pub fn mark_success(
   now_ms: Int,
   token: Int,
 ) -> Result(Int, sqlight.Error) {
-  update_delivery(conn, id, Succeeded, attempts, now_ms, now_ms, None, token)
+  update_delivery(
+    conn,
+    id,
+    Succeeded,
+    attempts,
+    None,
+    now_ms,
+    now_ms,
+    None,
+    token,
+  )
 }
 
 /// delivering の行にだけ効き、かつ token(claim 時の updated_at)が現在値と
@@ -588,24 +633,17 @@ pub fn mark_retry(
   now_ms: Int,
   token: Int,
 ) -> Result(Int, sqlight.Error) {
-  use _ <- result.try(sqlight.query(
-    "update deliveries
-     set status = 'retry_scheduled', attempts = ?, next_attempt_at = ?,
-         last_attempt_at = ?, last_error = ?, updated_at = ?
-     where id = ? and status = 'delivering' and updated_at = ?",
-    on: conn,
-    with: [
-      sqlight.int(attempts),
-      sqlight.int(next_attempt_at),
-      sqlight.int(now_ms),
-      sqlight.text(error),
-      sqlight.int(now_ms),
-      sqlight.text(id),
-      sqlight.int(token),
-    ],
-    expecting: decode.success(Nil),
-  ))
-  changed_rows(conn)
+  update_delivery(
+    conn,
+    id,
+    RetryScheduled,
+    attempts,
+    Some(next_attempt_at),
+    now_ms,
+    now_ms,
+    Some(error),
+    token,
+  )
 }
 
 pub fn mark_dead(
@@ -616,23 +654,17 @@ pub fn mark_dead(
   now_ms: Int,
   token: Int,
 ) -> Result(Int, sqlight.Error) {
-  use _ <- result.try(sqlight.query(
-    "update deliveries
-     set status = 'dead_letter', attempts = ?, last_attempt_at = ?,
-         last_error = ?, updated_at = ?
-     where id = ? and status = 'delivering' and updated_at = ?",
-    on: conn,
-    with: [
-      sqlight.int(attempts),
-      sqlight.int(now_ms),
-      sqlight.text(error),
-      sqlight.int(now_ms),
-      sqlight.text(id),
-      sqlight.int(token),
-    ],
-    expecting: decode.success(Nil),
-  ))
-  changed_rows(conn)
+  update_delivery(
+    conn,
+    id,
+    DeadLetter,
+    attempts,
+    None,
+    now_ms,
+    now_ms,
+    Some(error),
+    token,
+  )
 }
 
 fn update_delivery(
@@ -640,6 +672,7 @@ fn update_delivery(
   id: String,
   status: DeliveryStatus,
   attempts: Int,
+  next_attempt_at: Option(Int),
   last_attempt_at: Int,
   now_ms: Int,
   error: Option(String),
@@ -648,15 +681,18 @@ fn update_delivery(
   // mark_* は delivering の間だけ有効。さらに claim 世代 token(claim 時に
   // 返った updated_at)が現在値と一致する行にだけ効く。reaper 後に新世代が
   // claim した行を、旧ワーカーの遅延完了が上書きできない(F2)。
+  // next_attempt_at は retry 時のみ更新し、None では既存値を維持する。
   use _ <- result.try(sqlight.query(
     "update deliveries
-     set status = ?, attempts = ?, last_attempt_at = ?, last_error = ?,
-         updated_at = ?
+     set status = ?, attempts = ?,
+         next_attempt_at = coalesce(?, next_attempt_at),
+         last_attempt_at = ?, last_error = ?, updated_at = ?
      where id = ? and status = 'delivering' and updated_at = ?",
     on: conn,
     with: [
       sqlight.text(status_name(status)),
       sqlight.int(attempts),
+      sqlight.nullable(sqlight.int, next_attempt_at),
       sqlight.int(last_attempt_at),
       sqlight.nullable(sqlight.text, error),
       sqlight.int(now_ms),
@@ -685,16 +721,7 @@ pub fn reap_stale_delivering(
     with: [sqlight.int(now_ms), sqlight.int(cutoff_ms)],
     expecting: decode.success(Nil),
   ))
-  use rows <- result.try(
-    sqlight.query("select changes()", on: conn, with: [], expecting: {
-      use n <- decode.field(0, decode.int)
-      decode.success(n)
-    }),
-  )
-  case rows {
-    [n] -> Ok(n)
-    _ -> Ok(0)
-  }
+  changed_rows(conn)
 }
 
 pub fn list_dead(
@@ -1048,27 +1075,28 @@ fn start_actor(
 }
 
 /// process.call は応答なし・先方死で panic するため、監視付き select で待つ。
-/// 輸送失敗(timeout / 先方死 / owner 不在)は sqlight.Error に畳んで返す。
-/// 呼出側は Error を通常の失敗として扱い、panic しない。
+/// 応答本体の型を問わない `await_call` に輸送失敗を切り出し、既存呼出側は
+/// `try_call` で sqlight.Error に、`call_get_event` は EventUnavailable に写す。
 type CallOutcome(a) {
   CallReply(a)
   CalleeDown
 }
 
-fn try_call(
+type CallFailure {
+  NoOwner
+  CalleeExited
+  CallTimedOut
+}
+
+fn await_call(
   subject: Subject(Message),
   timeout: Int,
-  make_request: fn(Subject(Result(t, sqlight.Error))) -> Message,
-) -> Result(t, sqlight.Error) {
-  let reply_subject = process.new_subject()
+  make_request: fn(Subject(a)) -> Message,
+) -> Result(a, CallFailure) {
   case process.subject_owner(subject) {
-    Error(_) ->
-      Error(sqlight.SqlightError(
-        sqlight.GenericError,
-        "storage callee has no owner",
-        -1,
-      ))
+    Error(_) -> Error(NoOwner)
     Ok(callee) -> {
+      let reply_subject = process.new_subject()
       let monitor = process.monitor(callee)
       process.send(subject, make_request(reply_subject))
       let selector =
@@ -1078,22 +1106,39 @@ fn try_call(
       let outcome = process.selector_receive(selector, timeout)
       process.demonitor_process(monitor)
       case outcome {
-        Ok(CallReply(inner)) -> inner
-        Ok(CalleeDown) ->
-          Error(sqlight.SqlightError(
-            sqlight.Interrupt,
-            "storage callee exited",
-            -1,
-          ))
-        Error(_) ->
-          Error(sqlight.SqlightError(
-            sqlight.BusyTimeout,
-            "storage call timeout",
-            -1,
-          ))
+        Ok(CallReply(reply)) -> Ok(reply)
+        Ok(CalleeDown) -> Error(CalleeExited)
+        Error(_) -> Error(CallTimedOut)
       }
     }
   }
+}
+
+fn call_failure_to_sqlight(error: CallFailure) -> sqlight.Error {
+  case error {
+    NoOwner ->
+      sqlight.SqlightError(
+        sqlight.GenericError,
+        "storage callee has no owner",
+        -1,
+      )
+    CalleeExited ->
+      sqlight.SqlightError(sqlight.Interrupt, "storage callee exited", -1)
+    CallTimedOut ->
+      sqlight.SqlightError(sqlight.BusyTimeout, "storage call timeout", -1)
+  }
+}
+
+fn try_call(
+  subject: Subject(Message),
+  timeout: Int,
+  make_request: fn(Subject(Result(t, sqlight.Error))) -> Message,
+) -> Result(t, sqlight.Error) {
+  use reply <- result.try(
+    await_call(subject, timeout, make_request)
+    |> result.map_error(call_failure_to_sqlight),
+  )
+  reply
 }
 
 pub fn call_accept(
@@ -1129,8 +1174,12 @@ pub fn call_accept_with_payloads(
 pub fn call_get_event(
   store: Store,
   id: String,
-) -> Result(Event, sqlight.Error) {
-  try_call(store.subject, 5000, fn(reply) { GetEvent(reply:, id:) })
+) -> Result(Event, EventReadError) {
+  case await_call(store.subject, 5000, fn(reply) { GetEvent(reply:, id:) }) {
+    Ok(Ok(event)) -> Ok(event)
+    Ok(Error(error)) -> Error(error)
+    Error(error) -> Error(EventUnavailable(call_failure_to_sqlight(error)))
+  }
 }
 
 pub fn call_claim_due(
@@ -1311,6 +1360,55 @@ fn metadata_json(metadata: Dict(String, String)) -> String {
   |> json.to_string
 }
 
+type RawEventRow {
+  RawEventRow(
+    id: String,
+    source: String,
+    event_type: String,
+    timestamp: String,
+    payload: String,
+    metadata: String,
+  )
+}
+
+fn raw_event_row_decoder() -> decode.Decoder(RawEventRow) {
+  use id <- decode.field(0, decode.string)
+  use source <- decode.field(1, decode.string)
+  use event_type <- decode.field(2, decode.string)
+  use timestamp <- decode.field(3, decode.string)
+  use payload <- decode.field(4, decode.string)
+  use metadata <- decode.field(5, decode.string)
+  decode.success(RawEventRow(
+    id:,
+    source:,
+    event_type:,
+    timestamp:,
+    payload:,
+    metadata:,
+  ))
+}
+
+/// 生の Event 列を Event に復号する。payload/metadata の破損を JSON parser の
+/// Result から判定し、内容を漏らさない短い detail を返す。
+fn parse_event_columns(
+  id: String,
+  source: String,
+  event_type: String,
+  timestamp: String,
+  payload: String,
+  metadata_raw: String,
+) -> Result(Event, String) {
+  case event.parse_json(payload) {
+    Error(_) -> Error("event payload is not valid JSON")
+    Ok(data) ->
+      case json.parse(metadata_raw, decode.dict(decode.string, decode.string)) {
+        Error(_) -> Error("event metadata is not a JSON object of strings")
+        Ok(metadata) ->
+          Ok(Event(id:, source:, event_type:, timestamp:, data:, metadata:))
+      }
+  }
+}
+
 fn event_row_decoder() -> decode.Decoder(Event) {
   use id <- decode.field(0, decode.string)
   use source <- decode.field(1, decode.string)
@@ -1319,19 +1417,17 @@ fn event_row_decoder() -> decode.Decoder(Event) {
   use payload <- decode.field(4, decode.string)
   use metadata_raw <- decode.field(5, decode.string)
   case
-    event.parse_json(payload),
-    json.parse(metadata_raw, decode.dict(decode.string, decode.string))
+    parse_event_columns(
+      id,
+      source,
+      event_type,
+      timestamp,
+      payload,
+      metadata_raw,
+    )
   {
-    Ok(data), Ok(metadata) ->
-      decode.success(Event(
-        id:,
-        source:,
-        event_type:,
-        timestamp:,
-        data:,
-        metadata:,
-      ))
-    _, _ ->
+    Ok(event) -> decode.success(event)
+    Error(_) ->
       decode.failure(
         Event(
           id:,

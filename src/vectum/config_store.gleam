@@ -26,6 +26,11 @@ pub type ReloadError {
   ImmutableChange(messages: List(String))
 }
 
+/// reloader プロセスの起動準備待ちがタイムアウトした。
+pub type ReloaderStartError {
+  ReloaderStartTimeout
+}
+
 /// live スナップショットを atomic に差し替える。
 @external(erlang, "vectum_ffi", "config_put")
 pub fn publish(config: Config) -> Nil
@@ -39,7 +44,10 @@ pub fn current() -> Result(Config, Nil)
 pub fn clear() -> Nil
 
 /// SIGHUP handler からメッセージを受け、reload を直列実行するプロセスを起動する。
-pub fn start_reloader(path: String) -> #(Subject(ReloadMessage), Pid) {
+/// ready 通知がタイムアウトした場合は起動したプロセスを kill して Error を返す。
+pub fn start_reloader(
+  path: String,
+) -> Result(#(Subject(ReloadMessage), Pid), ReloaderStartError) {
   let ready = process.new_subject()
   let pid =
     process.spawn_unlinked(fn() {
@@ -47,8 +55,23 @@ pub fn start_reloader(path: String) -> #(Subject(ReloadMessage), Pid) {
       process.send(ready, inbox)
       reload_loop(path, inbox)
     })
-  let assert Ok(inbox) = process.receive(ready, 5000)
-  #(inbox, pid)
+  await_reloader(ready, pid, 5000)
+}
+
+/// reloader の ready 通知を待つ。タイムアウト時はプロセスを kill して
+/// `ReloaderStartTimeout` を返す。start_reloader とテストで共有する。
+pub fn await_reloader(
+  ready: Subject(Subject(ReloadMessage)),
+  pid: Pid,
+  timeout_ms: Int,
+) -> Result(#(Subject(ReloadMessage), Pid), ReloaderStartError) {
+  case process.receive(ready, timeout_ms) {
+    Ok(inbox) -> Ok(#(inbox, pid))
+    Error(_) -> {
+      process.kill(pid)
+      Error(ReloaderStartTimeout)
+    }
+  }
 }
 
 pub fn request_reload(reloader: Subject(ReloadMessage)) -> Nil {

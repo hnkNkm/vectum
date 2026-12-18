@@ -102,15 +102,10 @@ pub fn execute(
 fn load_original(store: Store, id: String) -> Result(Event, ReplayError) {
   case storage.call_get_event(store, id) {
     Ok(event) -> Ok(event)
-    Error(sqlight.SqlightError(sqlight.Notfound, _, _)) ->
-      Error(EventNotFound(id))
-    Error(sqlight.SqlightError(_, detail, _)) ->
-      // sqlight の decode 失敗は "Decoder failed, ..." になる。壊れた payload /
-      // metadata を Notfound や storage 障害と区別し、内容はエラーに出さない。
-      case string.contains(detail, "Decoder failed") {
-        True -> Error(CorruptEvent(id, detail))
-        False -> Error(StorageFailure(detail))
-      }
+    Error(storage.EventNotFound) -> Error(EventNotFound(id))
+    Error(storage.EventCorrupt(detail)) -> Error(CorruptEvent(id, detail))
+    Error(storage.EventUnavailable(sqlight.SqlightError(_, detail, _))) ->
+      Error(StorageFailure(detail))
   }
 }
 

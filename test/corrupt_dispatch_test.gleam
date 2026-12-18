@@ -3,7 +3,8 @@
 //// internal-error retry path and records the error.
 
 import gleam/dynamic/decode
-import gleam/option.{None}
+import gleam/option.{Some}
+import gleam/string
 import simplifile
 import sqlight
 import vectum/config
@@ -11,6 +12,9 @@ import vectum/delivery
 import vectum/dispatcher
 import vectum/metrics
 import vectum/storage
+
+@external(erlang, "log_capture_ffi", "capture")
+fn capture_output(body: fn() -> Nil) -> String
 
 const toml = "
 [storage]
@@ -83,18 +87,23 @@ pub fn corrupt_event_row_goes_to_retry_not_success_test() {
   let assert Ok([claimed]) = storage.call_claim_due(store, 9999, 10)
 
   // 壊れた行は dispatch 前に失敗するため send は呼ばれない
-  dispatcher.process_one(
-    parsed,
-    store,
-    m,
-    fn(_outgoing: delivery.Outgoing) -> delivery.SendResult {
-      panic as "must not send corrupt event"
-    },
-    claimed,
-  )
+  let logs =
+    capture_output(fn() {
+      dispatcher.process_one(
+        parsed,
+        store,
+        m,
+        fn(_outgoing: delivery.Outgoing) -> delivery.SendResult {
+          panic as "must not send corrupt event"
+        },
+        claimed,
+      )
+    })
 
   let assert Ok(snap) = metrics.snapshot(m)
   assert snap.deliveries_success == 0
+  assert string.contains(logs, "delivery_failed")
+  assert string.contains(logs, "corrupt event")
 
   // 既存の内部エラー経路で retry_scheduled になり、原因が残る
   let assert Ok(direct) = storage.connect(path)
@@ -110,7 +119,8 @@ pub fn corrupt_event_row_goes_to_retry_not_success_test() {
       },
     )
   assert status == "retry_scheduled"
-  assert last_error != None
+  let assert Some(error_text) = last_error
+  assert string.contains(error_text, "corrupt event")
   let assert Ok(_) = sqlight.close(direct)
   remove_db(path)
 }

@@ -391,10 +391,13 @@ pub fn execute_corrupt_event_errors_without_writes_test() {
     replay_config(["internal"], [
       make_route("all", "internal", "*", ["ci"], []),
     ])
-  let assert Error(replay.CorruptEvent("evt-bad-payload", _)) =
+  let assert Error(replay.CorruptEvent("evt-bad-payload", payload_detail)) =
     replay.execute(cfg, store, "evt-bad-payload", 5000, "t", "evt-new-1")
-  let assert Error(replay.CorruptEvent("evt-bad-meta", _)) =
+  assert string.contains(payload_detail, "payload")
+  let assert Error(replay.CorruptEvent("evt-bad-meta", metadata_detail)) =
     replay.execute(cfg, store, "evt-bad-meta", 5000, "t", "evt-new-2")
+  assert string.contains(metadata_detail, "metadata")
+  assert !string.contains(payload_detail, "Decoder failed")
   assert string.contains(
     replay.error_message(replay.CorruptEvent("evt-bad-meta", "detail")),
     "cannot be decoded",

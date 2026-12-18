@@ -590,6 +590,29 @@ pub fn cli_readonly_ops_work_on_pre_payload_schema_test() {
   assert string.contains(events_output, "e-old-cli")
 }
 
+pub fn events_show_error_messages_test() {
+  assert app.events_show_error_message("evt-x", storage.EventNotFound)
+    == "no event with id evt-x"
+  let corrupt =
+    app.events_show_error_message(
+      "evt-x",
+      storage.EventCorrupt("event payload is not valid JSON"),
+    )
+  assert corrupt
+    == "failed to load event evt-x: corrupt event: event payload is not valid JSON"
+  let unavailable =
+    app.events_show_error_message(
+      "evt-x",
+      storage.EventUnavailable(sqlight.SqlightError(
+        sqlight.BusyTimeout,
+        "busy",
+        -1,
+      )),
+    )
+  assert string.contains(unavailable, "failed to load event evt-x: ")
+  assert string.contains(unavailable, "busy")
+}
+
 pub fn default_config_path_uses_vectum_config_env_test() {
   let previous = env.get("VECTUM_CONFIG")
   env.unset("VECTUM_CONFIG")

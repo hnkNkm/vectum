@@ -1,7 +1,9 @@
 import gleam/dict
 import gleam/dynamic/decode
+import gleam/erlang/process
 import gleam/list
 import gleam/option.{None, Some}
+import gleam/string
 import simplifile
 import sqlight
 import vectum/event
@@ -253,18 +255,72 @@ fn insert_raw_event(
   Nil
 }
 
-/// #50: 壊れた payload は Null に化けず Error になる。
+/// #50: 壊れた payload は Null に化けず EventCorrupt になる。
 pub fn corrupt_payload_is_error_test() {
   use conn <- with_db
   insert_raw_event(conn, "evt-bad-payload", "{not json", "{}")
-  let assert Error(_) = storage.get_event(conn, "evt-bad-payload")
+  let assert Error(storage.EventCorrupt(detail)) =
+    storage.get_event(conn, "evt-bad-payload")
+  assert string.contains(detail, "payload")
 }
 
-/// #50: 壊れた metadata は空 dict に化けず Error になる。
+/// #50: 壊れた metadata は空 dict に化けず EventCorrupt になる。
 pub fn corrupt_metadata_is_error_test() {
   use conn <- with_db
   insert_raw_event(conn, "evt-bad-meta", "{\"a\": 1}", "{not json")
-  let assert Error(_) = storage.get_event(conn, "evt-bad-meta")
+  let assert Error(storage.EventCorrupt(detail)) =
+    storage.get_event(conn, "evt-bad-meta")
+  assert string.contains(detail, "metadata")
+}
+
+pub fn get_event_missing_returns_not_found_test() {
+  use conn <- with_db
+  let assert Error(storage.EventNotFound) =
+    storage.get_event(conn, "evt-missing")
+}
+
+fn wait_until(cond: fn() -> Bool, timeout_ms: Int) -> Bool {
+  case cond() || timeout_ms <= 0 {
+    True -> cond()
+    False -> {
+      process.sleep(25)
+      wait_until(cond, timeout_ms - 25)
+    }
+  }
+}
+
+/// GetEvent 経路でも欠損・破損・actor 障害が型付きエラーに写される。
+pub fn call_get_event_returns_typed_errors_test() {
+  let path = "tmp/vectum-event-read-error-test.db"
+  let _ = simplifile.create_directory("tmp")
+  remove_db(path)
+
+  let assert Ok(conn) = storage.connect(path)
+  let assert Ok(_) = storage.migrate(conn)
+  insert_raw_event(conn, "evt-bad", "{broken", "{}")
+  let assert Ok(_) =
+    storage.accept(conn, sample_event("evt-ok"), ["ci"], 1000, ["d-ok"])
+  let assert Ok(_) = sqlight.close(conn)
+
+  let assert Ok(store) = storage.start(path)
+  let assert Ok(loaded) = storage.call_get_event(store, "evt-ok")
+  assert loaded.id == "evt-ok"
+  assert loaded.source == "github"
+  let assert Error(storage.EventNotFound) =
+    storage.call_get_event(store, "evt-missing")
+  let assert Error(storage.EventCorrupt(detail)) =
+    storage.call_get_event(store, "evt-bad")
+  assert string.contains(detail, "payload")
+
+  // actor が死んだ後の呼び出しは transport 失敗も EventUnavailable になる
+  let assert Ok(store_pid) = process.subject_owner(store.subject)
+  process.unlink(store_pid)
+  process.kill(store_pid)
+  assert wait_until(fn() { !process.is_alive(store_pid) }, 1000)
+  let assert Error(storage.EventUnavailable(_)) =
+    storage.call_get_event(store, "evt-ok")
+
+  remove_db(path)
 }
 
 /// 未知の status 値は Pending に化けず、破損行として Error になる。
