@@ -122,7 +122,13 @@ exit 1 とともに `failed to prune (partially deleted X deliveries and Y event
 `retention_prune_failed` を出し、次の 1 時間周期を待たず 60 秒後に再試行する。
 実行はログ `retention_pruned` / `retention_prune_failed` /
 `retention_prune_interrupted`、メトリクス `retention_deleted_deliveries_total` /
-`retention_deleted_events_total` で観測できる。
+`retention_deleted_events_total` で観測できる。storage エラーまたは prune worker の
+panic による失敗 run は `retention_prune_failures_total` に 1 run につき 1 回計上し、
+shutdown による中断は含めない。実行中は gauge `retention_prune_in_flight` が `1`、
+完了・panic の guarded after で `0` になる。既存 worker 実行中の `PruneSkipped` では
+変更せず、dispatcher 再起動をまたいで旧 worker が生きている間は `1` のまま
+(任意項目の `active_background_tasks` gauge はない)。Metrics actor の再起動で
+これらの値もリセットされる(#111)。
 
 手動実行もできる(HMAC secret 不要。`[storage] path` と `[retention]` だけ読む)。
 
@@ -132,7 +138,18 @@ vectum prune --dry-run --config router.toml
 
 # 実際に削除する
 vectum prune --config router.toml
+
+# 結果を 1 行 JSON で受け取り、進捗を stderr に出す
+vectum prune --json --progress --config router.toml
 ```
+
+`--json` は stdout に 1 行 JSON
+`{"dry_run":true|false,"succeeded":N,"dead_letter":N,"events":N}` を出し、
+retention 未設定でも 0 件 JSON を出す。エラー時は stderr + exit 1。
+`--progress` はライブ実行の成功バッチごとに累計件数を stderr へ
+`prune progress: succeeded=N dead_letter=N events=N` で出力し、dry-run では何もしない。
+`--json --progress` 併用時は stdout が JSON のみ、進捗は stderr のみ。どちらも `prune`
+専用で、他のコマンドでは Usage エラーになる。デフォルト出力は従来どおり(#111)。
 
 サーバー稼働中でも WAL モードで並行実行できる(busy timeout 内に待機)。
 
@@ -163,6 +180,8 @@ live snapshot を読むため、Destination の timeout 変更は次の reaper �
 reaper 間隔・shutdown 中の抑止・claim token fencing は従来どおり。再開件数は
 `deliveries_reaped_total` と `delivery_reaped` ログ(`count` / `cutoff_ms`)で観測できる。
 `cutoff_ms` はフォールバック閾値の cutoff で、通常の宛先はそれぞれの閾値で判定される。
+reaper の storage エラーは `reap_failed` ログに加えて `delivery_reap_failures_total`
+を +1 する(#111)。
 
 ## 受理バッチと group commit (#109)
 
@@ -250,7 +269,9 @@ docker kill --signal=HUP <container>
   再起動して登録を更新するため、SIGHUP による reload を継続できる。
 - reloader が未起動・停止中(起動直後や再起動中)に SIGHUP を受けた場合は
   `config_reload_failed`(`reason = "reloader_unavailable"`) を出し、旧設定を
-  維持してプロセスは継続する(クラッシュしない)。
+  維持してプロセスは継続する(クラッシュしない)。失敗した reload 要求は
+  `config_reload_failures_total` に 1 回ずつ計上する(Metrics actor が無い場合は
+  no-op、#111)。
 - 監視木の起動に失敗した場合(設定ファイルは検証済みでも子プロセス起動に失敗した
   場合など)は `failed to start services: ...` で exit 1 する。
 - shutdown 開始後の SIGHUP は無視される。SIGTERM / SIGINT の graceful shutdown は
@@ -299,7 +320,9 @@ LB や orchestrator は `/ready` を drain・再起動判定に使い、`/health
   broker 起動後に接続・処理を開始する
 - `source_start` (FFI 接続プロセスの起動) が連続失敗した場合は 250ms〜5000ms の capped
   backoff で再試行し、成功で失敗状態をリセットする。失敗時は `nats_error` ログを出し、
-  確立済み接続プロセスの終了検知は即時再起動する(#99)
+  確立済み接続プロセスの終了検知は即時再起動する(#99)。`source_start` の失敗理由は
+  型付き `source_error.SourceError` として扱い、ログの `reason` 文言と backoff は
+  従来どおり(#111)
 - 送信側バックプレッシャー(#103): owner worker のメールボックス長が high=128 以上になると
   接続プロセスは `{active, once}` の再設定を止めてソケット読み取りを一時停止する。worker は
   各 Raw イベント処理後(デコード破棄を含む)に resume を送り、キューが low=64 以下になって
@@ -361,7 +384,9 @@ LB や orchestrator は `/ready` を drain・再起動判定に使い、`/health
   broker 起動後に接続・処理を開始する
 - `source_start` (FFI 接続プロセスの起動) が連続失敗した場合は 250ms〜5000ms の capped
   backoff で再試行し、成功で失敗状態をリセットする。失敗時は `mqtt_error` ログを出し、
-  確立済み接続プロセスの終了検知は即時再起動する(#99)
+  確立済み接続プロセスの終了検知は即時再起動する(#99)。`source_start` の失敗理由は
+  型付き `source_error.SourceError` として扱い、ログの `reason` 文言と backoff は
+  従来どおり(#111)
 - 送信側バックプレッシャー(#103): owner worker のメールボックス長が high=128 以上になると
   接続プロセスは `{active, once}` の再設定を止めてソケット読み取りを一時停止する。worker は
   各 Raw イベント処理後(デコード破棄を含む)に resume を送り、キューが low=64 以下になって

@@ -21,7 +21,8 @@
   処理を継続する。
 - 成功時は `config_reloaded`、失敗時は `config_reload_failed`
   (`reason` は `invalid_config` / `immutable_change` / `reloader_unavailable`)
-  の構造化 JSON ログを出す。secret の値はログに出さない。
+  の構造化 JSON ログを出す。secret の値はログに出さない。失敗要求は
+  `config_reload_failures_total` にも計上する(Metrics actor が無い場合は no-op、#111)。
 - reloader は RootSupervisor 配下の supervised actor で、起動時に自身の
   subject/pid を persistent_term に登録する。kill や異常終了時は Supervisor が
   自動再起動し、再登録後に reload を継続できる。reloader が起動前・再起動中などで
@@ -184,7 +185,7 @@ events_days = 30
 
 0 より大きい値が 1 つでもあると、dispatcher が起動後の最初の tick で 1 回、
 以降 1 時間に最大 1 回の頻度で有界バッチに分けて自動削除をおこなう。
-手動実行は `vectum prune [--dry-run]`。削除の意味論は
+手動実行は `vectum prune [--dry-run] [--json] [--progress]`。削除の意味論は
 [persistence.md](./persistence.md)、運用は [operations.md](./operations.md)。
 
 `[[routes]]` のフィルタ条件には、従来の AND 専用 `[[routes.filters]]` のほか、

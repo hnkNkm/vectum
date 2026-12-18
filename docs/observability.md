@@ -37,7 +37,7 @@
 - `event_rejected` — イベント拒否(受理前。status 422 の Event Transformation 失敗 / destination 衝突も含む)
 - `persist_failed` — イベントの永続化失敗(`source`, `error`)。バッチ永続化(`ingest.persist_many`)でも項目ごとにちょうど 1 回出力される(#109)
 - `delivery_worker_panic` — 配送ワーカーが panic(枠は解放される)
-- `delivery_claim_failed` — claim_due の取得失敗
+- `delivery_claim_failed` — claim_due の取得失敗(`delivery_claim_failures_total` を +1)
 - `delivery_success` — 配送成功
 - `delivery_retry` — retry スケジュール
 - `delivery_failed` — 配送前の内部エラー(Event 取得失敗・未知 destination など)。payload snapshot がある配送は Event を読まないため Event 欠損・破損では失敗しない。payload が無い配送の Event 取得失敗には欠損・corrupt(`corrupt event: ...`)・unavailable(`event unavailable: ...`)を含み、retry ポリシーを適用して `delivery_retry` / `delivery_dead` へ進む(#108)
@@ -45,10 +45,10 @@
 - `delivery_persist_failed` — 配送結果の永続化失敗
 - `delivery_stale` — stale(古い)delivering 行を検知し mark を無視
 - `delivery_reaped` — 滞留 delivering を pending に戻した(reaper。`count`、`cutoff_ms` はフォールバック閾値の cutoff。#106)
-- `reap_failed` — reaper の再開処理が失敗
+- `reap_failed` — reaper の再開処理が失敗(`delivery_reap_failures_total` を +1)
 - `retention_pruned` — 自動 retention prune が完了(`succeeded` / `dead_letter` / `events` の削除件数)
-- `retention_prune_failed` — retention prune が失敗(`error`)。先行バッチでコミット済みの削除があればメトリクスへ計上される
-- `retention_prune_interrupted` — shutdown により自動 retention prune がバッチ境界で中断(`succeeded` / `dead_letter` / `events` はその時点でコミット済みの部分件数)。コミット済み分のみメトリクスへ計上される(#102)
+- `retention_prune_failed` — retention prune が失敗(`error`。storage エラーまたは prune worker の panic)。先行バッチでコミット済みの削除があればメトリクスへ計上され、`retention_prune_failures_total` を 1 回の失敗 run につき 1 回 +1 する(#111)
+- `retention_prune_interrupted` — shutdown により自動 retention prune がバッチ境界で中断(`succeeded` / `dead_letter` / `events` はその時点でコミット済みの部分件数)。コミット済み分のみメトリクスへ計上され、失敗カウンタには含めない(#102,#111)
 - `invalid_shutdown_grace` — `VECTUM_SHUTDOWN_GRACE_MS` が不正
 - `shutdown_started` — graceful shutdown 開始(`grace_ms` / `active_workers` / `pending_spawns` / `active_accepts` / `active_tasks`)。`active_tasks` は自動 prune などの非同期タスク数(#102)
 - `shutdown_complete` — graceful shutdown 完了。この後に残り猶予の範囲で非同期ログを flush する(#107,#110)
@@ -59,14 +59,14 @@
 - `destination_session_restarting` — session の capped backoff 再起動待ち(`protocol`, `broker`, `key`, `failures`, `delay_ms`)
 - `destination_session_start_failed` — session 起動失敗(`protocol`, `broker`, `key`, `reason`)。`key` は SHA-256 の不透明ハッシュで credentials を含まない(#107)
 - `config_reloaded` — 設定 hot reload 成功(`config`: 設定パス、`sources` / `destinations` / `routes` / `warnings` 件数)。secret 値は含まない(#40)
-- `config_reload_failed` — 設定 hot reload 失敗(`config`: 設定パス、`reason`: `invalid_config` / `immutable_change`、`error`)。旧設定を維持し、secret 値は含まない(#40)。supervised reloader が未登録・死亡中の場合は `config` を含まず `reason = "reloader_unavailable"` / `error` で記録する(#102)
+- `config_reload_failed` — 設定 hot reload 失敗(`config`: 設定パス、`reason`: `invalid_config` / `immutable_change`、`error`)。旧設定を維持し、secret 値は含まない(#40)。supervised reloader が未登録・死亡中の場合は `config` を含まず `reason = "reloader_unavailable"` / `error` で記録する(#102)。失敗要求ごとに `config_reload_failures_total` を +1 する(Metrics actor が無い場合は no-op)#111
 - `nats_worker_started` / `nats_worker_stopped` — NatsManager による source worker の起動(`source`, `broker`)・停止(`source`, `reason`)
 - `nats_worker_exited` / `nats_worker_restarting` — source worker の異常終了検知(`source`)と backoff 再起動(`source`, `failures`, `delay_ms`)
 - `nats_connecting` — source worker が FFI 接続プロセスを起動(`source`, `broker`)
 - `nats_connected` — NATS 接続 + SUB + PONG に成功(`source`, `broker`)
 - `nats_disconnected` — NATS 接続断・接続失敗(`source`, `broker`, `reason`)
 - `nats_reconnecting` — capped backoff で再接続待ち(`source`, `broker`, `reason`, `backoff_ms`)
-- `nats_error` — NATS 接続プロセスのエラー・処理 panic・`source_start` 失敗等(`source`, `broker`, `reason`)。`source_start` 連続失敗時は 250ms〜5000ms の capped backoff 後に再試行
+- `nats_error` — NATS 接続プロセスのエラー・処理 panic・`source_start` 失敗等(`source`, `broker`, `reason`)。`source_start` 失敗は型付き `source_error.SourceError` を `source_error.message` で既存文言に戻して記録し(#111)、連続失敗時は 250ms〜5000ms の capped backoff 後に再試行
 - `nats_message_rejected` — NATS 受信メッセージ拒否(`source`, `subject`, `status`, `reason`。oversize は `size` も)。通常の受理前拒否では `event_rejected` も出て `events_rejected_total` は 1 回だけ加算される。永続化失敗時は `persist_failed` とこのログ、storage 利用不可時はこのログのみが出る(後者は `events_rejected_total` を加算しない)
 - `nats_message_dropped` — shutdown 中などで NATS メッセージを受理せず破棄(`source`, `subject`, `reason`)。shutdown 時に未 flush の source batch を破棄した場合も項目ごとに記録する(#109)
 - `nats_publish_failed` — NATS Destination の publish 失敗(`broker`, `subject`, `error`)。認証情報は含まない
@@ -76,16 +76,16 @@
 - `mqtt_connected` — MQTT 接続 + SUBSCRIBE + SUBACK に成功(`source`, `broker`)
 - `mqtt_disconnected` — MQTT 接続断・接続失敗(`source`, `broker`, `reason`)
 - `mqtt_reconnecting` — capped backoff で再接続待ち(`source`, `broker`, `reason`, `backoff_ms`)。backoff は最大 5 秒のため障害中もログは約 5 秒間隔
-- `mqtt_error` — MQTT 接続プロセスのエラー・処理 panic・`source_start` 失敗等(`source`, `broker`, `reason`)。`source_start` 連続失敗時は 250ms〜5000ms の capped backoff 後に再試行
+- `mqtt_error` — MQTT 接続プロセスのエラー・処理 panic・`source_start` 失敗等(`source`, `broker`, `reason`)。`source_start` 失敗は型付き `source_error.SourceError` を `source_error.message` で既存文言に戻して記録し(#111)、連続失敗時は 250ms〜5000ms の capped backoff 後に再試行
 - `mqtt_message_rejected` — MQTT 受信メッセージ拒否(`source`, `topic`, `status`, `reason`。oversize は `size` も)。通常の受理前拒否では `event_rejected` も出て `events_rejected_total` は 1 回だけ加算される。永続化失敗時は `persist_failed` とこのログ、storage 利用不可時はこのログのみが出る(後者は `events_rejected_total` を加算せず ack もしない)
 - `mqtt_message_dropped` — shutdown 中などで MQTT メッセージを受理せず破棄(`source`, `topic`, `reason`)。shutdown 時に未 flush の source batch を破棄した場合も項目ごとに記録する(#109)
 - `mqtt_publish_failed` — MQTT Destination の publish 失敗(`broker`, `topic`, `error`)。認証情報は含まない
 
-設定 reload の成否は上記ログで観測する(専用メトリクスは追加していない)。NATS / MQTT Adapter も専用メトリクスは追加せず、`events_received_total` / `events_rejected_total` / 配送系カウンタを HTTP と同様に更新する。NATS / MQTT の credentials の値はどのログにも出力しない。
+設定 reload の失敗回数は上記 `config_reload_failed` ログに加えて `config_reload_failures_total` でも観測できる(#111。Metrics actor が無い環境では no-op)。NATS / MQTT Adapter は専用メトリクスを追加せず、`events_received_total` / `events_rejected_total` / 配送系カウンタを HTTP と同様に更新する。NATS / MQTT の credentials の値はどのログにも出力しない。
 
 ## メトリクス
 
-`GET /metrics` で Prometheus テキスト形式を返す。カウンタはメモリ保持のため、Metrics actor の再起動(Supervisor による自動復旧を含む)で 0 に戻る。永続化は将来検討。
+`GET /metrics` で Prometheus テキスト形式を返す。カウンタはメモリ保持のため、Metrics actor の再起動(Supervisor による自動復旧を含む)で 0 に戻る(#111 の失敗カウンタも同様)。`retention_prune_in_flight` gauge も Metrics actor の再起動で 0 に戻る。永続化は将来検討。
 
 | 名前 | 型 | 説明 |
 | --- | --- | --- |
@@ -98,14 +98,21 @@
 | `deliveries_reaped_total` | counter | 滞留 delivering の再開数(reaper) |
 | `retention_deleted_deliveries_total` | counter | 自動 retention prune で削除した terminal Delivery 数（`succeeded` + `dead_letter`） |
 | `retention_deleted_events_total` | counter | 自動 retention prune で削除した孤児 Event 数 |
+| `delivery_claim_failures_total` | counter | dispatcher の claim tick が Error を返した回数(`delivery_claim_failed` と同じ契機)#111 |
+| `delivery_reap_failures_total` | counter | reaper の stale 再キュー試行が storage エラーになった回数(`reap_failed` と同じ契機)#111 |
+| `retention_prune_failures_total` | counter | retention prune の失敗回数(storage エラーまたは worker panic を 1 回の失敗 run につき 1 回計上。shutdown による中断は含めない)#111 |
+| `config_reload_failures_total` | counter | 失敗した設定 reload 要求の回数(`invalid_config` / `immutable_change` / `reloader_unavailable`)。Metrics actor が無い環境では no-op#111 |
 | `delivery_latency_milliseconds_sum` | counter | 成功配送のレイテンシ合計（ミリ秒） |
 | `delivery_latency_milliseconds_count` | counter | 成功配送のレイテンシ件数 |
 | `delivery_latency_seconds` | histogram | 成功配送のレイテンシ(秒)。`_bucket{le="…"}`(累積) / `_sum` / `_count`。境界はミリ秒で 5 / 10 / 25 / 50 / 100 / 250 / 500 / 1000 / 2500 / 5000 / 10000 + `+Inf`(#42) |
 | `pending_deliveries` | gauge | 未完了 Delivery(`pending` + `delivering` + `retry_scheduled`) |
+| `retention_prune_in_flight` | gauge | retention prune worker 実行中 `1` / 待機中 `0`。登録成功時に `1`、guarded 実行の完了・panic 後(`after`)に `0`。既存 worker 実行中の `PruneSkipped` では変更せず、dispatcher 再起動をまたいで旧 worker が生きている間は `1` のまま#111 |
 
-仕様ドラフトの候補名は `delivery_latency_seconds` ヒストグラムと `events_accepted_total` だった。`delivery_latency_seconds` ヒストグラムを実装し(#42)、ミリ秒の sum/count は後方互換のため残している。
-
-prune のバッチ化・宛先別 reaper・永続 destination session・Event Envelope snapshot・accept/source batching・`[log]` 設定/非同期ログでは、専用の新規メトリクスは追加していない(既存の受理・配送・reaper・retention カウンタと上記ログで観測する)。
+- `delivery_claim_failures_total` / `delivery_reap_failures_total` / `retention_prune_failures_total` / `config_reload_failures_total` の HELP はそれぞれ `Failed delivery claim ticks` / `Failed stale-delivery reap attempts` / `Failed retention prune runs` / `Failed configuration reload requests`、`retention_prune_in_flight` は `Retention prune currently in flight (1) or idle (0)`。
+- `retention_prune_failures_total` は `PruneInterrupted`(shutdown によるバッチ境界中断)や `PruneSkipped` では増えない。`PruneSkipped` は既存 worker が生きているため gauge も変更しない。
+- 任意項目の `active_background_tasks` gauge は追加していない(shutdown drain 用の `active_tasks` は内部カウンタとログのみ)。
+- 仕様ドラフトの候補名は `delivery_latency_seconds` ヒストグラムと `events_accepted_total` だった。`delivery_latency_seconds` ヒストグラムを実装し(#42)、ミリ秒の sum/count は後方互換のため残している。
+- #106–#110 の prune バッチ化・宛先別 reaper・永続 destination session・Event Envelope snapshot・accept/source batching・`[log]` 設定/非同期ログでは専用の新規メトリクスを追加しておらず、#111 で上記の背景失敗カウンタと prune in-flight gauge を追加した。
 
 p95 は `histogram_quantile` で出せる:
 

@@ -28,6 +28,7 @@
 - 手動 `vectum prune` の 500 行バッチ化と宛先別 reaper 閾値(#106)
 - accept / source batching group commit(HTTP Storage actor coalescing、NATS / MQTT source batch、#109)
 - ログレベル設定と非同期ロギング(`[log]`、bounded queue、logger worker、#110)
+- バックグラウンド失敗メトリクスと `retention_prune_in_flight` gauge、`source_start` の型付きエラー境界、並行 migration 競合耐性、`vectum prune --json/--progress`(#111)
 - Metrics
 
 充足の細部は [spec-compliance.md](./spec-compliance.md)。

@@ -14,7 +14,7 @@ vectum deliveries show <delivery-id> --config router.toml
 vectum dead list --config router.toml
 vectum dead retry <delivery-id> --config router.toml
 vectum dead delete <delivery-id> --config router.toml
-vectum prune [--dry-run] --config router.toml
+vectum prune [--dry-run] [--json] [--progress] --config router.toml
 ```
 
 開発中は `gleam run --` のあとに同じサブコマンドを渡せる。
@@ -32,7 +32,7 @@ vectum prune [--dry-run] --config router.toml
 | `dead list` | dead letter を一覧する |
 | `dead retry` | 指定 Delivery を `pending` に戻し、`attempts` を 0 にする |
 | `dead delete` | 指定 Delivery を削除する |
-| `prune` | `[retention]` の保持日数を過ぎた succeeded / dead_letter の Delivery と孤児 Event を削除する。`--dry-run` は削除せず件数だけ表示する |
+| `prune` | `[retention]` の保持日数を過ぎた succeeded / dead_letter の Delivery と孤児 Event を削除する。`--dry-run` は削除せず件数だけ表示する。`--json` は 1 行 JSON、`--progress` はライブ実行の累計を stderr に出力する(#111) |
 
 `--config` を省略すると `VECTUM_CONFIG`、それが無ければ `router.toml`。
 
@@ -217,10 +217,25 @@ DELETE も write lock も取らない(#101)。そのためサーバー稼働中�
 (X は成功・dead_letter Delivery の合計、Y は Event)を表示する。冪等なので
 再実行で残りを削除できる。
 
+### 出力オプション (#111)
+
+- `--json`: 結果を stdout に 1 行 JSON
+  `{"dry_run":true|false,"succeeded":N,"dead_letter":N,"events":N}` で出力する
+  (キー順・空白なし)。`--dry-run` でも同じ形で `dry_run` が `true` になる。
+  retention が未設定でも 0 件の JSON を出力して終了コード 0 になる。
+  エラー時は従来どおり stderr にメッセージを出して exit 1 になり、JSON は出力しない。
+- `--progress`: live 実行中(非 dry-run)に、成功した各バッチ完了後の累計件数を
+  stderr へ `prune progress: succeeded=N dead_letter=N events=N` で出力する。
+  dry-run では何もしない。失敗したバッチでは progress を出さず、それまでの
+  成功バッチ分は出力済みのまま残る。`--json --progress` 併用時は stdout が JSON のみ、
+  進捗は stderr のみになる。
+- `--json` / `--progress` は `prune` 専用。他のコマンドに付けると Usage エラー
+  (exit 2)になる。デフォルトの人間向け出力(TSV + サマリ行)は変更しない。
+
 HMAC secret は不要。`[storage] path` と `[retention]` だけを読み、
 sources / destinations の検証エラーがあっても実行できる。
-`[retention]` に 0 より大きい値が 1 つも無ければ、メッセージを表示して
-何もせず終了コード 0 で終わる。
+`[retention]` に 0 より大きい値が 1 つも無ければ、デフォルトではメッセージを表示して
+何もせず終了コード 0 で終わる(`--json` では 0 件の JSON を出力)。
 
 ```text
 $ vectum prune --dry-run --config router.toml
@@ -238,6 +253,17 @@ events	3
 deleted 3 deliveries and 3 events
 ```
 
+```text
+$ vectum prune --dry-run --json --config router.toml
+{"dry_run":true,"succeeded":2,"dead_letter":1,"events":3}
+
+$ vectum prune --json --progress --config router.toml
+{"dry_run":false,"succeeded":2,"dead_letter":1,"events":3}
+# stderr (例: 2 バッチで完了した場合):
+# prune progress: succeeded=2 dead_letter=0 events=1
+# prune progress: succeeded=2 dead_letter=1 events=3
+```
+
 設定の意味論は [persistence.md](./persistence.md)、運用の手順は
 [operations.md](./operations.md)、設定キーの一覧は [configuration.md](./configuration.md)。
 
@@ -246,7 +272,8 @@ deleted 3 deliveries and 3 events
 - `--status` / `--destination` / `--source` / `--type` / `--limit` は
   list 系コマンド専用。許可されていないコマンドに付けるとエラーになる。
 - `events replay` は書き込みコマンドで、`--dry-run` は受け付けない。
-- `--dry-run` は `prune` 専用。他のコマンドに付けるとエラーになる。
+- `--dry-run` / `--json` / `--progress` は `prune` 専用。他のコマンドに付けると
+  Usage エラー (exit 2) になる。
 - 値が必要なフラグの値が省略された場合 (例:
   `events show --source --config router.toml`) は Usage エラー (exit 2) になる。
 - 大量データでも全件読み込まないよう、list 系は必ず `LIMIT` 付きの

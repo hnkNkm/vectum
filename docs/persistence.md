@@ -46,9 +46,9 @@ CREATE TABLE deliveries (
 
 `list_events` / `list_deliveries` は指定されたフィルタ条件だけを述語に含む動的 SQL を組み立て、値はすべてプレースホルダにバインドする(値を埋め込まない)。フィルタ付きクエリは対応する索引の `SEARCH ... USING INDEX` を使い、無フィルタでも `received_at` / `updated_at` 索引で並び順を賄う。`DESC` 順・`LIMIT`・デコード/エラー挙動は従来どおり。
 
-`deliveries.payload` は Event Transformation(#35) の受理時 / replay 時に生成した送信 body の snapshot。元 Event は `events` に変換前のまま 1 行だけ保存し、配送先ごとに異なる変換結果を `deliveries.payload` に持たせる。NULL は transform なし(または移行前の既存行)を意味し、dispatcher は新規 row では `events.envelope` の保存済み Envelope を読み、legacy row では元 Event から Envelope を組み立てる。既存 DB には起動時の migrate が `ALTER TABLE deliveries ADD COLUMN payload TEXT` を 1 度だけ実行して後方互換で列を追加する。既存行の payload は NULL のままなので、従来どおり元 Event の Envelope が配送される。
+`deliveries.payload` は Event Transformation(#35) の受理時 / replay 時に生成した送信 body の snapshot。元 Event は `events` に変換前のまま 1 行だけ保存し、配送先ごとに異なる変換結果を `deliveries.payload` に持たせる。NULL は transform なし(または移行前の既存行)を意味し、dispatcher は新規 row では `events.envelope` の保存済み Envelope を読み、legacy row では元 Event から Envelope を組み立てる。既存 DB には起動時の migrate が共通の `storage.ensure_text_column` で `deliveries.payload` を後方互換で追加する(下記)。既存行の payload は NULL のままなので、従来どおり元 Event の Envelope が配送される。
 
-`events.envelope` は Event ごとの Envelope JSON snapshot(#108)。nullable 列で、起動時の `ensure_event_envelope_column` が `pragma table_info(events)` を確認して列が無ければ `ALTER TABLE events ADD COLUMN envelope text` を冪等に実行する。既存行は NULL のままでバックフィルしない。新規受理(HTTP / NATS / MQTT / replay)は Event ごとに 1 回だけ Envelope JSON を保存し、`storage.get_event_body` は non-null の `envelope` をそのまま返す(payload/metadata を parse しない)。legacy row(`envelope IS NULL`)は従来どおり `get_event` + Envelope 再構成へフォールバックし、payload/metadata 破損は `EventCorrupt`、欠損は `EventNotFound`、障害は `EventUnavailable` になる。新規 row は保存済み snapshot が正で、payload/metadata が後から破損しても配送を継続する。Envelope 列は Event ごとに 1 つだけ保持し、retention prune で Event を削除すると解放される。ディスク使用量は増える(1KB Event のベンチマークで約 2.1x)。読み取り専用 CLI の SELECT は `envelope` 列を参照しないため、列追加前の DB でも動作する。
+`events.envelope` は Event ごとの Envelope JSON snapshot(#108)。nullable 列で、起動時の `migrate` が共通の `storage.ensure_text_column` を使って追加する(#111)。`ensure_text_column` は `pragma table_info` で列の有無を確認し、無ければ `ALTER TABLE` を実行する。`deliveries.payload` と `events.envelope` は同じヘルパーを使い、別プロセスが同時に migrate して SQLite が `duplicate column name` を返した場合は大文字小文字を無視して冪等成功として扱う。それ以外のエラーはそのまま返す(判定は SQLite の英語エラーメッセージ文字列に依存する)。table / column / alter SQL は内部の固定識別子のみを渡し、外部入力から SQL を組み立てない。既存行は NULL のままでバックフィルしない。新規受理(HTTP / NATS / MQTT / replay)は Event ごとに 1 回だけ Envelope JSON を保存し、`storage.get_event_body` は non-null の `envelope` をそのまま返す(payload/metadata を parse しない)。legacy row(`envelope IS NULL`)は従来どおり `get_event` + Envelope 再構成へフォールバックし、payload/metadata 破損は `EventCorrupt`、欠損は `EventNotFound`、障害は `EventUnavailable` になる。新規 row は保存済み snapshot が正で、payload/metadata が後から破損しても配送を継続する。Envelope 列は Event ごとに 1 つだけ保持し、retention prune で Event を削除すると解放される。ディスク使用量は増える(1KB Event のベンチマークで約 2.1x)。読み取り専用 CLI の SELECT は `envelope` 列を参照しないため、列追加前の DB でも動作する。
 
 ## トランザクション
 
@@ -114,6 +114,6 @@ CLI 出力は従来どおり。途中で storage エラーが発生した場合�
 自動実行はログ `retention_pruned` / `retention_prune_failed` /
 `retention_prune_interrupted` とメトリクス
 `retention_deleted_deliveries_total` / `retention_deleted_events_total` で
-観測できる。手動実行は `vectum prune [--dry-run]`(HMAC secret 不要、
+観測できる。手動実行は `vectum prune [--dry-run] [--json] [--progress]`(HMAC secret 不要、
 `[storage] path` と `[retention]` だけ読む)。詳細は [cli.md](./cli.md) /
 [operations.md](./operations.md)。

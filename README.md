@@ -26,12 +26,12 @@ Amazon EventBridge の完全互換実装ではありません。Kafka / RabbitMQ
 - Basic Replay(保存済み Event の clone / 現行ルート再評価、`vectum events replay`、#32)
 - SQLite 永続化 (外部 DB 不要)
 - HMAC / Bearer Token 認証（Source の受信検証 / Destination への付与。併用時は AND）
-- 自動 retention / 手動 prune (`vectum prune`、#30。手動 prune も 500 行バッチ、`--dry-run` は書き込みロックを取らず件数のみ確認、#106)
+- 自動 retention / 手動 prune (`vectum prune`、#30。手動 prune も 500 行バッチ、`--dry-run` は書き込みロックを取らず件数のみ確認、#106。`--json` / `--progress` 出力に対応、#111)
 - SIGHUP による設定 Hot Reload(#40、RootSupervisor 配下の supervised reloader)
 - `[log]` によるログレベル設定と有界キュー非同期ロギング(#110)
 - HTTP Destination の keep-alive 接続再利用と SQLite 運用クエリの索引化
 - NATS / MQTT Source の送信側バックプレッシャー(high=128 / low=64)とソケット送信タイムアウト
-- Prometheus 互換メトリクス
+- Prometheus 互換メトリクス(バックグラウンド失敗カウンタと `retention_prune_in_flight` gauge を含む、#111)
 - TOML 設定と CLI
 - オフライン / 閉域網で運用可能
 - SIGTERM / SIGINT での graceful shutdown(自動 prune などの非同期タスク・destination session・非同期ログも drain)
@@ -97,10 +97,10 @@ vectum events show <event-id> --config router.toml
 vectum events replay <event-id> --config router.toml
 vectum deliveries list [--status S] [--destination D] [--limit N] --config router.toml
 vectum deliveries show <delivery-id> --config router.toml
-vectum prune [--dry-run] --config router.toml
+vectum prune [--dry-run] [--json] [--progress] --config router.toml
 ```
 
-`dead retry` は対象の `dead_letter` Delivery を同じ Event ID のまま再試行し、`events replay` は保存済み Event を新しい Event ID で clone して現行ルートで再配送します(`events replay` は元の Event / Delivery を変更しません)。詳細は [docs/cli.md](./docs/cli.md)。
+`dead retry` は対象の `dead_letter` Delivery を同じ Event ID のまま再試行し、`events replay` は保存済み Event を新しい Event ID で clone して現行ルートで再配送します(`events replay` は元の Event / Delivery を変更しません)。`vectum prune` は `--json`(1 行 JSON 出力)と `--progress`(ライブ実行の累計を stderr へ)にも対応します。詳細は [docs/cli.md](./docs/cli.md)。
 
 開発中は `gleam run --` の後に同じサブコマンドを渡せます。
 
