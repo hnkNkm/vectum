@@ -164,17 +164,79 @@ fn ops_prune(path: String, dry_run: Bool) -> Nil {
           )
         True -> {
           let store = require_store(storage_path)
-          let result = case dry_run {
-            True -> storage.call_prune_dry_run(store, clock.now_ms(), retention)
-            False -> storage.call_prune(store, clock.now_ms(), retention)
-          }
-          case result {
-            Ok(counts) -> io.println(cli.format_prune(counts, dry_run))
-            Error(error) -> fail("failed to prune: " <> string.inspect(error))
+          let now_ms = clock.now_ms()
+          case dry_run {
+            True ->
+              case storage.call_prune_dry_run(store, now_ms, retention) {
+                Ok(counts) -> io.println(cli.format_prune(counts, True))
+                Error(error) ->
+                  fail("failed to prune: " <> string.inspect(error))
+              }
+            False ->
+              // 手動 prune も自動 prune と同じ有界バッチで実行し、
+              // 1 トランザクションで長時間 write lock を保持しない。
+              case
+                prune_batch_loop(
+                  fn() {
+                    storage.call_prune_batch(
+                      store,
+                      now_ms,
+                      retention,
+                      storage.prune_batch_size,
+                    )
+                  },
+                  storage.PruneCounts(succeeded: 0, dead_letter: 0, events: 0),
+                )
+              {
+                Ok(totals) -> io.println(cli.format_prune(totals, False))
+                Error(#(partial, error)) ->
+                  fail(prune_partial_failure_message(partial, error))
+              }
           }
         }
       }
   }
+}
+
+/// 手動 prune のバッチ実行ループ。各 `call_prune_batch` は独立した
+/// トランザクションで、`more` が False になるまで繰り返す。途中の
+/// storage エラーはコミット済みの累計件数と一緒に返す(部分削除を
+/// 成功扱いにも無かったことにもしない)。
+pub fn prune_batch_loop(
+  fetch: fn() -> Result(storage.PruneBatchOutcome, sqlight.Error),
+  totals: storage.PruneCounts,
+) -> Result(storage.PruneCounts, #(storage.PruneCounts, sqlight.Error)) {
+  case fetch() {
+    Ok(batch) -> {
+      let storage.PruneCounts(succeeded:, dead_letter:, events:) = batch.counts
+      let accumulated =
+        storage.PruneCounts(
+          succeeded: totals.succeeded + succeeded,
+          dead_letter: totals.dead_letter + dead_letter,
+          events: totals.events + events,
+        )
+      case batch.more {
+        True -> prune_batch_loop(fetch, accumulated)
+        False -> Ok(accumulated)
+      }
+    }
+    Error(error) -> Error(#(totals, error))
+  }
+}
+
+/// バッチ途中で失敗したときの CLI エラーメッセージ。既にコミットされた
+/// 削除件数を明記し、部分削除を隠さない。
+pub fn prune_partial_failure_message(
+  partial: storage.PruneCounts,
+  error: sqlight.Error,
+) -> String {
+  let storage.PruneCounts(succeeded:, dead_letter:, events:) = partial
+  "failed to prune (partially deleted "
+  <> int.to_string(succeeded + dead_letter)
+  <> " deliveries and "
+  <> int.to_string(events)
+  <> " events): "
+  <> string.inspect(error)
 }
 
 /// read-only 運用系の store。migrate や WAL 設定を行わない `mode=ro` 接続。

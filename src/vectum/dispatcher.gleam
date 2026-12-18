@@ -43,16 +43,17 @@ const reap_interval_ms = 10_000
 /// retention prune の実行間隔(ミリ秒)。1 時間に最大 1 回。
 const retention_interval_ms = 3_600_000
 
-/// 自動 prune の 1 バッチで各区分から削除する最大行数(#80)。
-/// storage actor を長時間占有しないため、少なめのトランザクションに分割する。
-const prune_batch_size = 500
-
 /// prune が一時失敗した際の再試行間隔(ミリ秒)。次の 1 時間周期を待たない。
 pub const prune_retry_interval_ms = 60_000
 
-/// delivering が滞留と見なすまでの時間。
+fn stale_threshold_ms(timeout_ms: Int) -> Int {
+  int.max(timeout_ms * 2, 10_000)
+}
+
+/// delivering が滞留と見なすまでのグローバルな閾値。
 /// Destination の実効タイムアウト(個別指定、無ければ [delivery].timeout_ms)
-/// の最大値の 2 倍、最低 10 秒。実行中の配送を誤って再開しないためのマージン。
+/// の最大値の 2 倍、最低 10 秒。現在の config に無い Destination
+/// (hot reload で削除済みなど) のフォールバックとして使う。
 pub fn stale_after_ms(config: Config) -> Int {
   let max_timeout =
     list.fold(config.destinations, config.delivery.timeout_ms, fn(acc, dest) {
@@ -61,7 +62,38 @@ pub fn stale_after_ms(config: Config) -> Int {
         config.destination_timeout_ms(dest, config.delivery.timeout_ms),
       )
     })
-  int.max(max_timeout * 2, 10_000)
+  stale_threshold_ms(max_timeout)
+}
+
+/// Destination ごとの reaper 閾値(ミリ秒): 実効タイムアウト×2、最低 10 秒。
+/// 速い Destination が遅い Destination のタイムアウトに引きずられて
+/// reaper を待たないよう、各行は自身の Destination の閾値で判定する。
+pub fn stale_thresholds(config: Config) -> List(#(String, Int)) {
+  list.map(config.destinations, fn(dest) {
+    #(
+      config.destination_name(dest),
+      stale_threshold_ms(config.destination_timeout_ms(
+        dest,
+        config.delivery.timeout_ms,
+      )),
+    )
+  })
+}
+
+/// 現行 config の Destination 別閾値で stale な delivering を pending に戻す。
+/// config に無い Destination は `stale_after_ms(config)`(最大実効
+/// タイムアウト×2、最低 10 秒)を保守的フォールバックとして使う。
+pub fn reap_stale(
+  store: Store,
+  config: Config,
+  now_ms: Int,
+) -> Result(Int, sqlight.Error) {
+  storage.call_reap_stale_with_thresholds(
+    store,
+    stale_thresholds(config),
+    stale_after_ms(config),
+    now_ms,
+  )
 }
 
 type State {
@@ -179,15 +211,17 @@ fn reap_if_due(
   case reap_due(shutdown.is_shutting_down(), now, state.last_reap_ms) {
     False -> state
     True -> {
-      let cutoff = now - stale_after_ms(config)
-      case storage.call_reap_stale(store, cutoff, now) {
+      // ログの cutoff_ms はフォールバック(設定に無い宛先)の cutoff。
+      // 通常宛先はそれぞれの閾値で判定されるため単一 cutoff ではない。
+      let fallback_cutoff = now - stale_after_ms(config)
+      case reap_stale(store, config, now) {
         Ok(0) -> Nil
         Ok(count) -> {
           metrics.record_reaped(metrics, count)
           log.info([
             #("msg", "delivery_reaped"),
             #("count", int.to_string(count)),
-            #("cutoff_ms", int.to_string(cutoff)),
+            #("cutoff_ms", int.to_string(fallback_cutoff)),
           ])
         }
         Error(error) ->
@@ -305,7 +339,12 @@ fn prune_worker(
     }
     False ->
       case
-        storage.call_prune_batch(store, now_ms, retention, prune_batch_size)
+        storage.call_prune_batch(
+          store,
+          now_ms,
+          retention,
+          storage.prune_batch_size,
+        )
       {
         Ok(batch) -> {
           let totals =

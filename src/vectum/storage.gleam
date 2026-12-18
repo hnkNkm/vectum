@@ -113,6 +113,14 @@ pub type Message {
     cutoff_ms: Int,
     now_ms: Int,
   )
+  // 宛先ごとの stale 閾値で reaper を実行する。thresholds に無い宛先は
+  // fallback_ms を使う(設定から削除された destination 用)。
+  ReapStaleWithThresholds(
+    reply: Subject(Result(Int, sqlight.Error)),
+    thresholds: List(#(String, Int)),
+    fallback_ms: Int,
+    now_ms: Int,
+  )
   ListDead(reply: Subject(Result(List(Delivery), sqlight.Error)))
   RetryDead(reply: Subject(Result(Int, sqlight.Error)), id: String, now_ms: Int)
   DeleteDead(reply: Subject(Result(Int, sqlight.Error)), id: String)
@@ -733,6 +741,62 @@ pub fn reap_stale_delivering(
   changed_rows(conn)
 }
 
+/// 宛先ごとの stale 閾値(ミリ秒)で delivering を pending に戻し、件数を返す。
+/// 各行は `now_ms - updated_at >= threshold(destination)` のとき対象。
+/// `thresholds` に無い宛先(設定から削除された destination など)は
+/// `fallback_threshold_ms` を使う。更新条件は 1 本の parameter 化 SQL で
+/// 評価し、宛先名はすべて placeholder で渡す。戻した行の updated_at は
+/// now_ms に置き換わるため旧 claim の token は失効する(F2)。
+pub fn reap_stale_delivering_with_thresholds(
+  conn: sqlight.Connection,
+  thresholds: List(#(String, Int)),
+  fallback_threshold_ms: Int,
+  now_ms: Int,
+) -> Result(Int, sqlight.Error) {
+  let fallback_cutoff_ms = now_ms - fallback_threshold_ms
+  let #(sql, args) =
+    reap_stale_with_thresholds_sql(thresholds, fallback_cutoff_ms, now_ms)
+  use _ <- result.try(sqlight.query(
+    sql,
+    on: conn,
+    with: args,
+    expecting: decode.success(Nil),
+  ))
+  changed_rows(conn)
+}
+
+fn reap_stale_with_thresholds_sql(
+  thresholds: List(#(String, Int)),
+  fallback_cutoff_ms: Int,
+  now_ms: Int,
+) -> #(String, List(sqlight.Value)) {
+  case thresholds {
+    [] -> #(
+      "update deliveries
+         set status = 'pending', updated_at = ?
+         where status = 'delivering' and updated_at <= ?",
+      [sqlight.int(now_ms), sqlight.int(fallback_cutoff_ms)],
+    )
+    _ -> {
+      let when_clauses =
+        list.map(thresholds, fn(_) { "when ? then ?" })
+        |> string.join(" ")
+      let cutoff_args =
+        list.flat_map(thresholds, fn(pair) {
+          let #(destination, threshold_ms) = pair
+          [sqlight.text(destination), sqlight.int(now_ms - threshold_ms)]
+        })
+      #("update deliveries
+         set status = 'pending', updated_at = ?
+         where status = 'delivering'
+           and updated_at <= case destination " <> when_clauses <> " else ? end", [
+        sqlight.int(now_ms),
+        ..list.append(cutoff_args, [sqlight.int(fallback_cutoff_ms)])
+      ])
+    }
+  }
+}
+
 pub fn list_dead(
   conn: sqlight.Connection,
 ) -> Result(List(Delivery), sqlight.Error) {
@@ -802,6 +866,11 @@ fn changed_rows(conn: sqlight.Connection) -> Result(Int, sqlight.Error) {
 
 /// 1 日(ミリ秒)。日数はこの単位で now_ms から引いて cutoff にする。
 const ms_per_day = 86_400_000
+
+/// retention prune の 1 バッチで各区分から削除する最大行数。自動 prune
+/// (dispatcher) と手動 `vectum prune` が共有し、1 トランザクション /
+/// storage actor 占有を有界にして長時間の write lock を避ける。
+pub const prune_batch_size = 500
 
 /// retention のいずれかの区分が 0 より大きければ自動 prune が有効。
 pub fn retention_enabled(retention: Retention) -> Bool {
@@ -1399,6 +1468,19 @@ pub fn call_reap_stale(
   })
 }
 
+/// 宛先別 stale 閾値で reaper を実行する。thresholds は
+/// `#(destination, threshold_ms)`、設定に無い宛先は fallback_ms を使う。
+pub fn call_reap_stale_with_thresholds(
+  store: Store,
+  thresholds: List(#(String, Int)),
+  fallback_ms: Int,
+  now_ms: Int,
+) -> Result(Int, sqlight.Error) {
+  try_call(store.subject, call_timeout_ms, fn(reply) {
+    ReapStaleWithThresholds(reply:, thresholds:, fallback_ms:, now_ms:)
+  })
+}
+
 pub fn call_list_dead(store: Store) -> Result(List(Delivery), sqlight.Error) {
   try_call(store.subject, call_timeout_ms, ListDead)
 }
@@ -1492,6 +1574,16 @@ fn handle(
       process.send(reply, mark_dead(conn, id, attempts, error, now_ms, token))
     ReapStale(reply:, cutoff_ms:, now_ms:) ->
       process.send(reply, reap_stale_delivering(conn, cutoff_ms, now_ms))
+    ReapStaleWithThresholds(reply:, thresholds:, fallback_ms:, now_ms:) ->
+      process.send(
+        reply,
+        reap_stale_delivering_with_thresholds(
+          conn,
+          thresholds,
+          fallback_ms,
+          now_ms,
+        ),
+      )
     ListDead(reply:) -> process.send(reply, list_dead(conn))
     RetryDead(reply:, id:, now_ms:) ->
       process.send(reply, retry_dead(conn, id, now_ms))
