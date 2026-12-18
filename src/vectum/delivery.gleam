@@ -252,47 +252,16 @@ pub fn send_nats(outgoing: Outgoing) -> SendResult {
   case outgoing {
     NatsOutgoing(broker:, subject:, auth:, body:, timeout_ms:) -> {
       let #(token, username, password) = nats_ffi.auth_parts(auth)
-      case
-        nats_ffi.publish(
-          broker,
-          token,
-          username,
-          password,
-          subject,
-          body,
-          timeout_ms,
-        )
-      {
-        Ok(_) -> Published
-        Error(publish_error.Timeout) -> {
-          log.error([
-            #("msg", "nats_publish_failed"),
-            #("broker", broker),
-            #("subject", subject),
-            #("error", "timeout"),
-          ])
-          TimedOut
-        }
-        Error(publish_error.Permanent(reason)) -> {
-          let message = "permanent: " <> reason
-          log.error([
-            #("msg", "nats_publish_failed"),
-            #("broker", broker),
-            #("subject", subject),
-            #("error", message),
-          ])
-          PermanentFailure("nats publish failed: " <> message)
-        }
-        Error(publish_error.Retryable(reason)) -> {
-          log.error([
-            #("msg", "nats_publish_failed"),
-            #("broker", broker),
-            #("subject", subject),
-            #("error", reason),
-          ])
-          ConnectFailed("nats publish failed: " <> reason)
-        }
-      }
+      nats_ffi.publish(
+        broker,
+        token,
+        username,
+        password,
+        subject,
+        body,
+        timeout_ms,
+      )
+      |> nats_send_result(broker, subject)
     }
     HttpOutgoing(..) -> ConnectFailed("not a nats outgoing")
     MqttOutgoing(..) -> ConnectFailed("not a nats outgoing")
@@ -320,53 +289,101 @@ pub fn send_mqtt(outgoing: Outgoing) -> SendResult {
         None -> ""
         Some(id) -> id
       }
-      case
-        mqtt_ffi.publish(
-          broker,
-          username,
-          password,
-          client,
-          topic,
-          body,
-          qos,
-          retain,
-          keepalive,
-          timeout_ms,
-        )
-      {
-        Ok(_) -> Published
-        Error(publish_error.Timeout) -> {
-          log.error([
-            #("msg", "mqtt_publish_failed"),
-            #("broker", broker),
-            #("topic", topic),
-            #("error", "timeout"),
-          ])
-          TimedOut
-        }
-        Error(publish_error.Permanent(reason)) -> {
-          let message = "permanent: " <> reason
-          log.error([
-            #("msg", "mqtt_publish_failed"),
-            #("broker", broker),
-            #("topic", topic),
-            #("error", message),
-          ])
-          PermanentFailure("mqtt publish failed: " <> message)
-        }
-        Error(publish_error.Retryable(reason)) -> {
-          log.error([
-            #("msg", "mqtt_publish_failed"),
-            #("broker", broker),
-            #("topic", topic),
-            #("error", reason),
-          ])
-          ConnectFailed("mqtt publish failed: " <> reason)
-        }
-      }
+      mqtt_ffi.publish(
+        broker,
+        username,
+        password,
+        client,
+        topic,
+        body,
+        qos,
+        retain,
+        keepalive,
+        timeout_ms,
+      )
+      |> mqtt_send_result(broker, topic)
     }
     HttpOutgoing(..) -> ConnectFailed("not an mqtt outgoing")
     NatsOutgoing(..) -> ConnectFailed("not an mqtt outgoing")
+  }
+}
+
+/// NATS publish FFI 結果を既存の SendResult / ログ契約へ変換する。
+/// 1 回接続の one-shot と永続 session の両方で同じ契約を共有する。
+pub fn nats_send_result(
+  result: Result(Nil, publish_error.PublishError),
+  broker: String,
+  subject: String,
+) -> SendResult {
+  case result {
+    Ok(_) -> Published
+    Error(publish_error.Timeout) -> {
+      log.error([
+        #("msg", "nats_publish_failed"),
+        #("broker", broker),
+        #("subject", subject),
+        #("error", "timeout"),
+      ])
+      TimedOut
+    }
+    Error(publish_error.Permanent(reason)) -> {
+      let message = "permanent: " <> reason
+      log.error([
+        #("msg", "nats_publish_failed"),
+        #("broker", broker),
+        #("subject", subject),
+        #("error", message),
+      ])
+      PermanentFailure("nats publish failed: " <> message)
+    }
+    Error(publish_error.Retryable(reason)) -> {
+      log.error([
+        #("msg", "nats_publish_failed"),
+        #("broker", broker),
+        #("subject", subject),
+        #("error", reason),
+      ])
+      ConnectFailed("nats publish failed: " <> reason)
+    }
+  }
+}
+
+/// MQTT publish FFI 結果を既存の SendResult / ログ契約へ変換する。
+pub fn mqtt_send_result(
+  result: Result(Nil, publish_error.PublishError),
+  broker: String,
+  topic: String,
+) -> SendResult {
+  case result {
+    Ok(_) -> Published
+    Error(publish_error.Timeout) -> {
+      log.error([
+        #("msg", "mqtt_publish_failed"),
+        #("broker", broker),
+        #("topic", topic),
+        #("error", "timeout"),
+      ])
+      TimedOut
+    }
+    Error(publish_error.Permanent(reason)) -> {
+      let message = "permanent: " <> reason
+      log.error([
+        #("msg", "mqtt_publish_failed"),
+        #("broker", broker),
+        #("topic", topic),
+        #("error", message),
+      ])
+      PermanentFailure("mqtt publish failed: " <> message)
+    }
+    Error(publish_error.Retryable(reason)) -> {
+      log.error([
+        #("msg", "mqtt_publish_failed"),
+        #("broker", broker),
+        #("topic", topic),
+        #("error", reason),
+      ])
+      ConnectFailed("mqtt publish failed: " <> reason)
+    }
   }
 }
 

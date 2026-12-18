@@ -13,6 +13,7 @@ import gleam/string
 import vectum/config.{type Config}
 import vectum/config_store
 import vectum/delivery.{type Outgoing, type SendResult}
+import vectum/destination_manager
 import vectum/dispatcher
 import vectum/metrics
 import vectum/mqtt_manager
@@ -30,6 +31,7 @@ pub fn start_tree(
   |> static_supervisor.restart_tolerance(intensity: 10, period: 5)
   |> static_supervisor.add(metrics_child())
   |> static_supervisor.add(storage_child(config.storage.path))
+  |> static_supervisor.add(destination_manager_child(config))
   |> static_supervisor.add(dispatcher_child(config, send))
   |> static_supervisor.add(reloader_child(config_path))
   |> static_supervisor.add(nats_manager_child(config))
@@ -61,6 +63,10 @@ fn storage_child(path: String) {
       Error(e) -> Error(e)
     }
   })
+}
+
+fn destination_manager_child(config: Config) {
+  supervision.worker(fn() { destination_manager.start_supervised(config) })
 }
 
 fn dispatcher_child(config: Config, send: fn(Outgoing) -> SendResult) {

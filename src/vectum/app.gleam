@@ -10,7 +10,7 @@ import vectum/cli
 import vectum/clock
 import vectum/config.{ConfigError}
 import vectum/config_store
-import vectum/delivery
+import vectum/destination_connections
 import vectum/env
 import vectum/id
 import vectum/ingress
@@ -84,7 +84,7 @@ pub fn run_server(path: String) -> Nil {
     Error(error) ->
       fail("failed to open storage " <> parsed.storage.path <> ": " <> error)
   }
-  case supervisor.start_tree(parsed, path, delivery.send) {
+  case supervisor.start_tree(parsed, path, destination_connections.send) {
     Ok(_) -> Nil
     Error(error) -> fail("failed to start services: " <> error)
   }

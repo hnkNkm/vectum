@@ -7,6 +7,8 @@ import gleam/string
 import vectum/config
 import vectum/config_store
 import vectum/delivery
+import vectum/destination_connections
+import vectum/destination_manager
 import vectum/metrics
 import vectum/mqtt_manager
 import vectum/nats_manager
@@ -33,6 +35,9 @@ fn tls_handshake_failed(port: Int) -> Int
 
 @external(erlang, "tls_proxy_ffi", "with_trusted_ca")
 fn with_trusted_ca(body: fn() -> Nil) -> Nil
+
+@external(erlang, "tls_proxy_ffi", "connections")
+fn tls_connections(port: Int) -> Int
 
 @external(erlang, "source_test_ffi", "repeat_binary")
 fn repeat_binary(chunk: String, times: Int) -> String
@@ -750,4 +755,268 @@ fn event_count(store: storage.Store) -> Int {
     Ok(events) -> list.length(events)
     Error(_) -> -1
   }
+}
+
+fn persistent_tls_config(
+  nats_broker: String,
+  mqtt_broker: String,
+  timeout_ms: Int,
+) -> config.Config {
+  let toml =
+    "[storage]\npath = \":memory:\"\n\n"
+    <> "[[destinations]]\n"
+    <> "name = \"nats-tls\"\n"
+    <> "type = \"nats\"\n"
+    <> "broker = \""
+    <> nats_broker
+    <> "\"\n"
+    <> "subject = \"tls.events\"\n"
+    <> "token = \""
+    <> nats_secret
+    <> "\"\n"
+    <> "timeout_ms = "
+    <> int.to_string(timeout_ms)
+    <> "\n\n"
+    <> "[[destinations]]\n"
+    <> "name = \"mqtt-tls\"\n"
+    <> "type = \"mqtt\"\n"
+    <> "broker = \""
+    <> mqtt_broker
+    <> "\"\n"
+    <> "topic = \"tls/events\"\n"
+    <> "qos = 1\n"
+    <> "username = \"alice\"\n"
+    <> "password = \""
+    <> mqtt_secret
+    <> "\"\n"
+    <> "timeout_ms = "
+    <> int.to_string(timeout_ms)
+    <> "\n\n"
+    <> "[delivery]\n"
+    <> "timeout_ms = "
+    <> int.to_string(timeout_ms)
+    <> "\n"
+  let assert Ok(cfg) = config.parse_with(toml, no_env)
+  cfg
+}
+
+pub fn persistent_destinations_reuse_trusted_tls_connection_test() {
+  let saved = save_globals()
+  let nats_target = nats_server_start()
+  let mqtt_target = mqtt_server_start()
+  let nats_tls = tls_start(nats_target)
+  let mqtt_tls = tls_start(mqtt_target)
+  let nats_broker = "tls://localhost:" <> int.to_string(nats_tls)
+  let mqtt_broker = "mqtts://localhost:" <> int.to_string(mqtt_tls)
+  let cfg = persistent_tls_config(nats_broker, mqtt_broker, 2000)
+  config_store.publish(cfg)
+  let manager_subject = process.new_subject()
+  let result_subject = process.new_subject()
+  let nats_out =
+    delivery.NatsOutgoing(
+      broker: nats_broker,
+      subject: "tls.events",
+      auth: config.NatsTokenAuth(nats_secret),
+      body: "nats-one",
+      timeout_ms: 2000,
+    )
+  let mqtt_out =
+    delivery.MqttOutgoing(
+      broker: mqtt_broker,
+      topic: "tls/events",
+      qos: 1,
+      retain: False,
+      client_id: None,
+      keepalive: 60,
+      auth: config.MqttUserPassAuth("alice", mqtt_secret),
+      body: "mqtt-one",
+      timeout_ms: 2000,
+    )
+  let logs =
+    capture_output(fn() {
+      with_trusted_ca(fn() {
+        let assert Ok(started) = destination_manager.start_supervised(cfg)
+        process.send(manager_subject, started.data)
+        let results = #(
+          destination_connections.send(nats_out),
+          destination_connections.send(nats_out),
+          destination_connections.send(mqtt_out),
+          destination_connections.send(mqtt_out),
+        )
+        process.send(result_subject, results)
+        Nil
+      })
+    })
+  let assert Ok(manager) = process.receive(manager_subject, 2000)
+  let assert Ok(#(n1, n2, m1, m2)) = process.receive(result_subject, 4000)
+  let nats_handshakes = tls_handshake_ok(nats_tls)
+  let mqtt_handshakes = tls_handshake_ok(mqtt_tls)
+  let nats_tls_conns = tls_connections(nats_tls)
+  let mqtt_tls_conns = tls_connections(mqtt_tls)
+  let nats_published = nats_server_published(nats_target)
+  let mqtt_published = mqtt_server_published(mqtt_target)
+  let nats_conns = nats_server_connections(nats_target)
+  let mqtt_conns = mqtt_server_connections(mqtt_target)
+  let keys = dict.keys(destination_connections.current_session_map())
+  destination_manager.stop(manager)
+  let _ =
+    wait_until(
+      fn() { dict.size(destination_connections.current_session_map()) == 0 },
+      2000,
+    )
+  destination_connections.clear_session_map()
+  destination_connections.clear_manager_pid()
+  tls_stop(nats_tls)
+  tls_stop(mqtt_tls)
+  nats_server_stop(nats_target)
+  mqtt_server_stop(mqtt_target)
+  restore_globals(saved)
+
+  assert n1 == delivery.Published
+  assert n2 == delivery.Published
+  assert m1 == delivery.Published
+  assert m2 == delivery.Published
+  assert nats_handshakes >= 1
+  assert mqtt_handshakes >= 1
+  assert nats_tls_conns == 1
+  assert mqtt_tls_conns == 1
+  assert nats_conns == 1
+  assert mqtt_conns == 1
+  assert nats_published
+    == [
+      #("tls.events", "nats-one"),
+      #("tls.events", "nats-one"),
+    ]
+  assert mqtt_published
+    == [
+      #("tls/events", "mqtt-one", 1, False, 1),
+      #("tls/events", "mqtt-one", 1, False, 2),
+    ]
+  assert list.length(keys) == 2
+  assert list.all(keys, fn(key) {
+    string.length(key) == 64
+    && !string.contains(key, nats_secret)
+    && !string.contains(key, mqtt_secret)
+  })
+  assert !string.contains(logs, nats_secret)
+  assert !string.contains(logs, mqtt_secret)
+}
+
+pub fn persistent_destinations_reject_untrusted_tls_without_publishing_test() {
+  let saved = save_globals()
+  let nats_target = nats_server_start()
+  let mqtt_target = mqtt_server_start()
+  let nats_tls = tls_start(nats_target)
+  let mqtt_tls = tls_start(mqtt_target)
+  let nats_broker = "tls://127.0.0.1:" <> int.to_string(nats_tls)
+  let mqtt_broker = "mqtts://127.0.0.1:" <> int.to_string(mqtt_tls)
+  let cfg = persistent_tls_config(nats_broker, mqtt_broker, 300)
+  config_store.publish(cfg)
+  let assert Ok(started) = destination_manager.start_supervised(cfg)
+  let manager = started.data
+  let nats_key =
+    destination_connections.nats_connection_key(
+      nats_broker,
+      config.NatsTokenAuth(nats_secret),
+    )
+  let mqtt_key =
+    destination_connections.mqtt_connection_key(
+      mqtt_broker,
+      config.MqttUserPassAuth("alice", mqtt_secret),
+      None,
+      60,
+    )
+  assert wait_until(
+    fn() {
+      case
+        dict.get(destination_connections.current_session_map(), nats_key),
+        dict.get(destination_connections.current_session_map(), mqtt_key)
+      {
+        Ok(npid), Ok(mpid) -> process.is_alive(npid) && process.is_alive(mpid)
+        _, _ -> False
+      }
+    },
+    2000,
+  )
+  let nats_out =
+    delivery.NatsOutgoing(
+      broker: nats_broker,
+      subject: "tls.events",
+      auth: config.NatsTokenAuth(nats_secret),
+      body: "nats-one",
+      timeout_ms: 300,
+    )
+  let mqtt_out =
+    delivery.MqttOutgoing(
+      broker: mqtt_broker,
+      topic: "tls/events",
+      qos: 1,
+      retain: False,
+      client_id: None,
+      keepalive: 60,
+      auth: config.MqttUserPassAuth("alice", mqtt_secret),
+      body: "mqtt-one",
+      timeout_ms: 300,
+    )
+  let result_subject = process.new_subject()
+  let logs =
+    capture_output(fn() {
+      process.send(result_subject, #(
+        destination_connections.send(nats_out),
+        destination_connections.send(mqtt_out),
+      ))
+      Nil
+    })
+  let assert Ok(#(nats_result, mqtt_result)) =
+    process.receive(result_subject, 2000)
+  assert wait_until(
+    fn() {
+      tls_handshake_failed(nats_tls) >= 1 && tls_handshake_failed(mqtt_tls) >= 1
+    },
+    3000,
+  )
+  let nats_failed = tls_handshake_failed(nats_tls)
+  let mqtt_failed = tls_handshake_failed(mqtt_tls)
+  let nats_conns = nats_server_connections(nats_target)
+  let mqtt_conns = mqtt_server_connections(mqtt_target)
+  let nats_published = nats_server_published(nats_target)
+  let mqtt_published = mqtt_server_published(mqtt_target)
+  destination_manager.stop(manager)
+  let _ =
+    wait_until(
+      fn() { dict.size(destination_connections.current_session_map()) == 0 },
+      2000,
+    )
+  destination_connections.clear_session_map()
+  destination_connections.clear_manager_pid()
+  tls_stop(nats_tls)
+  tls_stop(mqtt_tls)
+  nats_server_stop(nats_target)
+  mqtt_server_stop(mqtt_target)
+  restore_globals(saved)
+
+  assert nats_failed >= 1
+  assert mqtt_failed >= 1
+  assert nats_conns == 0
+  assert mqtt_conns == 0
+  assert nats_published == []
+  assert mqtt_published == []
+  case nats_result {
+    delivery.ConnectFailed(reason) -> {
+      assert !string.contains(reason, "permanent:")
+      assert !string.contains(reason, nats_secret)
+    }
+    _ -> panic as "expected NATS untrusted TLS ConnectFailed"
+  }
+  case mqtt_result {
+    delivery.ConnectFailed(reason) -> {
+      assert !string.contains(reason, "permanent:")
+      assert !string.contains(reason, mqtt_secret)
+    }
+    _ -> panic as "expected MQTT untrusted TLS ConnectFailed"
+  }
+  assert string.contains(logs, "nats_publish_failed")
+  assert string.contains(logs, "mqtt_publish_failed")
+  assert !string.contains(logs, nats_secret)
+  assert !string.contains(logs, mqtt_secret)
 }
