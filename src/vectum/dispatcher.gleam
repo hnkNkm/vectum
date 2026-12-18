@@ -319,9 +319,7 @@ pub fn tick(
                 let completed =
                   run_guarded(
                     fn() {
-                      let _ =
-                        process_one_inner(config, store, metrics, send, item)
-                      Nil
+                      process_one_inner(config, store, metrics, send, item)
                     },
                     fn() { shutdown.worker_finished() },
                   )
@@ -355,10 +353,7 @@ pub fn process_one(
   // run_guarded は panic 時に False を返す。枠解放は FFI 側で保証される。
   let completed =
     run_guarded(
-      fn() {
-        let _ = process_one_inner(config, store, metrics, send, item)
-        Nil
-      },
+      fn() { process_one_inner(config, store, metrics, send, item) },
       fn() { shutdown.worker_finished() },
     )
   case completed {
@@ -378,7 +373,7 @@ fn process_one_inner(
   metrics: Metrics,
   send: fn(Outgoing) -> SendResult,
   item: Delivery,
-) {
+) -> Nil {
   metrics.record_attempt(metrics)
   // decide 前の取得・解決フェーズと decide 後の永続化フェーズを分離する。
   // 永続化の失敗を decide に戻すと誤遷移＋二重計数になるため、
@@ -386,7 +381,7 @@ fn process_one_inner(
   let outcome = {
     use event <- result.try(
       storage.call_get_event(store, item.event_id)
-      |> result.map_error(string.inspect),
+      |> result.map_error(event_read_error_message),
     )
     use dest <- result.try(
       config.find_destination(config, item.destination)
@@ -430,6 +425,18 @@ fn process_one_inner(
         )
       persist_or_log(store, metrics, item, item.event_id, update, 0)
     }
+  }
+}
+
+/// 取得失敗を配送 retry/dead の error 文字列にする。破損行は原因が
+/// 分かるよう corrupt と明記し、従来どおり RetryScheduled/DeadLettered の
+/// 対象にする(成功扱いにはしない)。
+fn event_read_error_message(error: storage.EventReadError) -> String {
+  case error {
+    storage.EventNotFound -> "event not found"
+    storage.EventCorrupt(detail) -> "corrupt event: " <> detail
+    storage.EventUnavailable(error) ->
+      "event unavailable: " <> string.inspect(error)
   }
 }
 

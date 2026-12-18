@@ -470,7 +470,7 @@ pub fn reloader_processes_repeated_requests_test() {
   let assert Ok(initial) = config.parse_with(base, no_env)
   config_store.publish(initial)
 
-  let #(reloader, reloader_pid) = config_store.start_reloader(path)
+  let assert Ok(#(reloader, reloader_pid)) = config_store.start_reloader(path)
   write_file(path, string.replace(base, "path = \"/old\"", "path = \"/v1\""))
   config_store.request_reload(reloader)
   config_store.request_reload(reloader)
@@ -487,6 +487,14 @@ pub fn reloader_processes_repeated_requests_test() {
   assert second_ok
 }
 
+pub fn reloader_start_timeout_kills_process_test() {
+  let ready = process.new_subject()
+  let pid = process.spawn_unlinked(fn() { process.sleep_forever() })
+  let assert Error(config_store.ReloaderStartTimeout) =
+    config_store.await_reloader(ready, pid, 10)
+  assert wait_until(fn() { !process.is_alive(pid) }, 1000)
+}
+
 pub fn sighup_reloads_config_and_keeps_process_alive_test() {
   let saved_live = config_store.current()
   let path = prepare_path("sighup.toml")
@@ -494,7 +502,7 @@ pub fn sighup_reloads_config_and_keeps_process_alive_test() {
   write_file(path, old_toml)
   let assert Ok(old_cfg) = config.parse_with(old_toml, no_env)
   config_store.publish(old_cfg)
-  let #(reloader, reloader_pid) = config_store.start_reloader(path)
+  let assert Ok(#(reloader, reloader_pid)) = config_store.start_reloader(path)
   shutdown.install_handler(fn() { Nil }, fn() {
     config_store.request_reload(reloader)
   })
