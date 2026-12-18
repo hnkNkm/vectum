@@ -9,15 +9,22 @@ import gleam/bit_array
 import gleam/erlang/process
 import gleam/int
 import gleam/list
+import gleam/option.{None}
 import gleam/string
 import mist
+import simplifile
+import sqlight
 import vectum/config
 import vectum/ingress
 import vectum/metrics
+import vectum/shutdown
 import vectum/storage
 
 @external(erlang, "http_ffi", "send_raw")
 fn send_raw(port: Int, packet: BitArray) -> BitArray
+
+@external(erlang, "http_ffi", "send_raw_fast")
+fn send_raw_fast(port: Int, packet: BitArray) -> BitArray
 
 const toml = "
 [server]
@@ -248,4 +255,211 @@ pub fn transform_failure_returns_422_test() {
   let body = "{\"type\":\"ping\",\"a\":\"1\",\"b\":\"2\"}"
   let response = send_raw(port, content_length_packet(body))
   assert string.starts_with(status_line(response), "HTTP/1.1 422")
+}
+
+// ---- concurrent HTTP ingress / group commit ----
+
+@external(erlang, "source_test_ffi", "range")
+fn int_range(from: Int, to: Int) -> List(Int)
+
+@external(erlang, "source_test_ffi", "queue_len")
+fn queue_len(pid: process.Pid) -> Int
+
+@external(erlang, "source_test_ffi", "suspend")
+fn suspend(pid: process.Pid) -> Nil
+
+@external(erlang, "source_test_ffi", "resume")
+fn resume(pid: process.Pid) -> Nil
+
+@external(erlang, "trace_ffi", "start_exec_trace")
+fn trace_start(pid: process.Pid) -> process.Pid
+
+@external(erlang, "trace_ffi", "stop_exec_trace")
+fn trace_stop(target: process.Pid, collector: process.Pid) -> Nil
+
+@external(erlang, "trace_ffi", "exec_counts")
+fn trace_counts(collector: process.Pid) -> #(Int, Int, Int, Int)
+
+@external(erlang, "trace_ffi", "wait_exec_count")
+fn trace_wait(
+  collector: process.Pid,
+  which: String,
+  min: Int,
+  timeout_ms: Int,
+) -> Bool
+
+fn start_mist(
+  cfg: config.Config,
+  store: storage.Store,
+  m: metrics.Metrics,
+) -> Int {
+  let port_subject = process.new_subject()
+  let assert Ok(_) =
+    ingress.service(cfg, store, m)
+    |> mist.new
+    |> mist.after_start(fn(port, _scheme, _address) {
+      process.send(port_subject, port)
+      Nil
+    })
+    |> mist.bind("127.0.0.1")
+    |> mist.port(0)
+    |> mist.start
+  let assert Ok(port) = process.receive(port_subject, 5000)
+  port
+}
+
+fn kill_subject(subject: process.Subject(a)) -> Nil {
+  case process.subject_owner(subject) {
+    Ok(pid) -> {
+      process.unlink(pid)
+      process.kill(pid)
+    }
+    Error(_) -> Nil
+  }
+  Nil
+}
+
+fn remove_db(path: String) -> Nil {
+  let _ = simplifile.delete(path)
+  let _ = simplifile.delete(path <> "-wal")
+  let _ = simplifile.delete(path <> "-shm")
+  let _ = simplifile.delete(path <> "-journal")
+  Nil
+}
+
+fn wait_until(cond: fn() -> Bool, timeout_ms: Int) -> Bool {
+  case cond() {
+    True -> True
+    False ->
+      case timeout_ms <= 0 {
+        True -> False
+        False -> {
+          process.sleep(10)
+          wait_until(cond, timeout_ms - 10)
+        }
+      }
+  }
+}
+
+pub fn concurrent_posts_accepted_with_error_isolation_test() {
+  let assert Ok(cfg) = config.parse_with(toml, fn(_) { Error(Nil) })
+  let assert Ok(store) = storage.start(":memory:")
+  let assert Ok(m) = metrics.start()
+  let port = start_mist(cfg, store, m)
+  let assert Ok(store_pid) = process.subject_owner(store.subject)
+  let collector = trace_start(store_pid)
+  suspend(store_pid)
+  let replies = process.new_subject()
+  let total_valid = 16
+  list.each(int_range(1, total_valid), fn(n) {
+    let _ =
+      process.spawn_unlinked(fn() {
+        let body = "{\"type\":\"ping\",\"n\":" <> int.to_string(n) <> "}"
+        let response = send_raw_fast(port, content_length_packet(body))
+        process.send(replies, status_line(response))
+        Nil
+      })
+    Nil
+  })
+  list.each(int_range(1, 2), fn(_) {
+    let _ =
+      process.spawn_unlinked(fn() {
+        let response = send_raw_fast(port, content_length_packet("{invalid"))
+        process.send(replies, status_line(response))
+        Nil
+      })
+    Nil
+  })
+  // 16 件の valid POST が storage actor の mailbox に Accept として並ぶまで待つ。
+  assert wait_until(fn() { queue_len(store_pid) >= total_valid }, 3000)
+  resume(store_pid)
+  let statuses =
+    list.fold(int_range(1, total_valid + 2), [], fn(acc, _) {
+      case process.receive(replies, 5000) {
+        Ok(line) -> [line, ..acc]
+        Error(_) -> acc
+      }
+    })
+  assert list.length(statuses) == total_valid + 2
+  let accepted =
+    list.filter(statuses, fn(line) { string.starts_with(line, "HTTP/1.1 202") })
+  let bad =
+    list.filter(statuses, fn(line) { string.starts_with(line, "HTTP/1.1 400") })
+  assert list.length(accepted) == total_valid
+  assert list.length(bad) == 2
+  assert wait_until(
+    fn() {
+      case storage.call_list_events(store, None, None, 100) {
+        Ok(events) -> list.length(events) == total_valid
+        Error(_) -> False
+      }
+    },
+    3000,
+  )
+  assert wait_until(
+    fn() {
+      case metrics.snapshot(m) {
+        Ok(snap) ->
+          snap.events_received == total_valid && snap.events_rejected == 2
+        Error(_) -> False
+      }
+    },
+    3000,
+  )
+  assert trace_wait(collector, "commit", 1, 2000)
+  process.sleep(40)
+  let #(begins, commits, rollbacks, _) = trace_counts(collector)
+  assert begins == 1
+  assert commits == 1
+  assert rollbacks == 0
+  trace_stop(store_pid, collector)
+  kill_subject(store.subject)
+  kill_subject(m.subject)
+  Nil
+}
+
+pub fn shutdown_rejects_new_post_and_drains_inflight_accept_test() {
+  let saved_shutdown = shutdown.is_shutting_down()
+  shutdown.set_shutting_down(False)
+  let path = "tmp/vectum-ingress-shutdown-batch-test.db"
+  let _ = simplifile.create_directory("tmp")
+  remove_db(path)
+  let assert Ok(conn) = storage.connect(path)
+  let assert Ok(Nil) = storage.migrate(conn)
+  let assert Ok(Nil) = sqlight.close(conn)
+  let assert Ok(cfg) = config.parse_with(toml, fn(_) { Error(Nil) })
+  let assert Ok(store) = storage.start(path)
+  let assert Ok(store_pid) = process.subject_owner(store.subject)
+  let assert Ok(m) = metrics.start()
+  let port = start_mist(cfg, store, m)
+  let writer = case storage.connect(path) {
+    Ok(conn) -> conn
+    Error(_) -> panic as "writer connect failed"
+  }
+  let assert Ok(Nil) = sqlight.exec("begin immediate", writer)
+  let base_accepts = shutdown.active_accepts()
+  let first_reply = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      let response =
+        send_raw_fast(port, content_length_packet("{\"type\":\"ping\"}"))
+      process.send(first_reply, status_line(response))
+      Nil
+    })
+  assert wait_until(fn() { shutdown.active_accepts() > base_accepts }, 3000)
+  shutdown.set_shutting_down(True)
+  let rejected =
+    send_raw_fast(port, content_length_packet("{\"type\":\"ping\"}"))
+  assert string.starts_with(status_line(rejected), "HTTP/1.1 503")
+  let assert Ok(Nil) = sqlight.exec("rollback", writer)
+  let assert Ok(first_line) = process.receive(first_reply, 5000)
+  assert string.starts_with(first_line, "HTTP/1.1 202")
+  assert wait_until(fn() { shutdown.active_accepts() == base_accepts }, 3000)
+  shutdown.set_shutting_down(saved_shutdown)
+  let assert Ok(Nil) = sqlight.close(writer)
+  process.unlink(store_pid)
+  process.kill(store_pid)
+  kill_subject(m.subject)
+  remove_db(path)
+  Nil
 }
