@@ -24,6 +24,7 @@ post(Url, Headers, ContentType, Body, TimeoutMs)
 when is_binary(Url), is_list(Headers), is_binary(ContentType),
      is_binary(Body), is_integer(TimeoutMs) ->
     ok = ensure_started(inets),
+    ok = ensure_httpc_profile(),
     UrlList = unicode:characters_to_list(Url),
     ErlHeaders = [
         {unicode:characters_to_list(K), unicode:characters_to_list(V)}
@@ -41,7 +42,7 @@ when is_binary(Url), is_list(Headers), is_binary(ContentType),
         unicode:characters_to_list(ContentType),
         Body
     },
-    Options = [{body_format, binary}, {socket_opts, [{ipfamily, inet6fb4}]}],
+    Options = [{body_format, binary}],
     case httpc:request(post, Request, HttpOptions, Options) of
         {ok, {{_, Status, _}, RespHeaders, _}} when is_integer(Status) ->
             {ok, {Status, retry_after_hint(Status, RespHeaders)}};
@@ -214,6 +215,24 @@ ensure_started(App) ->
             ok;
         false ->
             {ok, _} = application:ensure_all_started(App),
+            persistent_term:put(Key, true),
+            ok
+    end.
+
+%% per-request の `socket_opts` を渡すと OTP httpc は persistent connection を
+%% 無効化して `Connection: close` を送る。そのため ipfamily はプロファイル
+%% 設定に移し、初回だけ適用する。max_sessions は dispatcher の既定並列度 8 を
+%% 賄えるよう 1 ホスト 16 接続(既定 2)にしておく。
+ensure_httpc_profile() ->
+    Key = {?MODULE, httpc_profile},
+    case persistent_term:get(Key, false) of
+        true ->
+            ok;
+        false ->
+            ok = httpc:set_options([
+                {ipfamily, inet6fb4},
+                {max_sessions, 16}
+            ]),
             persistent_term:put(Key, true),
             ok
     end.
