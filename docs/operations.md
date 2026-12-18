@@ -108,8 +108,16 @@ prune し、以降 1 時間に最大 1 回、次のルールで削除する。
 実行するため、dispatcher の tick や受付・claim を長時間ブロックしない。
 各バッチは「Delivery → 孤児 Event」の順で、失敗時はそのバッチが
 ロールバックされる。手動の `vectum prune` は従来どおり全体を 1
-トランザクションで削除する。実行はログ `retention_pruned` /
-`retention_prune_failed`、メトリクス `retention_deleted_deliveries_total` /
+トランザクションで削除する。
+
+自動 prune ワーカーは登録名による単一実行で保護され、dispatcher が再起動しても
+実行中の prune と重複しない(旧ワーカーは継続し、新規起動はスキップされる)。
+実行中の prune は shutdown の drain 対象(`active_tasks`)として数えられ、shutdown
+中は各バッチの境界で停止して `retention_prune_interrupted` ログに部分件数を出し、
+コミット済みバッチ分のメトリクスのみ計上する。一時的な失敗時は
+`retention_prune_failed` を出し、次の 1 時間周期を待たず 60 秒後に再試行する。
+実行はログ `retention_pruned` / `retention_prune_failed` /
+`retention_prune_interrupted`、メトリクス `retention_deleted_deliveries_total` /
 `retention_deleted_events_total` で観測できる。
 
 手動実行もできる(HMAC secret 不要。`[storage] path` と `[retention]` だけ読む)。
@@ -161,7 +169,14 @@ docker kill --signal=HUP <container>
   なる。destination を戻してから `vectum dead retry <delivery-id>` で再配送できる。
 - 変更可能な項目と既存 Delivery の意味論は
   [configuration.md](./configuration.md#configuration-hot-reload-40) を参照。
-- 起動時の reloader 準備は ready を最大 5 秒待ち、タイムアウト時は起動プロセスを kill して `failed to start config reloader: ready timeout` で exit 1 する(#98)。
+- reloader は RootSupervisor 配下の supervised actor として起動され、自身の
+  subject/pid を persistent_term に登録する。異常終了や kill 時は Supervisor が
+  再起動して登録を更新するため、SIGHUP による reload を継続できる。
+- reloader が未起動・停止中(起動直後や再起動中)に SIGHUP を受けた場合は
+  `config_reload_failed`(`reason = "reloader_unavailable"`) を出し、旧設定を
+  維持してプロセスは継続する(クラッシュしない)。
+- 監視木の起動に失敗した場合(設定ファイルは検証済みでも子プロセス起動に失敗した
+  場合など)は `failed to start services: ...` で exit 1 する。
 - shutdown 開始後の SIGHUP は無視される。SIGTERM / SIGINT の graceful shutdown は
   従来どおり。
 
@@ -170,9 +185,12 @@ docker kill --signal=HUP <container>
 SIGTERM / SIGINT を受けると次の順で停止する。
 
 1. 受付停止フラグを立てる。`POST /events` と `GET /ready` は `503` を返し、LB による drain が可能
-2. dispatcher は新しい Delivery の claim を止める
-3. 実行中の配送ワーカーと spawn 予約 (`pending_spawns`)、in-flight POST 受付の完了を待つ。猶予は既定 10 秒(`VECTUM_SHUTDOWN_GRACE_MS` で変更可)
+2. dispatcher は新しい Delivery の claim と reaper を止める(実行中の自動 prune はバッチ境界で中断する)
+3. 実行中の配送ワーカーと spawn 予約 (`pending_spawns`)、非同期タスク (`active_tasks`。自動 prune ワーカー等)、in-flight POST 受付の完了を待つ。猶予は既定 10 秒(`VECTUM_SHUTDOWN_GRACE_MS` で変更可)
 4. 猶予を過ぎたら強制終了する。未完了 Delivery は次回起動時の復旧で再開される
+
+`shutdown_started` ログには `active_workers` / `pending_spawns` /
+`active_accepts` / `active_tasks` を記録する。
 
 in-flight の `POST /events` は受付時に数えられ、猶予内なら `call_accept` の commit まで待つ。猶予を過ぎた受付は中断され、書きかけの更新はジャーナルによりロールバックされ、次回起動時の復旧で再開される。
 

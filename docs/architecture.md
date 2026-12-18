@@ -49,7 +49,9 @@ vectum (main)
      ├── Storage actor       … SQLite 接続を直列化。起動時に registry へ再登録
      ├── Metrics actor       … カウンタ。再起動でカウンタはリセット
      ├── Dispatcher actor    … 定期 tick で due Delivery を claim し worker を spawn
-     │    └── Delivery worker × N
+     │    ├── Delivery worker × N
+     │    └── Prune worker   … 自動 prune(単一実行、unlinked、active_tasks に計上)
+     ├── Reloader actor      … SIGHUP の reload を直列実行(subject/pid を persistent_term に登録)
      ├── NatsManager actor   … live config の NATS source を照合 (#34)
      │    └── NATS source worker × M (unlinked)
      │         └── NATS connection process (gen_tcp/ssl)
@@ -63,7 +65,9 @@ Storage / Metrics / Dispatcher の参照は registry(persistent_term)経由で�
 
 NATS / MQTT Adapter は RootSupervisor の restart intensity から隔離されている。supervised なのは `NatsManager` / `MqttManager` actor だけで、各 source worker と FFI 接続プロセスは manager が `spawn_unlinked` で起動・監視する。broker 障害・再接続・worker の kill は worker / manager 内で処理され、RootSupervisor を再起動ループさせない。worker が落ちた場合は manager が capped backoff (250ms〜5000ms) で再起動する。Source の追加・削除・設定変更は manager が live config snapshot を定期照合して行う。NATS / MQTT の manager と worker は共通の実行基盤 (`source_manager.gleam` / `source_worker.gleam`) を共有し、reconcile 間隔・capped backoff・shutdown 停止・共通ログ/メトリクスを揃える。`source_worker` は `source_start` の連続失敗にも 250ms〜5000ms の capped backoff を適用し(成功でリセット)、確立済み接続プロセスの終了検知は従来どおり即時再起動する。NATS / MQTT の Erlang FFI は broker URL 解析・TCP/TLS connect・socket/backoff・publish error 変換・source control を `src/vectum_transport_ffi.erl` に共有し、プロトコル解析と接続ループだけを各 FFI に残す。FFI から届く生イベントと worker コマンドは `source_event.gleam` で必須フィールドと型を厳密に検証してデコードし、不正なものはデフォルト補完せず破棄する。NATS と MQTT の manager は独立して共存し、互いの障害に影響しない。
 
-設定も `config_store` が live snapshot として persistent_term に丸ごと保持する。起動時に `config_store.publish` で初期設定を公開し、Ingress はリクエスト冒頭、Dispatcher は tick 冒頭でそれぞれ 1 回読む。SIGHUP は専用 reloader に直列化され、起動時に解決した設定パスを完全に read / parse / validate し、immutable 設定(`server.host` / `server.port` / `storage.path`)の差分がないことを確認したときだけ snapshot を atomic に差し替える。失敗時は旧設定を維持する(#40)。起動時の reloader 準備は ready を最大 5 秒待ち、タイムアウト時は起動プロセスを kill して `ReloaderStartTimeout` を返し、サーバーは起動エラーで exit 1 する(#98)。
+設定も `config_store` が live snapshot として persistent_term に丸ごと保持する。起動時に `config_store.publish` で初期設定を公開し、Ingress はリクエスト冒頭、Dispatcher は tick 冒頭でそれぞれ 1 回読む。SIGHUP は RootSupervisor 配下の supervised reloader actor に直列化され、起動時に解決した設定パスを完全に read / parse / validate し、immutable 設定(`server.host` / `server.port` / `storage.path`)の差分がないことを確認したときだけ snapshot を atomic に差し替える。失敗時は旧設定を維持する(#40)。reloader は起動時に自身の subject/pid を persistent_term に登録し、SIGHUP ハンドラは `request_reload_live` で生存確認してから Reload メッセージを送る。reloader が死亡または未登録の場合は Supervisor が再起動して再登録するまで `config_reload_failed`(`reason = "reloader_unavailable"`) を出して要求を無視する。監視木の構築に失敗した場合はサーバーは起動エラーで exit 1 する。
+
+Dispatcher の空き枠計算は実行中ワーカー数(`active_workers`)に加えて spawn 予約(`pending_spawns`)も差し引き、shutdown 中は reaper と新規 prune 開始を停止する。自動 prune は登録名で単一実行に制限された unlinked worker がバッチごとに実行し、`active_tasks` として shutdown の drain に含まれる。shutdown 中はバッチ境界で中断し、一時失敗時は 60 秒後に再試行する。
 
 Destination 単位の Supervisor ではなく、共有 worker pool + SQLite claim を採用している。詳細は [decisions.md](./decisions.md)。
 
@@ -81,7 +85,7 @@ Destination 単位の Supervisor ではなく、共有 worker pool + SQLite clai
 | `filter` / `route` | フィルタ AST、ルーティング、transform 込みの destination 計画 |
 | `transform` | 宣言的な Event Transformation の検証・適用(純関数、#35) |
 | `config` | TOML パースと検証 |
-| `config_store` | live Config snapshot と SIGHUP hot reload の直列化(#40) |
+| `config_store` | live Config snapshot と supervised reloader による SIGHUP hot reload の直列化(#40) |
 | `hmac` / `bearer` / `retry` | 署名、Bearer 検証、backoff |
 | `storage` | SQLite と Delivery 状態 |
 | `replay` | 保存済み Event の clone と現行ルート再評価(#32) |

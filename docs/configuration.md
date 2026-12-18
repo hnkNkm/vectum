@@ -20,8 +20,15 @@
   immutable 設定の変更はすべて失敗として扱い、旧設定を完全に維持したまま
   処理を継続する。
 - 成功時は `config_reloaded`、失敗時は `config_reload_failed`
-  (`reason` は `invalid_config` / `immutable_change`) の構造化 JSON ログを出す。
-  secret の値はログに出さない。
+  (`reason` は `invalid_config` / `immutable_change` / `reloader_unavailable`)
+  の構造化 JSON ログを出す。secret の値はログに出さない。
+- reloader は RootSupervisor 配下の supervised actor で、起動時に自身の
+  subject/pid を persistent_term に登録する。kill や異常終了時は Supervisor が
+  自動再起動し、再登録後に reload を継続できる。reloader が起動前・再起動中などで
+  利用できない場合、SIGHUP 経路は `config_reload_failed`
+  (`reason = "reloader_unavailable"`) を出して Error を返し、live snapshot は
+  変更しない(プロセスは継続する)。reloader を含む監視木の起動に失敗した場合は
+  サーバーは起動エラーで exit 1 する。
 - `hmac_secret_env` / `auth_bearer_env` は reload 時点の環境変数で解決する。
 - HTTP リクエストは冒頭で 1 回、dispatcher は tick 冒頭で 1 回 live snapshot を
   読み、その処理内では同じ snapshot を使う。reload 中でも新旧が混ざった
@@ -81,7 +88,7 @@
   新しい Destination 設定を反映する。
 - `vectum events replay` は別プロセスで毎回設定ファイルを読むため、その時点の
   route / transform を使う(サーバーの live snapshot とは独立)。
-- SIGHUP は reloader で直列化される。shutdown 開始後の SIGHUP は無視される。
+- SIGHUP は supervised reloader で直列化される。shutdown 開始後の SIGHUP は無視される。
 
 ## 基本設定と既定値
 
