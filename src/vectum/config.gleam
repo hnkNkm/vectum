@@ -1,3 +1,4 @@
+import gleam.{Error as ResultError}
 import gleam/dict.{type Dict}
 import gleam/int
 import gleam/list
@@ -26,9 +27,28 @@ pub type Config {
     concurrency: Int,
     /// `[retention]` 設定。日数 0 は無期限保持(既定)。
     retention: Retention,
+    /// `[log]` 設定。レベル・同期/非同期・キュー上限。
+    log: LogConfig,
     /// 未知キーなど失敗させない非致命的な検出内容。validate / run 時に stderr へ出す。
     warnings: List(String),
   )
+}
+
+/// ログレベル。rank は debug(0) < info(1) < warn(2) < error(3)。
+pub type LogLevel {
+  Debug
+  Info
+  Warn
+  Error
+}
+
+/// `[log]` 設定。既存の同期出力が既定 (Info / async=False / 1024)。
+pub type LogConfig {
+  LogConfig(level: LogLevel, async: Bool, queue_limit: Int)
+}
+
+pub fn default_log_config() -> LogConfig {
+  LogConfig(level: Info, async: False, queue_limit: 1024)
 }
 
 pub type ServerConfig {
@@ -141,8 +161,8 @@ pub fn default_getenv(name: String) -> Result(String, Nil) {
 fn read_config_text(path: String) -> Result(String, ConfigError) {
   case simplifile.read(path) {
     Ok(text) -> Ok(text)
-    Error(error) ->
-      Error(
+    ResultError(error) ->
+      ResultError(
         ConfigError([
           "failed to read config " <> path <> ": " <> string.inspect(error),
         ]),
@@ -152,8 +172,8 @@ fn read_config_text(path: String) -> Result(String, ConfigError) {
 
 fn parse_toml_doc(text: String) -> Result(Dict(String, Toml), ConfigError) {
   case tom.parse(text) {
-    Error(error) ->
-      Error(ConfigError(["invalid TOML: " <> string.inspect(error)]))
+    ResultError(error) ->
+      ResultError(ConfigError(["invalid TOML: " <> string.inspect(error)]))
     Ok(doc) -> Ok(doc)
   }
 }
@@ -181,7 +201,7 @@ pub fn parse_storage_path(text: String) -> Result(String, ConfigError) {
   use doc <- result.try(parse_toml_doc(text))
   case decode_storage(doc) {
     Ok(storage) -> Ok(storage.path)
-    Error(messages) -> Error(ConfigError(messages))
+    ResultError(messages) -> ResultError(ConfigError(messages))
   }
 }
 
@@ -298,6 +318,7 @@ fn decode_config(
   let storage = decode_storage(doc)
   let delivery = decode_delivery(doc)
   let retention = decode_retention(doc)
+  let log_config = decode_log(doc)
   let sources = decode_sources(doc, getenv)
   let destinations = decode_destinations(doc, getenv)
   let routes = decode_routes(doc)
@@ -308,6 +329,7 @@ fn decode_config(
       result_errors(storage),
       result_errors(delivery),
       result_errors(retention),
+      result_errors(log_config),
       result_errors(sources),
       result_errors(destinations),
       result_errors(routes),
@@ -319,6 +341,7 @@ fn decode_config(
     storage,
     delivery,
     retention,
+    log_config,
     sources,
     destinations,
     routes
@@ -328,6 +351,7 @@ fn decode_config(
       Ok(storage),
       Ok(#(policy, concurrency)),
       Ok(retention),
+      Ok(log_config),
       Ok(sources),
       Ok(destinations),
       Ok(routes)
@@ -342,14 +366,15 @@ fn decode_config(
           delivery: policy,
           concurrency:,
           retention:,
+          log: log_config,
           warnings: [],
         )
       case validate(config) {
         [] -> Ok(Config(..config, warnings: collect_warnings(doc)))
-        messages -> Error(ConfigError(messages))
+        messages -> ResultError(ConfigError(messages))
       }
     }
-    _, _, _, _, _, _, _, _ -> Error(ConfigError(errors))
+    _, _, _, _, _, _, _, _, _ -> ResultError(ConfigError(errors))
   }
 }
 
@@ -426,10 +451,62 @@ fn retention_days(
   let label = key_label(key)
   case tom.get_int(doc, key) {
     Ok(value) if value >= 0 -> Ok(value)
-    Ok(_) -> Error([label <> " must be >= 0"])
-    Error(tom.NotFound(_)) -> Ok(0)
-    Error(tom.WrongType(_, expected, got)) ->
-      Error([label <> " must be " <> expected <> ", got " <> got])
+    Ok(_) -> ResultError([label <> " must be >= 0"])
+    ResultError(tom.NotFound(_)) -> Ok(0)
+    ResultError(tom.WrongType(_, expected, got)) ->
+      ResultError([label <> " must be " <> expected <> ", got " <> got])
+  }
+}
+
+/// `[log]` セクション。level は正確に debug/info/warn/error の小文字のみ、
+/// async は bool、queue_limit は 1..65536 の整数。既定は Info / 同期 / 1024。
+fn decode_log(doc: Dict(String, Toml)) -> Result(LogConfig, List(String)) {
+  let level_result = case tom.get_string(doc, ["log", "level"]) {
+    Ok(value) -> parse_log_level(value)
+    ResultError(tom.NotFound(_)) -> Ok(Info)
+    ResultError(tom.WrongType(_, expected, got)) ->
+      ResultError(["log.level must be " <> expected <> ", got " <> got])
+  }
+  let async_result = case tom.get_bool(doc, ["log", "async"]) {
+    Ok(value) -> Ok(value)
+    ResultError(tom.NotFound(_)) -> Ok(False)
+    ResultError(tom.WrongType(_, expected, got)) ->
+      ResultError(["log.async must be " <> expected <> ", got " <> got])
+  }
+  let queue_limit_result = case tom.get_int(doc, ["log", "queue_limit"]) {
+    Ok(value) if value >= 1 && value <= 65_536 -> Ok(value)
+    Ok(_) -> ResultError(["log.queue_limit must be between 1 and 65536"])
+    ResultError(tom.NotFound(_)) -> Ok(1024)
+    ResultError(tom.WrongType(_, expected, got)) ->
+      ResultError([
+        "log.queue_limit must be " <> expected <> ", got " <> got,
+      ])
+  }
+  let errors =
+    list.flatten([
+      result_errors(level_result),
+      result_errors(async_result),
+      result_errors(queue_limit_result),
+    ])
+  case level_result, async_result, queue_limit_result, errors {
+    Ok(level), Ok(async), Ok(queue_limit), [] ->
+      Ok(LogConfig(level:, async:, queue_limit:))
+    _, _, _, _ -> ResultError(errors)
+  }
+}
+
+fn parse_log_level(value: String) -> Result(LogLevel, List(String)) {
+  case value {
+    "debug" -> Ok(Debug)
+    "info" -> Ok(Info)
+    "warn" -> Ok(Warn)
+    "error" -> Ok(Error)
+    _ ->
+      ResultError([
+        "log.level must be one of debug, info, warn, error (got \""
+        <> value
+        <> "\")",
+      ])
   }
 }
 
@@ -463,9 +540,9 @@ fn decode_replay(doc: Dict(String, Toml)) -> Result(ReplayConfig, ConfigError) {
     [], Ok(storage), Ok(sources), Ok(destinations), Ok(routes) ->
       case validate_replay(sources, destinations, routes) {
         [] -> Ok(ReplayConfig(storage:, sources:, destinations:, routes:))
-        messages -> Error(ConfigError(messages))
+        messages -> ResultError(ConfigError(messages))
       }
-    _, _, _, _, _ -> Error(ConfigError(errors))
+    _, _, _, _, _ -> ResultError(ConfigError(errors))
   }
 }
 
@@ -518,10 +595,12 @@ pub fn parse_retention(
   use doc <- result.try(parse_toml_doc(text))
   case decode_storage(doc), decode_retention(doc) {
     Ok(storage_config), Ok(retention) -> Ok(#(storage_config.path, retention))
-    Error(storage_messages), Error(retention_messages) ->
-      Error(ConfigError(list.append(storage_messages, retention_messages)))
-    Error(messages), Ok(_) -> Error(ConfigError(messages))
-    Ok(_), Error(messages) -> Error(ConfigError(messages))
+    ResultError(storage_messages), ResultError(retention_messages) ->
+      ResultError(
+        ConfigError(list.append(storage_messages, retention_messages)),
+      )
+    ResultError(messages), Ok(_) -> ResultError(ConfigError(messages))
+    Ok(_), ResultError(messages) -> ResultError(ConfigError(messages))
   }
 }
 
@@ -608,7 +687,7 @@ fn reject_present_keys(
   case present {
     [] -> Ok(Nil)
     _ ->
-      Error(
+      ResultError(
         list.map(present, fn(key) {
           subject <> " sets " <> key <> " which " <> reason
         }),
@@ -627,7 +706,7 @@ fn decode_source(
     "nats" -> decode_nats_source(table, name, getenv)
     "mqtt" -> decode_mqtt_source(table, name, getenv)
     other ->
-      Error([
+      ResultError([
         "source " <> name <> " has unsupported adapter type: " <> other,
       ])
   }
@@ -789,13 +868,13 @@ fn decode_mqtt_auth(
   case username, password {
     Some(user), Some(pass) ->
       case string.trim(user) {
-        "" -> Error([subject <> " has empty username"])
+        "" -> ResultError([subject <> " has empty username"])
         _ -> Ok(MqttUserPassAuth(user, pass))
       }
     Some(_), None ->
-      Error([subject <> " sets username without password/password_env"])
+      ResultError([subject <> " sets username without password/password_env"])
     None, Some(_) ->
-      Error([subject <> " sets password/password_env without username"])
+      ResultError([subject <> " sets password/password_env without username"])
     None, None -> Ok(MqttNoAuth)
   }
 }
@@ -828,19 +907,19 @@ fn decode_nats_auth(
   let subject = kind <> " " <> name
   case token, username, password {
     Some(_), Some(_), _ | Some(_), _, Some(_) ->
-      Error([
+      ResultError([
         subject <> " must not combine token/token_env with username/password",
       ])
     Some(token), None, None -> Ok(NatsTokenAuth(token))
     None, Some(username), Some(password) ->
       case string.trim(username) {
-        "" -> Error([subject <> " has empty username"])
+        "" -> ResultError([subject <> " has empty username"])
         _ -> Ok(NatsUserPassAuth(username, password))
       }
     None, Some(_), None ->
-      Error([subject <> " sets username without password/password_env"])
+      ResultError([subject <> " sets username without password/password_env"])
     None, None, Some(_) ->
-      Error([subject <> " sets password/password_env without username"])
+      ResultError([subject <> " sets password/password_env without username"])
     None, None, None -> Ok(NatsNoAuth)
   }
 }
@@ -864,7 +943,7 @@ fn decode_destination(
     "nats" -> decode_nats_destination(table, name, getenv)
     "mqtt" -> decode_mqtt_destination(table, name, getenv)
     other ->
-      Error([
+      ResultError([
         "destination " <> name <> " has unsupported adapter type: " <> other,
       ])
   }
@@ -992,7 +1071,7 @@ fn decode_route(table: Dict(String, Toml)) -> Result(Route, List(String)) {
   use _exclusive <- result.try(
     case tom.get(table, ["filters"]), tom.get(table, ["condition"]) {
       Ok(_), Ok(_) ->
-        Error([
+        ResultError([
           "route " <> name <> " sets both filters and condition; use only one",
         ])
       _, _ -> Ok(Nil)
@@ -1018,7 +1097,7 @@ fn decode_transform(
 ) -> Result(option.Option(transform.Transform), List(String)) {
   let subject = "route " <> route_name <> " transform"
   case dict.get(table, "transform") {
-    Error(_) -> Ok(None)
+    ResultError(_) -> Ok(None)
     Ok(tom.Table(inner)) | Ok(tom.InlineTable(inner)) -> {
       let unknown =
         dict.keys(inner)
@@ -1056,13 +1135,13 @@ fn decode_transform(
             )
           case transform.validate(rule, subject) {
             [] -> Ok(Some(rule))
-            messages -> Error(messages)
+            messages -> ResultError(messages)
           }
         }
-        messages -> Error(messages)
+        messages -> ResultError(messages)
       }
     }
-    Ok(_) -> Error([subject <> " must be a table"])
+    Ok(_) -> ResultError([subject <> " must be a table"])
   }
 }
 
@@ -1072,7 +1151,7 @@ fn decode_transform_path_map(
   key: String,
 ) -> Result(List(#(String, String)), List(String)) {
   case dict.get(table, key) {
-    Error(_) -> Ok([])
+    ResultError(_) -> Ok([])
     Ok(tom.Table(inner)) | Ok(tom.InlineTable(inner)) ->
       inner
       |> dict.to_list
@@ -1082,12 +1161,12 @@ fn decode_transform_path_map(
         case value {
           tom.String(target) -> Ok(#(source, target))
           _ ->
-            Error([
+            ResultError([
               subject <> ": " <> key <> ".\"" <> source <> "\" must be a string",
             ])
         }
       })
-    Ok(_) -> Error([subject <> ": " <> key <> " must be a table"])
+    Ok(_) -> ResultError([subject <> ": " <> key <> " must be a table"])
   }
 }
 
@@ -1097,15 +1176,19 @@ fn decode_transform_string_list(
   key: String,
 ) -> Result(List(String), List(String)) {
   case dict.get(table, key) {
-    Error(_) -> Ok([])
+    ResultError(_) -> Ok([])
     Ok(tom.Array(items)) ->
       list.try_map(items, fn(item) {
         case item {
           tom.String(value) -> Ok(value)
-          _ -> Error([subject <> ": " <> key <> " must be an array of strings"])
+          _ ->
+            ResultError([
+              subject <> ": " <> key <> " must be an array of strings",
+            ])
         }
       })
-    Ok(_) -> Error([subject <> ": " <> key <> " must be an array of strings"])
+    Ok(_) ->
+      ResultError([subject <> ": " <> key <> " must be an array of strings"])
   }
 }
 
@@ -1114,16 +1197,16 @@ fn decode_transform_select(
   subject: String,
 ) -> Result(option.Option(List(String)), List(String)) {
   case dict.get(table, "select") {
-    Error(_) -> Ok(None)
+    ResultError(_) -> Ok(None)
     Ok(tom.Array(items)) ->
       list.try_map(items, fn(item) {
         case item {
           tom.String(value) -> Ok(value)
-          _ -> Error([subject <> ": select must be an array of strings"])
+          _ -> ResultError([subject <> ": select must be an array of strings"])
         }
       })
       |> result.map(Some)
-    Ok(_) -> Error([subject <> ": select must be an array of strings"])
+    Ok(_) -> ResultError([subject <> ": select must be an array of strings"])
   }
 }
 
@@ -1132,7 +1215,7 @@ fn decode_transform_set(
   subject: String,
 ) -> Result(List(#(String, EventValue)), List(String)) {
   case dict.get(table, "set") {
-    Error(_) -> Ok([])
+    ResultError(_) -> Ok([])
     Ok(tom.Table(inner)) | Ok(tom.InlineTable(inner)) ->
       inner
       |> dict.to_list
@@ -1141,13 +1224,13 @@ fn decode_transform_set(
         let #(path, value) = entry
         case transform_toml_value(value) {
           Ok(converted) -> Ok(#(path, converted))
-          Error(_) ->
-            Error([
+          ResultError(_) ->
+            ResultError([
               subject <> ": set." <> path <> " has an unsupported value type",
             ])
         }
       })
-    Ok(_) -> Error([subject <> ": set must be a table"])
+    Ok(_) -> ResultError([subject <> ": set must be a table"])
   }
 }
 
@@ -1156,9 +1239,9 @@ fn decode_transform_type(
   subject: String,
 ) -> Result(option.Option(String), List(String)) {
   case dict.get(table, "type") {
-    Error(_) -> Ok(None)
+    ResultError(_) -> Ok(None)
     Ok(tom.String(value)) -> Ok(Some(value))
-    Ok(_) -> Error([subject <> ": type must be a string"])
+    Ok(_) -> ResultError([subject <> ": type must be a string"])
   }
 }
 
@@ -1186,7 +1269,7 @@ fn transform_toml_value(value: Toml) -> Result(EventValue, Nil) {
       )
       Ok(event.Object(dict.from_list(converted)))
     }
-    _ -> Error(Nil)
+    _ -> ResultError(Nil)
   }
 }
 
@@ -1195,7 +1278,7 @@ fn decode_filters(
   route_name: String,
 ) -> Result(List(Filter), List(String)) {
   case tom.get(table, ["filters"]) {
-    Error(tom.NotFound(_)) -> Ok([])
+    ResultError(tom.NotFound(_)) -> Ok([])
     Ok(tom.ArrayOfTables(tables)) ->
       map_collect(tables, fn(filter_table) {
         decode_filter(filter_table, route_name)
@@ -1205,12 +1288,14 @@ fn decode_filters(
         case item {
           tom.Table(inner) | tom.InlineTable(inner) ->
             decode_filter(inner, route_name)
-          _ -> Error(["route " <> route_name <> " filters must be tables"])
+          _ ->
+            ResultError(["route " <> route_name <> " filters must be tables"])
         }
       })
-    Ok(_) -> Error(["route " <> route_name <> " filters must be an array"])
-    Error(tom.WrongType(_, expected, got)) ->
-      Error([
+    Ok(_) ->
+      ResultError(["route " <> route_name <> " filters must be an array"])
+    ResultError(tom.WrongType(_, expected, got)) ->
+      ResultError([
         "route "
         <> route_name
         <> " filters must be "
@@ -1244,18 +1329,18 @@ fn decode_filter_at(
   use value <- result.try(case op {
     filter.Exists | filter.NotExists ->
       case tom.get(table, ["value"]) {
-        Error(tom.NotFound(_)) -> Ok(event.Null)
+        ResultError(tom.NotFound(_)) -> Ok(event.Null)
         Ok(toml) -> toml_value(toml)
-        Error(tom.WrongType(_, expected, got)) ->
-          Error(["filter value must be " <> expected <> ", got " <> got])
+        ResultError(tom.WrongType(_, expected, got)) ->
+          ResultError(["filter value must be " <> expected <> ", got " <> got])
       }
     _ ->
       case tom.get(table, ["value"]) {
-        Error(tom.NotFound(_)) ->
-          Error([subject <> " filter " <> path <> " requires value"])
+        ResultError(tom.NotFound(_)) ->
+          ResultError([subject <> " filter " <> path <> " requires value"])
         Ok(toml) -> toml_value(toml)
-        Error(tom.WrongType(_, expected, got)) ->
-          Error(["filter value must be " <> expected <> ", got " <> got])
+        ResultError(tom.WrongType(_, expected, got)) ->
+          ResultError(["filter value must be " <> expected <> ", got " <> got])
       }
   })
   Ok(Filter(path:, op:, value:))
@@ -1272,13 +1357,13 @@ fn decode_condition(
 ) -> Result(Option(Condition), List(String)) {
   let location = "route " <> route_name <> " condition"
   case tom.get(table, ["condition"]) {
-    Error(tom.NotFound(_)) -> Ok(None)
+    ResultError(tom.NotFound(_)) -> Ok(None)
     Ok(tom.Table(inner)) | Ok(tom.InlineTable(inner)) ->
       decode_condition_group(inner, location, 1)
       |> result.map(Some)
-    Ok(_) -> Error([location <> " must be a table"])
-    Error(tom.WrongType(_, expected, got)) ->
-      Error([location <> " must be " <> expected <> ", got " <> got])
+    Ok(_) -> ResultError([location <> " must be a table"])
+    ResultError(tom.WrongType(_, expected, got)) ->
+      ResultError([location <> " must be " <> expected <> ", got " <> got])
   }
 }
 
@@ -1291,7 +1376,7 @@ fn decode_condition_group(
 ) -> Result(Condition, List(String)) {
   case depth > max_condition_depth {
     True ->
-      Error([
+      ResultError([
         location
         <> " exceeds the maximum condition nesting depth of "
         <> int.to_string(max_condition_depth),
@@ -1313,7 +1398,7 @@ fn decode_condition_group(
         depth,
       ))
       case children {
-        [] -> Error([location <> ": group must not be empty"])
+        [] -> ResultError([location <> ": group must not be empty"])
         _ -> Ok(filter.Condition(op:, children:))
       }
     }
@@ -1328,7 +1413,8 @@ fn decode_condition_children(
   depth: Int,
 ) -> Result(List(ConditionNode), List(String)) {
   case tom.get(table, ["filters"]) {
-    Error(tom.NotFound(_)) -> Error([location <> " is missing filters"])
+    ResultError(tom.NotFound(_)) ->
+      ResultError([location <> " is missing filters"])
     Ok(tom.Array(items)) -> decode_condition_items(items, location, depth)
     Ok(tom.ArrayOfTables(tables)) ->
       decode_condition_items(
@@ -1336,9 +1422,9 @@ fn decode_condition_children(
         location,
         depth,
       )
-    Ok(_) -> Error([location <> " filters must be an array of tables"])
-    Error(tom.WrongType(_, expected, got)) ->
-      Error([
+    Ok(_) -> ResultError([location <> " filters must be an array of tables"])
+    ResultError(tom.WrongType(_, expected, got)) ->
+      ResultError([
         location <> " filters must be " <> expected <> ", got " <> got,
       ])
   }
@@ -1368,7 +1454,7 @@ fn decode_condition_node(
     tom.Table(inner) | tom.InlineTable(inner) ->
       case dict.has_key(inner, "filters"), dict.has_key(inner, "path") {
         True, True ->
-          Error([
+          ResultError([
             location <> " mixes filter (path) and group (filters) keys",
           ])
         True, False ->
@@ -1378,12 +1464,12 @@ fn decode_condition_node(
           decode_filter_at(inner, location)
           |> result.map(filter.Leaf)
         False, False ->
-          Error([
+          ResultError([
             location
             <> " must be a filter (path/op/value) or a group (op/filters)",
           ])
       }
-    _ -> Error([location <> " must be a table"])
+    _ -> ResultError([location <> " must be a table"])
   }
 }
 
@@ -1393,7 +1479,7 @@ fn toml_value(toml: Toml) -> Result(EventValue, List(String)) {
     tom.Int(n) -> Ok(event.Int(n))
     tom.Float(n) -> Ok(event.Float(n))
     tom.Bool(flag) -> Ok(event.Bool(flag))
-    _ -> Error(["unsupported filter value type"])
+    _ -> ResultError(["unsupported filter value type"])
   }
 }
 
@@ -1427,7 +1513,7 @@ fn resolve_bearer_token(
   use env_name <- result.try(opt_string_opt(table, ["auth_bearer_env"]))
   case inline, env_name {
     Some(_), Some(var) ->
-      Error([
+      ResultError([
         kind
         <> " "
         <> name
@@ -1440,7 +1526,7 @@ fn resolve_bearer_token(
         Ok(value) ->
           case classify_bearer_token(value) {
             BearerTokenEmpty ->
-              Error([
+              ResultError([
                 kind
                 <> " "
                 <> name
@@ -1448,7 +1534,7 @@ fn resolve_bearer_token(
                 <> var,
               ])
             BearerTokenInvalid ->
-              Error([
+              ResultError([
                 kind
                 <> " "
                 <> name
@@ -1458,8 +1544,8 @@ fn resolve_bearer_token(
               ])
             BearerTokenValid -> Ok(Some(value))
           }
-        Error(_) ->
-          Error([
+        ResultError(_) ->
+          ResultError([
             kind
             <> " "
             <> name
@@ -1470,9 +1556,9 @@ fn resolve_bearer_token(
     Some(value), None ->
       case classify_bearer_token(value) {
         BearerTokenEmpty ->
-          Error([kind <> " " <> name <> " has empty auth_bearer"])
+          ResultError([kind <> " " <> name <> " has empty auth_bearer"])
         BearerTokenInvalid ->
-          Error([
+          ResultError([
             kind
             <> " "
             <> name
@@ -1582,7 +1668,7 @@ fn resolve_secret_pair(
   // 空文字の secret は検証鍵として無意味なため拒否する。
   case inline, env_name {
     Some(_), Some(var) ->
-      Error([
+      ResultError([
         kind
         <> " "
         <> name
@@ -1599,7 +1685,7 @@ fn resolve_secret_pair(
         Ok(value) ->
           case string.trim(value) {
             "" ->
-              Error([
+              ResultError([
                 kind
                 <> " "
                 <> name
@@ -1608,8 +1694,8 @@ fn resolve_secret_pair(
               ])
             _ -> Ok(Some(value))
           }
-        Error(_) ->
-          Error([
+        ResultError(_) ->
+          ResultError([
             kind
             <> " "
             <> name
@@ -1619,7 +1705,7 @@ fn resolve_secret_pair(
       }
     Some(value), None ->
       case string.trim(value) {
-        "" -> Error([kind <> " " <> name <> " has empty " <> inline_key])
+        "" -> ResultError([kind <> " " <> name <> " has empty " <> inline_key])
         _ -> Ok(Some(value))
       }
     None, None -> Ok(None)
@@ -1628,7 +1714,7 @@ fn resolve_secret_pair(
 
 fn result_errors(result: Result(a, List(String))) -> List(String) {
   case result {
-    Error(messages) -> messages
+    ResultError(messages) -> messages
     Ok(_) -> []
   }
 }
@@ -1850,7 +1936,7 @@ fn validate_broker(
     True -> [subject <> " broker URL must not contain whitespace"]
     False ->
       case uri.parse(broker) {
-        Error(_) -> [subject <> " has invalid broker URL"]
+        ResultError(_) -> [subject <> " has invalid broker URL"]
         Ok(parsed) -> {
           let scheme_errors = case parsed.scheme {
             Some(scheme) ->
@@ -2148,7 +2234,7 @@ fn validate_source_paths(sources: List(Source)) -> List(String) {
             <> ")",
           ..dups
         ]
-        Error(_) -> dups
+        ResultError(_) -> dups
       }
       let collided = case list.contains(reserved, source.path) {
         True -> [
@@ -2194,7 +2280,7 @@ fn validate_destination(destination: Destination) -> List(String) {
   case destination {
     HttpDestination(name:, url:, timeout_ms:, hmac_header:, bearer_token:, ..) -> {
       let url_errors = case uri.parse(url) {
-        Error(_) -> ["destination " <> name <> " has invalid URL"]
+        ResultError(_) -> ["destination " <> name <> " has invalid URL"]
         Ok(parsed) ->
           case parsed.scheme, parsed.host {
             Some("http"), Some(_) | Some("https"), Some(_) -> []
@@ -2290,7 +2376,7 @@ fn validate_route_names(
   let dest_errors =
     list.filter_map(route.destinations, fn(dest) {
       case list.contains(destinations, dest) {
-        True -> Error(Nil)
+        True -> ResultError(Nil)
         False ->
           Ok(
             "route " <> route.name <> " references unknown destination " <> dest,
@@ -2318,7 +2404,7 @@ fn duplicate_names(names: List(String), kind: String) -> List(String) {
       let #(seen, dups) = acc
       case dict.get(seen, name) {
         Ok(_) -> #(seen, ["duplicate " <> kind <> " name: " <> name, ..dups])
-        Error(_) -> #(dict.insert(seen, name, True), dups)
+        ResultError(_) -> #(dict.insert(seen, name, True), dups)
       }
     })
   list.reverse(dups)
@@ -2336,19 +2422,19 @@ fn get_tables(
   key: String,
 ) -> Result(List(Dict(String, Toml)), List(String)) {
   case tom.get(doc, [key]) {
-    Error(tom.NotFound(_)) -> Ok([])
+    ResultError(tom.NotFound(_)) -> Ok([])
     Ok(tom.ArrayOfTables(tables)) -> Ok(tables)
     Ok(tom.Array(items)) ->
       list.try_map(items, fn(item) {
         case item {
           tom.Table(table) | tom.InlineTable(table) -> Ok(table)
-          _ -> Error(Nil)
+          _ -> ResultError(Nil)
         }
       })
       |> result.map_error(fn(_) { [key <> " must be an array of tables"] })
-    Ok(_) -> Error([key <> " must be an array of tables"])
-    Error(tom.WrongType(_, expected, got)) ->
-      Error([key <> " must be " <> expected <> ", got " <> got])
+    Ok(_) -> ResultError([key <> " must be an array of tables"])
+    ResultError(tom.WrongType(_, expected, got)) ->
+      ResultError([key <> " must be " <> expected <> ", got " <> got])
   }
 }
 
@@ -2358,9 +2444,9 @@ fn req_string(
 ) -> Result(String, List(String)) {
   case tom.get_string(table, key) {
     Ok(value) -> Ok(value)
-    Error(tom.NotFound(_)) -> Error(["missing " <> key_label(key)])
-    Error(tom.WrongType(_, expected, got)) ->
-      Error([key_label(key) <> " must be " <> expected <> ", got " <> got])
+    ResultError(tom.NotFound(_)) -> ResultError(["missing " <> key_label(key)])
+    ResultError(tom.WrongType(_, expected, got)) ->
+      ResultError([key_label(key) <> " must be " <> expected <> ", got " <> got])
   }
 }
 
@@ -2371,9 +2457,9 @@ fn opt_string(
 ) -> Result(String, List(String)) {
   case tom.get_string(table, key) {
     Ok(value) -> Ok(value)
-    Error(tom.NotFound(_)) -> Ok(default)
-    Error(tom.WrongType(_, expected, got)) ->
-      Error([key_label(key) <> " must be " <> expected <> ", got " <> got])
+    ResultError(tom.NotFound(_)) -> Ok(default)
+    ResultError(tom.WrongType(_, expected, got)) ->
+      ResultError([key_label(key) <> " must be " <> expected <> ", got " <> got])
   }
 }
 
@@ -2383,9 +2469,9 @@ fn opt_string_opt(
 ) -> Result(Option(String), List(String)) {
   case tom.get_string(table, key) {
     Ok(value) -> Ok(Some(value))
-    Error(tom.NotFound(_)) -> Ok(None)
-    Error(tom.WrongType(_, expected, got)) ->
-      Error([key_label(key) <> " must be " <> expected <> ", got " <> got])
+    ResultError(tom.NotFound(_)) -> Ok(None)
+    ResultError(tom.WrongType(_, expected, got)) ->
+      ResultError([key_label(key) <> " must be " <> expected <> ", got " <> got])
   }
 }
 
@@ -2396,9 +2482,9 @@ fn opt_int(
 ) -> Result(Int, List(String)) {
   case tom.get_int(table, key) {
     Ok(value) -> Ok(value)
-    Error(tom.NotFound(_)) -> Ok(default)
-    Error(tom.WrongType(_, expected, got)) ->
-      Error([key_label(key) <> " must be " <> expected <> ", got " <> got])
+    ResultError(tom.NotFound(_)) -> Ok(default)
+    ResultError(tom.WrongType(_, expected, got)) ->
+      ResultError([key_label(key) <> " must be " <> expected <> ", got " <> got])
   }
 }
 
@@ -2408,9 +2494,9 @@ fn opt_int_opt(
 ) -> Result(Option(Int), List(String)) {
   case tom.get_int(table, key) {
     Ok(value) -> Ok(Some(value))
-    Error(tom.NotFound(_)) -> Ok(None)
-    Error(tom.WrongType(_, expected, got)) ->
-      Error([key_label(key) <> " must be " <> expected <> ", got " <> got])
+    ResultError(tom.NotFound(_)) -> Ok(None)
+    ResultError(tom.WrongType(_, expected, got)) ->
+      ResultError([key_label(key) <> " must be " <> expected <> ", got " <> got])
   }
 }
 
@@ -2421,9 +2507,9 @@ fn opt_bool(
 ) -> Result(Bool, List(String)) {
   case tom.get_bool(table, key) {
     Ok(value) -> Ok(value)
-    Error(tom.NotFound(_)) -> Ok(default)
-    Error(tom.WrongType(_, expected, got)) ->
-      Error([key_label(key) <> " must be " <> expected <> ", got " <> got])
+    ResultError(tom.NotFound(_)) -> Ok(default)
+    ResultError(tom.WrongType(_, expected, got)) ->
+      ResultError([key_label(key) <> " must be " <> expected <> ", got " <> got])
   }
 }
 
@@ -2432,14 +2518,14 @@ fn req_string_list(
   key: List(String),
 ) -> Result(List(String), List(String)) {
   case tom.get_array(table, key) {
-    Error(tom.NotFound(_)) -> Error(["missing " <> key_label(key)])
-    Error(tom.WrongType(_, expected, got)) ->
-      Error([key_label(key) <> " must be " <> expected <> ", got " <> got])
+    ResultError(tom.NotFound(_)) -> ResultError(["missing " <> key_label(key)])
+    ResultError(tom.WrongType(_, expected, got)) ->
+      ResultError([key_label(key) <> " must be " <> expected <> ", got " <> got])
     Ok(items) ->
       list.try_map(items, fn(item) {
         case item {
           tom.String(value) -> Ok(value)
-          _ -> Error(Nil)
+          _ -> ResultError(Nil)
         }
       })
       |> result.map_error(fn(_) {
@@ -2457,12 +2543,12 @@ fn map_collect(
       let #(oks, errors) = acc
       case fun(item) {
         Ok(value) -> #([value, ..oks], errors)
-        Error(messages) -> #(oks, list.append(errors, messages))
+        ResultError(messages) -> #(oks, list.append(errors, messages))
       }
     })
   case errors {
     [] -> Ok(list.reverse(oks))
-    _ -> Error(errors)
+    _ -> ResultError(errors)
   }
 }
 
@@ -2480,6 +2566,8 @@ const server_keys = ["host", "port", "max_body_bytes"]
 const storage_keys = ["path"]
 
 const retention_keys = ["succeeded_days", "dead_letter_days", "events_days"]
+
+const log_keys = ["level", "async", "queue_limit"]
 
 const delivery_keys = [
   "max_attempts",
@@ -2562,6 +2650,7 @@ const top_level_keys = [
   "storage",
   "retention",
   "delivery",
+  "log",
   "sources",
   "destinations",
   "routes",
@@ -2576,6 +2665,7 @@ fn collect_warnings(doc: Dict(String, Toml)) -> List(String) {
     warn_table_keys(doc, "storage", storage_keys),
     warn_table_keys(doc, "retention", retention_keys),
     warn_table_keys(doc, "delivery", delivery_keys),
+    warn_table_keys(doc, "log", log_keys),
     warn_row_keys(doc, "sources", source_keys, "source"),
     warn_row_keys(doc, "destinations", destination_keys, "destination"),
     warn_route_tables(doc),
@@ -2637,7 +2727,7 @@ fn warn_route_tables(doc: Dict(String, Toml)) -> List(String) {
           list.filter_map(items, fn(item) {
             case item {
               tom.Table(table) | tom.InlineTable(table) -> Ok(table)
-              _ -> Error(Nil)
+              _ -> ResultError(Nil)
             }
           })
         _ -> []
@@ -2707,7 +2797,7 @@ fn collect_row_tables(
       list.filter_map(items, fn(item) {
         case item {
           tom.Table(table) | tom.InlineTable(table) -> Ok(table)
-          _ -> Error(Nil)
+          _ -> ResultError(Nil)
         }
       })
     _ -> []

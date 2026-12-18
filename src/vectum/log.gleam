@@ -1,25 +1,237 @@
-import gleam/io
-import gleam/json
-import gleam/list
+//// 構造化 JSON ログ。既定は同期出力で、既存フォーマット
+//// (`level`, `time`, fields の順、全値文字列、1 行 1 JSON) を維持する。
+////
+//// - `[log] level` は debug(0) < info(1) < warn(2) < error(3) の閾値。
+////   フィルタは時刻取得・JSON 生成より前の呼出側で行う。
+//// - `async = false` (既定) は呼出プロセスから直接 `io.println` する。
+//// - `async = true` は logger actor へ送る。キューは atomics で
+////   `queue_limit` まで予約し、満杯なら drop-new (ブロックしない)。
+////   ドロップは次のレコードまたは flush 時に `log_dropped` として出す。
+////   logger が未登録/死亡中は同期出力へフォールバックし、ログを失わない。
+//// - `flush` は呼出順の後続メッセージを待つ。主にテストと shutdown 用。
+
+import gleam/erlang/process
+import gleam/int
 import vectum/clock
+import vectum/config.{type LogConfig, type LogLevel}
+import vectum/log_worker
+
+@external(erlang, "vectum_log_ffi", "configure")
+fn configure_external(rank: Int, async: Bool, queue_limit: Int) -> Nil
+
+@external(erlang, "vectum_log_ffi", "config_get")
+fn config_get() -> #(Int, Bool, Int)
+
+@external(erlang, "vectum_log_ffi", "try_reserve")
+fn try_reserve(queue_limit: Int) -> Bool
+
+@external(erlang, "vectum_log_ffi", "release")
+fn release() -> Nil
+
+@external(erlang, "vectum_log_ffi", "record_drop")
+fn record_drop() -> Nil
+
+@external(erlang, "vectum_log_ffi", "take_dropped")
+fn take_dropped() -> Int
+
+@external(erlang, "vectum_log_ffi", "worker_get")
+fn worker_get() -> Result(
+  #(process.Subject(log_worker.Message), process.Pid),
+  Nil,
+)
+
+@external(erlang, "vectum_log_ffi", "worker_alive")
+fn worker_alive(pid: process.Pid) -> Bool
+
+/// 登録済み logger worker を消す(テストの隔離用)。
+@external(erlang, "vectum_log_ffi", "worker_clear")
+pub fn clear_worker() -> Nil
+
+/// `[log]` 設定を適用する。ホットリロードからも呼ばれる。
+/// 既存の予約カウンタは維持する(処理中のレコードの解放と整合させるため)。
+pub fn configure(config: LogConfig) -> Nil {
+  configure_external(level_rank(config.level), config.async, config.queue_limit)
+}
+
+pub fn debug(fields: List(#(String, String))) -> Nil {
+  emit(config.Debug, fields)
+}
 
 pub fn info(fields: List(#(String, String))) -> Nil {
-  write("info", fields)
+  emit(config.Info, fields)
+}
+
+pub fn warn(fields: List(#(String, String))) -> Nil {
+  emit(config.Warn, fields)
 }
 
 pub fn error(fields: List(#(String, String))) -> Nil {
-  write("error", fields)
+  emit(config.Error, fields)
 }
 
-fn write(level: String, fields: List(#(String, String))) -> Nil {
-  let pairs = [
-    #("level", json.string(level)),
-    #("time", json.string(clock.now_rfc3339())),
-    ..to_json(fields)
-  ]
-  io.println(json.to_string(json.object(pairs)))
+fn emit(level: LogLevel, fields: List(#(String, String))) -> Nil {
+  let rank = level_rank(level)
+  let #(configured_rank, async, queue_limit) = config_get()
+  case rank >= configured_rank {
+    False -> Nil
+    True ->
+      case async {
+        False -> write_sync(level, fields)
+        True -> emit_async(level, fields, queue_limit)
+      }
+  }
 }
 
-fn to_json(fields: List(#(String, String))) -> List(#(String, json.Json)) {
-  list.map(fields, fn(pair) { #(pair.0, json.string(pair.1)) })
+fn emit_async(
+  level: LogLevel,
+  fields: List(#(String, String)),
+  queue_limit: Int,
+) -> Nil {
+  case worker_get() {
+    Error(_) -> write_fallback(level, fields)
+    Ok(#(subject, pid)) ->
+      case worker_alive(pid) {
+        False -> write_fallback(level, fields)
+        True ->
+          case try_reserve(queue_limit) {
+            False -> record_drop()
+            True ->
+              // 予約直後にワーカーが死んだ場合は枠を返して同期出力へ倒す。
+              case worker_alive(pid) {
+                False -> {
+                  release()
+                  write_fallback(level, fields)
+                }
+                True -> {
+                  let time = clock.now_rfc3339()
+                  let dropped = take_dropped()
+                  process.send(
+                    subject,
+                    log_worker.Record(
+                      level: level_name(level),
+                      time:,
+                      fields:,
+                      dropped:,
+                    ),
+                  )
+                  Nil
+                }
+              }
+          }
+      }
+  }
+}
+
+fn write_sync(level: LogLevel, fields: List(#(String, String))) -> Nil {
+  log_worker.write_line(level_name(level), clock.now_rfc3339(), fields)
+}
+
+fn write_fallback(level: LogLevel, fields: List(#(String, String))) -> Nil {
+  write_sync(level, fields)
+}
+
+/// 非同期ログをフラッシュする。同期モードでは何もせず True。
+/// 非同期モードでは Flush 要求を送り、呼出プロセスがそれ以前に送った
+/// レコードの処理完了を timeout_ms まで待つ。logger 不在/死亡/タイムアウトは
+/// 未出力のドロップ集計を同期出力して False を返す(ブロックは timeout 以内)。
+pub fn flush(timeout_ms: Int) -> Bool {
+  case config_get() {
+    #(_, False, _) -> True
+    #(_, True, _) ->
+      case worker_get() {
+        Error(_) -> flush_unavailable()
+        Ok(#(subject, pid)) ->
+          case worker_alive(pid) {
+            False -> flush_unavailable()
+            True -> flush_worker(subject, pid, timeout_ms)
+          }
+      }
+  }
+}
+
+type FlushOutcome {
+  Flushed
+  NotFlushed
+}
+
+fn flush_worker(
+  subject: process.Subject(log_worker.Message),
+  pid: process.Pid,
+  timeout_ms: Int,
+) -> Bool {
+  // Flush の返信は使い捨ての relay プロセスが受け取る。タイムアウト後に
+  // logger が遅れて返信しても、呼出プロセスのメールボックスへ未処理の
+  // メッセージを残さない(テスト間で mailbox を共有する場合の隔離)。
+  let handshake = process.new_subject()
+  let relay_pid =
+    process.spawn_unlinked(fn() {
+      let reply = process.new_subject()
+      process.send(handshake, reply)
+      let _ = process.receive_forever(reply)
+      Nil
+    })
+  case process.receive(handshake, 1000) {
+    Error(_) -> {
+      process.kill(relay_pid)
+      emit_pending_drops()
+      False
+    }
+    Ok(reply) -> {
+      let relay_monitor = process.monitor(relay_pid)
+      let logger_monitor = process.monitor(pid)
+      // Flush は呼出プロセス自身が送る。同一 sender → receiver の順序保証で、
+      // 直前までのログレコードが Flush より先に処理される。
+      process.send(subject, log_worker.Flush(reply))
+      let selector =
+        process.new_selector()
+        |> process.select_specific_monitor(relay_monitor, fn(down) {
+          case down {
+            process.ProcessDown(reason: process.Normal, ..) -> Flushed
+            _ -> NotFlushed
+          }
+        })
+        |> process.select_specific_monitor(logger_monitor, fn(_) { NotFlushed })
+      let outcome = process.selector_receive(selector, int.max(timeout_ms, 0))
+      process.demonitor_process(relay_monitor)
+      process.demonitor_process(logger_monitor)
+      process.kill(relay_pid)
+      case outcome {
+        Ok(Flushed) -> True
+        _ -> {
+          emit_pending_drops()
+          False
+        }
+      }
+    }
+  }
+}
+
+fn flush_unavailable() -> Bool {
+  emit_pending_drops()
+  False
+}
+
+fn emit_pending_drops() -> Nil {
+  case take_dropped() {
+    count if count > 0 -> log_worker.emit_dropped(count)
+    _ -> Nil
+  }
+}
+
+fn level_rank(level: LogLevel) -> Int {
+  case level {
+    config.Debug -> 0
+    config.Info -> 1
+    config.Warn -> 2
+    config.Error -> 3
+  }
+}
+
+fn level_name(level: LogLevel) -> String {
+  case level {
+    config.Debug -> "debug"
+    config.Info -> "info"
+    config.Warn -> "warn"
+    config.Error -> "error"
+  }
 }

@@ -152,6 +152,7 @@ pub fn reload_with(
       case current() {
         Error(_) -> {
           publish(next)
+          log.configure(next.log)
           log_reloaded(path, next)
           Ok(next)
         }
@@ -159,6 +160,7 @@ pub fn reload_with(
           case config.immutable_changes(previous, next) {
             [] -> {
               publish(next)
+              log.configure(next.log)
               log_reloaded(path, next)
               Ok(next)
             }

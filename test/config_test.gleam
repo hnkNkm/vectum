@@ -1,4 +1,5 @@
 import gleam/dict
+import gleam/int
 import gleam/list
 import gleam/option.{None, Some}
 import gleam/string
@@ -579,9 +580,9 @@ name = \"ok\"
 url = \"http://127.0.0.1/x\"
 "
   let assert Ok(parsed) = config.parse_with(toml, getenv)
-  assert list.any(parsed.warnings, fn(w) {
-    string.contains(w, "unknown config key at top level")
-    && string.contains(w, "log")
+  // `[log]` は既知セクションなので未知キー警告を出さない。
+  assert !list.any(parsed.warnings, fn(w) {
+    string.contains(w, "unknown config key") && string.contains(w, "log")
   })
   assert list.any(parsed.warnings, fn(w) {
     string.contains(w, "unknown config key at top level")
@@ -590,6 +591,116 @@ url = \"http://127.0.0.1/x\"
   assert list.any(parsed.warnings, fn(w) {
     string.contains(w, "unknown config key at top level")
     && string.contains(w, "bogus_top")
+  })
+}
+
+// --- [log] 設定 ---
+
+fn minimal_log_toml(log_section: String) -> String {
+  "[log]\n" <> log_section <> "\n[storage]\npath = \":memory:\"\n"
+}
+
+pub fn log_config_defaults_test() {
+  let assert Ok(parsed) =
+    config.parse_with("[storage]\npath = \":memory:\"\n", getenv)
+  assert parsed.log == config.LogConfig(config.Info, False, 1024)
+  assert parsed.log == config.default_log_config()
+  assert parsed.warnings == []
+}
+
+pub fn log_level_and_async_parse_test() {
+  list.each(
+    [
+      #("debug", config.Debug),
+      #("info", config.Info),
+      #("warn", config.Warn),
+      #("error", config.Error),
+    ],
+    fn(entry) {
+      let toml =
+        minimal_log_toml(
+          "level = \"" <> entry.0 <> "\"\nasync = true\nqueue_limit = 32",
+        )
+      let assert Ok(parsed) = config.parse_with(toml, getenv)
+      assert parsed.log == config.LogConfig(entry.1, True, 32)
+      assert parsed.warnings == []
+    },
+  )
+}
+
+pub fn log_queue_limit_bounds_test() {
+  let assert Ok(lower) =
+    config.parse_with(minimal_log_toml("queue_limit = 1"), getenv)
+  assert lower.log.queue_limit == 1
+  let assert Ok(upper) =
+    config.parse_with(minimal_log_toml("queue_limit = 65536"), getenv)
+  assert upper.log.queue_limit == 65_536
+  list.each([0, -1, 65_537], fn(value) {
+    let toml = minimal_log_toml("queue_limit = " <> int.to_string(value))
+    let assert Error(config.ConfigError(messages)) =
+      config.parse_with(toml, getenv)
+    assert list.any(messages, fn(message) {
+      string.contains(message, "log.queue_limit must be between 1 and 65536")
+    })
+  })
+}
+
+pub fn log_invalid_values_and_types_are_rejected_test() {
+  let bad_level = minimal_log_toml("level = \"INFO\"")
+  let assert Error(config.ConfigError(level_messages)) =
+    config.parse_with(bad_level, getenv)
+  assert list.any(level_messages, fn(message) {
+    string.contains(message, "log.level must be one of")
+    && string.contains(message, "INFO")
+  })
+  let bad_level_type = minimal_log_toml("level = 1")
+  let assert Error(config.ConfigError(type_messages)) =
+    config.parse_with(bad_level_type, getenv)
+  assert list.any(type_messages, fn(message) {
+    string.contains(message, "log.level must be")
+  })
+  let bad_async = minimal_log_toml("async = \"yes\"")
+  let assert Error(config.ConfigError(async_messages)) =
+    config.parse_with(bad_async, getenv)
+  assert list.any(async_messages, fn(message) {
+    string.contains(message, "log.async must be")
+  })
+  let bad_queue_type = minimal_log_toml("queue_limit = \"16\"")
+  let assert Error(config.ConfigError(queue_messages)) =
+    config.parse_with(bad_queue_type, getenv)
+  assert list.any(queue_messages, fn(message) {
+    string.contains(message, "log.queue_limit must be")
+  })
+  let unknown_key = minimal_log_toml("level = \"debug\"\nbogus = 1")
+  let assert Ok(parsed) = config.parse_with(unknown_key, getenv)
+  assert list.any(parsed.warnings, fn(warning) {
+    string.contains(warning, "unknown config key in [log]: bogus")
+  })
+}
+
+pub fn partial_loaders_ignore_log_section_test() {
+  let bad_log =
+    "\n[log]\nlevel = \"verbose\"\nasync = \"yes\"\nqueue_limit = 0\n"
+  let text = valid <> bad_log
+  // replay / retention / storage path の部分ローダーは [log] を解釈しない。
+  let assert Ok(replay) = config.parse_replay(text)
+  assert list.length(replay.routes) == 2
+  let assert Ok(#(storage_path, retention)) = config.parse_retention(text)
+  assert storage_path == ":memory:"
+  assert retention == storage.Retention(0, 0, 0)
+  let assert Ok(path) = config.parse_storage_path(text)
+  assert path == ":memory:"
+  // 完全な config としては [log] の不正値をまとめて拒否する。
+  let assert Error(config.ConfigError(messages)) =
+    config.parse_with(text, getenv)
+  assert list.any(messages, fn(message) {
+    string.contains(message, "log.level must be one of")
+  })
+  assert list.any(messages, fn(message) {
+    string.contains(message, "log.async must be")
+  })
+  assert list.any(messages, fn(message) {
+    string.contains(message, "log.queue_limit must be between 1 and 65536")
   })
 }
 

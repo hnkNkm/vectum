@@ -16,6 +16,7 @@ import vectum/destination_connections
 import vectum/destination_manager
 import vectum/dispatcher
 import vectum/ingest
+import vectum/log
 import vectum/metrics
 import vectum/registry
 import vectum/shutdown
@@ -155,6 +156,8 @@ fn cleanup_root_tree(session_pids: List(process.Pid)) -> Nil {
   destination_connections.clear_session_map()
   destination_connections.clear_manager_pid()
   config_store.clear_reloader()
+  log.clear_worker()
+  log.configure(config.default_log_config())
   Nil
 }
 
