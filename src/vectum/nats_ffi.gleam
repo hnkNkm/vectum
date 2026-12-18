@@ -71,3 +71,34 @@ pub fn auth_parts(auth: NatsAuth) -> #(String, String, String) {
     NatsUserPassAuth(username, password) -> #("", username, password)
   }
 }
+
+/// 永続 publish session を起動する。接続・再接続・keepalive・PING/PONG
+/// barrier は session プロセスが管理し、owner(manager) 死亡で終了する。
+@external(erlang, "vectum_nats_ffi", "session_start")
+pub fn session_start(
+  broker: String,
+  token: String,
+  username: String,
+  password: String,
+  owner: Pid,
+) -> Result(Pid, String)
+
+@external(erlang, "vectum_nats_ffi", "session_publish")
+pub fn session_publish(
+  pid: Pid,
+  subject: String,
+  payload: String,
+  timeout_ms: Int,
+) -> Result(Nil, PublishError)
+
+@external(erlang, "vectum_nats_ffi", "session_retire")
+pub fn session_retire(pid: Pid) -> Nil
+
+@external(erlang, "vectum_nats_ffi", "session_stop")
+pub fn session_stop(pid: Pid) -> Nil
+
+@external(erlang, "vectum_nats_ffi", "session_max_pending")
+pub fn session_max_pending() -> Int
+
+@external(erlang, "vectum_nats_ffi", "session_pending")
+pub fn session_pending(pid: Pid) -> Int

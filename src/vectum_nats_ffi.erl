@@ -6,7 +6,13 @@
     source_resume/1,
     source_is_alive/1,
     notify_worker/2,
-    publish/7
+    publish/7,
+    session_start/5,
+    session_publish/4,
+    session_retire/1,
+    session_stop/1,
+    session_max_pending/0,
+    session_pending/1
 ]).
 
 %% Minimal Core NATS client used by vectum/nats_source.gleam and
@@ -755,3 +761,869 @@ parse_non_negative_int(Bin) ->
     catch _:_ ->
         error
     end.
+
+%% ------------------------------------------------------------------
+%% Persistent publish session (multiplexed per connection identity)
+%% ------------------------------------------------------------------
+%%
+%% One session process owns a persistent TCP/TLS connection to one broker
+%% identity. Callers submit publish requests concurrently; each request is
+%% confirmed by a FIFO PING/PONG barrier sent right after its PUB frame.
+%% Requests are bounded (?SESSION_MAX_PENDING), confirmed in order, and
+%% never reported as Published after their deadline. Reconnect uses capped
+%% backoff 500..5000ms. Permanent auth/permission failures move the session
+%% into a failed_permanent state that rejects future requests permanently.
+%% The process monitors its manager owner and exits on owner DOWN.
+
+-define(SESSION_MAX_PENDING, 256).
+-define(SESSION_CONNECT_TIMEOUT_MS, 2000).
+-define(SESSION_HANDSHAKE_TIMEOUT_MS, 3000).
+
+session_start(Broker, Token, Username, Password, Owner)
+    when is_binary(Broker), is_binary(Token), is_binary(Username),
+         is_binary(Password), is_pid(Owner) ->
+    case vectum_transport_ffi:parse_broker(
+             Broker,
+             [{<<"nats">>, tcp, 4222}, {<<"tls">>, ssl, 4222}],
+             4222) of
+        {error, Reason} ->
+            {error, Reason};
+        {ok, Transport, Host, Port} ->
+            Pid = spawn(fun() ->
+                OwnerMon = erlang:monitor(process, Owner),
+                Cfg = #{
+                    broker => Broker,
+                    transport => Transport,
+                    host => Host,
+                    port => Port,
+                    token => Token,
+                    username => Username,
+                    password => Password,
+                    owner => Owner,
+                    owner_mon => OwnerMon
+                },
+                session_init(Cfg)
+            end),
+            {ok, Pid}
+    end;
+session_start(_, _, _, _, _) ->
+    {error, <<"invalid arguments">>}.
+
+session_max_pending() ->
+    ?SESSION_MAX_PENDING.
+
+session_retire(Pid) when is_pid(Pid) ->
+    Pid ! session_retire,
+    nil;
+session_retire(_) ->
+    nil.
+
+session_stop(Pid) when is_pid(Pid) ->
+    Pid ! session_stop,
+    nil;
+session_stop(_) ->
+    nil.
+
+session_pending(Pid) when is_pid(Pid) ->
+    Alias = erlang:alias(),
+    Ref = make_ref(),
+    Mon = erlang:monitor(process, Pid),
+    Pid ! {session_info, Alias, Ref},
+    receive
+        {session_info_reply, Ref, Count} ->
+            _ = erlang:demonitor(Mon, [flush]),
+            _ = erlang:unalias(Alias),
+            Count;
+        {'DOWN', Mon, process, Pid, _} ->
+            _ = erlang:unalias(Alias),
+            -1
+    after 1000 ->
+            _ = erlang:demonitor(Mon, [flush]),
+            _ = erlang:unalias(Alias),
+            -1
+    end;
+session_pending(_) ->
+    -1.
+
+session_publish(Pid, Subject, Payload, TimeoutMs)
+    when is_pid(Pid), is_binary(Subject), is_binary(Payload),
+         is_integer(TimeoutMs) ->
+    Deadline = now_ms() + max(TimeoutMs, 1),
+    Alias = erlang:alias(),
+    Mon = erlang:monitor(process, Pid),
+    Ref = make_ref(),
+    Pid ! {session_publish, self(), Alias, Ref, Subject, Payload, Deadline},
+    session_await_reply(Pid, Mon, Alias, Ref, Deadline);
+session_publish(_, _, _, _) ->
+    {error, {retryable, <<"invalid arguments">>}}.
+
+session_await_reply(Pid, Mon, Alias, Ref, Deadline) ->
+    Rem = Deadline - now_ms(),
+    receive
+        {session_reply, Ref, Result} ->
+            _ = erlang:demonitor(Mon, [flush]),
+            _ = erlang:unalias(Alias),
+            Result;
+        {'DOWN', Mon, process, Pid, _Reason} ->
+            _ = erlang:unalias(Alias),
+            {error, {retryable, <<"connect: connection unavailable">>}}
+    after clamp_timeout(Rem) ->
+            _ = erlang:demonitor(Mon, [flush]),
+            _ = erlang:unalias(Alias),
+            {error, timeout}
+    end.
+
+session_init(Cfg) ->
+    Owner = maps:get(owner, Cfg),
+    case erlang:is_process_alive(Owner) of
+        false ->
+            exit(normal);
+        true ->
+            Now = now_ms(),
+            St0 = #{
+                cfg => Cfg,
+                phase => backoff,
+                sock => undefined,
+                transport => undefined,
+                buf => <<>>,
+                server_max => 0,
+                pending => #{},
+                pmon => #{},
+                sendq => queue:new(),
+                inflight => queue:new(),
+                keepalive_pending => false,
+                keepalive_sent_at => 0,
+                last_ping_at => Now,
+                backoff_ms => ?RECONNECT_MIN_MS,
+                next_connect_at => Now,
+                handshake_deadline => 0,
+                handshake_started => 0,
+                retiring => false,
+                failed_reason => undefined
+            },
+            St1 = session_connect(St0),
+            session_loop(St1)
+    end.
+
+session_loop(St) ->
+    case maps:get(retiring, St) andalso maps:size(maps:get(pending, St)) =:= 0 of
+        true ->
+            close_session_socket(St),
+            exit(normal);
+        false ->
+            Timeout = session_timeout(St),
+            Sock = maps:get(sock, St),
+            Transport = maps:get(transport, St),
+            Cfg = maps:get(cfg, St),
+            Owner = maps:get(owner, Cfg),
+            OwnerMon = maps:get(owner_mon, Cfg),
+            receive
+                {session_publish, Caller, ReplyTo, Ref, Subject, Payload,
+                 Deadline} ->
+                    session_loop(session_handle_request(
+                        St, Caller, ReplyTo, Ref, Subject, Payload, Deadline));
+                session_retire ->
+                    session_loop(St#{retiring => true});
+                session_stop ->
+                    session_handle_stop(St);
+                {session_info, ReplyTo, InfoRef} ->
+                    ReplyTo ! {session_info_reply, InfoRef,
+                               maps:size(maps:get(pending, St))},
+                    session_loop(St);
+                {'DOWN', OwnerMon, process, Owner, _} ->
+                    close_session_socket(St),
+                    exit(normal);
+                {'DOWN', Mon, process, _Pid, _Reason} ->
+                    session_loop(session_caller_down(St, Mon));
+                {tcp, Sock, Data} when Transport =:= tcp, Sock =/= undefined ->
+                    session_loop(session_socket_data(St, Data));
+                {ssl, Sock, Data} when Transport =:= ssl, Sock =/= undefined ->
+                    session_loop(session_socket_data(St, Data));
+                {tcp_closed, Sock}
+                    when Transport =:= tcp, Sock =/= undefined ->
+                    session_loop(handle_disconnect(
+                        St, <<"connect: connection closed">>));
+                {ssl_closed, Sock}
+                    when Transport =:= ssl, Sock =/= undefined ->
+                    session_loop(handle_disconnect(
+                        St, <<"connect: connection closed">>));
+                {tcp_error, Sock, Reason}
+                    when Transport =:= tcp, Sock =/= undefined ->
+                    session_loop(handle_disconnect(
+                        St, sock_reason_bin(Reason)));
+                {ssl_error, Sock, Reason}
+                    when Transport =:= ssl, Sock =/= undefined ->
+                    session_loop(handle_disconnect(
+                        St, sock_reason_bin(Reason)));
+                _Other ->
+                    session_loop(St)
+            after Timeout ->
+                session_loop(session_tick(St))
+            end
+    end.
+
+session_handle_stop(St) ->
+    St1 = close_and_clear(St),
+    _ = fail_all_pending(St1, {error, {retryable,
+                                       <<"connect: connection closed">>}}),
+    exit(normal).
+
+session_handle_request(
+    St, Caller, ReplyTo, Ref, Subject, Payload, Deadline) ->
+    Now = now_ms(),
+    case maps:get(retiring, St) of
+        true ->
+            reply_session(ReplyTo, Ref, {error, {retryable,
+                                                  <<"connect: connection retired">>}}),
+            St;
+        false ->
+            Phase = maps:get(phase, St),
+            case Phase of
+                failed_permanent ->
+                    reply_session(ReplyTo, Ref,
+                        {error, {permanent, maps:get(failed_reason, St)}}),
+                    St;
+                backoff ->
+                    reply_session(ReplyTo, Ref,
+                        {error, {retryable, <<"connect: reconnecting">>}}),
+                    St;
+                _ when Deadline =< Now ->
+                    reply_session(ReplyTo, Ref, {error, timeout}),
+                    St;
+                _ ->
+                    case maps:size(maps:get(pending, St))
+                        >= ?SESSION_MAX_PENDING of
+                        true ->
+                            reply_session(ReplyTo, Ref,
+                                {error, {retryable,
+                                         <<"connection queue full">>}}),
+                            St;
+                        false ->
+                            Mon = erlang:monitor(process, Caller),
+                            Req = #{
+                                from => ReplyTo,
+                                mon => Mon,
+                                subject => Subject,
+                                payload => Payload,
+                                deadline => Deadline,
+                                sent => false
+                            },
+                            Pending2 = maps:put(
+                                Ref, Req, maps:get(pending, St)),
+                            Pmon2 = maps:put(Mon, Ref, maps:get(pmon, St)),
+                            St1 = St#{pending => Pending2, pmon => Pmon2},
+                            case Phase of
+                                active ->
+                                    send_nats_publish_now(St1, Ref);
+                                _ ->
+                                    Sendq2 = queue:in(
+                                        Ref, maps:get(sendq, St1)),
+                                    St1#{sendq => Sendq2}
+                            end
+                    end
+            end
+    end.
+
+session_caller_down(St, Mon) ->
+    case maps:take(Mon, maps:get(pmon, St)) of
+        error ->
+            St;
+        {Ref, Pmon2} ->
+            case maps:find(Ref, maps:get(pending, St)) of
+                error ->
+                    St#{pmon => Pmon2};
+                {ok, Req} ->
+                    case maps:get(sent, Req) of
+                        false ->
+                            St#{
+                                pmon => Pmon2,
+                                pending => maps:remove(
+                                    Ref, maps:get(pending, St))
+                            };
+                        true ->
+                            Req2 = Req#{from => undefined, mon => undefined},
+                            St#{
+                                pmon => Pmon2,
+                                pending => maps:put(
+                                    Ref, Req2, maps:get(pending, St))
+                            }
+                    end
+            end
+    end.
+
+session_socket_data(St, Data) ->
+    Buf = <<(maps:get(buf, St))/binary, Data/binary>>,
+    St1 = St#{buf => Buf},
+    case parse_session_lines(St1) of
+        {ok, St2} ->
+            case maps:get(sock, St2) of
+                undefined ->
+                    St2;
+                Sock2 ->
+                    Tr2 = maps:get(transport, St2),
+                    case vectum_transport_ffi:sock_setopts(
+                             Tr2, Sock2, [{active, once}]) of
+                        ok ->
+                            St2;
+                        {error, Reason} ->
+                            handle_disconnect(St2, sock_reason_bin(Reason))
+                    end
+            end;
+        {stop, St2} ->
+            St2;
+        {error, Reason} ->
+            handle_disconnect(St1, Reason)
+    end.
+
+parse_session_lines(St) ->
+    Buf = maps:get(buf, St),
+    case binary:match(Buf, <<"\r\n">>) of
+        nomatch ->
+            case byte_size(Buf) > ?MAX_LINE_BYTES of
+                true -> {error, <<"protocol: control line too long">>};
+                false -> {ok, St}
+            end;
+        {Pos, 2} ->
+            Line = binary:part(Buf, 0, Pos),
+            Rest = binary:part(Buf, Pos + 2, byte_size(Buf) - Pos - 2),
+            St1 = St#{buf => Rest},
+            case process_session_line(St1, Line) of
+                {ok, St2} -> parse_session_lines(St2);
+                {stop, St2} -> {stop, St2};
+                {error, Reason} -> {error, Reason}
+            end
+    end.
+
+process_session_line(St, <<"PING">>) ->
+    session_send_pong(St);
+process_session_line(St, <<"-ERR ", Err/binary>>) ->
+    session_server_error(St, Err);
+process_session_line(St, <<"-ERR">>) ->
+    session_server_error(St, <<>>);
+process_session_line(St, <<"INFO ", Json/binary>>) ->
+    Max = parse_info_max(Json, maps:get(server_max, St)),
+    session_info_phase(St#{server_max => Max});
+process_session_line(St, <<"INFO">>) ->
+    session_info_phase(St);
+process_session_line(St, <<"+OK">>) ->
+    {ok, St};
+process_session_line(St, <<"PONG">>) ->
+    session_pong(St);
+process_session_line(St, <<>>) ->
+    {ok, St};
+process_session_line(_St, _Line) ->
+    {error, <<"protocol: unexpected server line">>}.
+
+session_send_pong(St) ->
+    case maps:get(sock, St) of
+        undefined ->
+            {ok, St};
+        _ ->
+            case vectum_transport_ffi:sock_send_state(St, <<"PONG\r\n">>) of
+                ok ->
+                    {ok, St};
+                {error, Reason} ->
+                    {stop, handle_disconnect(St, sock_reason_bin(Reason))}
+            end
+    end.
+
+session_info_phase(St) ->
+    case maps:get(phase, St) of
+        await_info ->
+            Cfg = maps:get(cfg, St),
+            ConnectJson = connect_json_parts(
+                maps:get(token, Cfg),
+                maps:get(username, Cfg),
+                maps:get(password, Cfg)),
+            Frame = iolist_to_binary([
+                <<"CONNECT ">>, ConnectJson, <<"\r\nPING\r\n">>
+            ]),
+            case vectum_transport_ffi:sock_send_state(St, Frame) of
+                ok ->
+                    {ok, St#{phase => await_pong}};
+                {error, Reason} ->
+                    {stop, handle_disconnect(St, sock_reason_bin(Reason))}
+            end;
+        _ ->
+            {ok, St}
+    end.
+
+session_pong(St) ->
+    case maps:get(phase, St) of
+        await_pong ->
+            handshake_complete(St);
+        active ->
+            active_pong(St);
+        _ ->
+            {ok, St}
+    end.
+
+handshake_complete(St) ->
+    Now = now_ms(),
+    St1 = St#{
+        phase => active,
+        backoff_ms => ?RECONNECT_MIN_MS,
+        keepalive_pending => false,
+        keepalive_sent_at => 0,
+        last_ping_at => Now,
+        handshake_deadline => 0
+    },
+    St2 = flush_sendq(St1),
+    case maps:get(phase, St2) of
+        active -> {ok, St2};
+        _ -> {stop, St2}
+    end.
+
+active_pong(St) ->
+    case queue:out(maps:get(inflight, St)) of
+        {empty, _} ->
+            {ok, St};
+        {{value, {keepalive, _SentAt}}, Q2} ->
+            {ok, St#{
+                inflight => Q2,
+                keepalive_pending => false,
+                keepalive_sent_at => 0
+            }};
+        {{value, {pub, Ref}}, Q2} ->
+            St1 = St#{inflight => Q2},
+            case maps:find(Ref, maps:get(pending, St1)) of
+                error ->
+                    {ok, St1};
+                {ok, Req} ->
+                    Now = now_ms(),
+                    case Now >= maps:get(deadline, Req) of
+                        true ->
+                            St2 = close_and_clear(St1),
+                            St3 = finish_pending(
+                                St2, Ref, {error, timeout}),
+                            St4 = fail_all_pending(St3, {error, {retryable,
+                                <<"connect: response timeout">>}}),
+                            {stop, enter_backoff(St4)};
+                        false ->
+                            St2 = finish_pending(St1, Ref, {ok, nil}),
+                            {ok, St2}
+                    end
+            end
+    end.
+
+session_server_error(St, ErrRaw) ->
+    Class = classify_server_error_typed(ErrRaw),
+    case maps:get(phase, St) of
+        await_info ->
+            session_handshake_error(St, Class);
+        await_pong ->
+            session_handshake_error(St, Class);
+        active ->
+            session_active_error(St, Class);
+        _ ->
+            {ok, St}
+    end.
+
+session_handshake_error(St, Class) ->
+    St1 = close_and_clear(St),
+    case Class of
+        {permanent, Clean} ->
+            St2 = fail_all_pending(St1, {error, {permanent, Clean}}),
+            {stop, St2#{
+                phase => failed_permanent,
+                failed_reason => Clean
+            }};
+        {retryable, Reason} ->
+            St2 = fail_all_pending(St1, {error, {retryable, Reason}}),
+            {stop, enter_backoff(St2)}
+    end.
+
+session_active_error(St, Class) ->
+    St1 = close_and_clear(St),
+    case Class of
+        {permanent, Clean} ->
+            St2 = fail_all_pending(St1, {error, {permanent, Clean}}),
+            {stop, St2#{
+                phase => failed_permanent,
+                failed_reason => Clean
+            }};
+        {retryable, Reason} ->
+            St2 = case oldest_unconfirmed_publish(St1) of
+                none ->
+                    fail_all_pending(St1, {error, {retryable, Reason}});
+                {ok, Ref} ->
+                    StA = finish_pending(
+                        St1, Ref, {error, {retryable, Reason}}),
+                    fail_all_pending(StA, {error, {retryable,
+                        <<"connect: connection closed">>}})
+            end,
+            {stop, enter_backoff(St2)}
+    end.
+
+oldest_unconfirmed_publish(St) ->
+    find_first_pub(
+        queue:to_list(maps:get(inflight, St)),
+        maps:get(pending, St)).
+
+find_first_pub([], _Pending) ->
+    none;
+find_first_pub([{pub, Ref} | Rest], Pending) ->
+    case maps:is_key(Ref, Pending) of
+        true -> {ok, Ref};
+        false -> find_first_pub(Rest, Pending)
+    end;
+find_first_pub([_ | Rest], Pending) ->
+    find_first_pub(Rest, Pending).
+
+send_nats_publish_now(St, Ref) ->
+    case maps:find(Ref, maps:get(pending, St)) of
+        error ->
+            St;
+        {ok, Req} ->
+            Now = now_ms(),
+            Deadline = maps:get(deadline, Req),
+            case Deadline =< Now of
+                true ->
+                    finish_pending(St, Ref, {error, timeout});
+                false ->
+                    Payload = maps:get(payload, Req),
+                    Size = byte_size(Payload),
+                    Max = maps:get(server_max, St),
+                    case Max > 0 andalso Size > Max of
+                        true ->
+                            finish_pending(St, Ref, {error, {permanent,
+                                <<"payload exceeds server max_payload">>}});
+                        false ->
+                            Subject = maps:get(subject, Req),
+                            Frame = iolist_to_binary([
+                                <<"PUB ">>, Subject, <<" ">>,
+                                integer_to_binary(Size), <<"\r\n">>,
+                                Payload, <<"\r\nPING\r\n">>
+                            ]),
+                            case vectum_transport_ffi:sock_send_state(
+                                     St, Frame) of
+                                ok ->
+                                    Pending2 = maps:put(
+                                        Ref, Req#{sent => true},
+                                        maps:get(pending, St)),
+                                    Inflight2 = queue:in(
+                                        {pub, Ref}, maps:get(inflight, St)),
+                                    St#{
+                                        pending => Pending2,
+                                        inflight => Inflight2
+                                    };
+                                {error, Reason} ->
+                                    handle_disconnect(
+                                        St, sock_reason_bin(Reason))
+                            end
+                    end
+            end
+    end.
+
+flush_sendq(St) ->
+    Refs = queue:to_list(maps:get(sendq, St)),
+    St0 = St#{sendq => queue:new()},
+    lists:foldl(fun(Ref, Acc) ->
+        case maps:get(sock, Acc) of
+            undefined ->
+                Acc;
+            _ ->
+                case maps:get(phase, Acc) of
+                    active ->
+                        case maps:is_key(Ref, maps:get(pending, Acc)) of
+                            true -> send_nats_publish_now(Acc, Ref);
+                            false -> Acc
+                        end;
+                    _ ->
+                        Acc
+                end
+        end
+    end, St0, Refs).
+
+session_tick(St) ->
+    Now = now_ms(),
+    case maps:get(phase, St) of
+        backoff ->
+            case Now >= maps:get(next_connect_at, St) of
+                true -> session_connect(St);
+                false -> St
+            end;
+        failed_permanent ->
+            St;
+        await_info ->
+            session_tick_handshake(St, Now);
+        await_pong ->
+            session_tick_handshake(St, Now);
+        active ->
+            session_tick_active(St, Now)
+    end.
+
+session_tick_handshake(St, Now) ->
+    St1 = expire_queued_pending(St, Now),
+    case maps:get(phase, St1) of
+        Phase when Phase =:= await_info; Phase =:= await_pong ->
+            Deadline = maps:get(handshake_deadline, St1),
+            case Now >= Deadline of
+                false ->
+                    St1;
+                true ->
+                    MaxPending = max_pending_deadline(St1),
+                    case MaxPending > Now of
+                        true ->
+                            St1#{handshake_deadline => MaxPending};
+                        false ->
+                            handle_disconnect(St1, <<"connect: timeout">>)
+                    end
+            end;
+        _ ->
+            St1
+    end.
+
+session_tick_active(St, Now) ->
+    St1 = expire_queued_pending(St, Now),
+    Pending = maps:get(pending, St1),
+    SentExpired = [
+        Ref
+        || {Ref, Req} <- maps:to_list(Pending),
+           maps:get(sent, Req) =:= true,
+           maps:get(deadline, Req) =< Now
+    ],
+    case SentExpired of
+        [_ | _] ->
+            St2 = lists:foldl(fun(Ref, Acc) ->
+                finish_pending(Acc, Ref, {error, timeout})
+            end, St1, SentExpired),
+            St3 = close_and_clear(St2),
+            St4 = fail_all_pending(St3, {error, {retryable,
+                <<"connect: response timeout">>}}),
+            enter_backoff(St4);
+        [] ->
+            session_tick_keepalive(St1, Now)
+    end.
+
+session_tick_keepalive(St, Now) ->
+    KeepPending = maps:get(keepalive_pending, St),
+    KeepSentAt = maps:get(keepalive_sent_at, St),
+    case KeepPending
+        andalso (Now - KeepSentAt) >= ?KEEPALIVE_PONG_TIMEOUT_MS of
+        true ->
+            handle_disconnect(St, <<"connect: ping timeout">>);
+        false ->
+            LastPing = maps:get(last_ping_at, St),
+            case (not KeepPending)
+                andalso (Now - LastPing) >= ?KEEPALIVE_PING_MS of
+                true ->
+                    case vectum_transport_ffi:sock_send_state(
+                             St, <<"PING\r\n">>) of
+                        ok ->
+                            Inflight2 = queue:in(
+                                {keepalive, Now}, maps:get(inflight, St)),
+                            St#{
+                                inflight => Inflight2,
+                                keepalive_pending => true,
+                                keepalive_sent_at => Now,
+                                last_ping_at => Now
+                            };
+                        {error, Reason} ->
+                            handle_disconnect(St, sock_reason_bin(Reason))
+                    end;
+                false ->
+                    St
+            end
+    end.
+
+expire_queued_pending(St, Now) ->
+    Pending = maps:get(pending, St),
+    Expired = [
+        Ref
+        || {Ref, Req} <- maps:to_list(Pending),
+           maps:get(sent, Req) =:= false,
+           maps:get(deadline, Req) =< Now
+    ],
+    lists:foldl(fun(Ref, Acc) ->
+        finish_pending(Acc, Ref, {error, timeout})
+    end, St, Expired).
+
+max_pending_deadline(St) ->
+    lists:foldl(fun({_Ref, Req}, Max) ->
+        erlang:max(Max, maps:get(deadline, Req))
+    end, 0, maps:to_list(maps:get(pending, St))).
+
+session_connect(St) ->
+    Cfg = maps:get(cfg, St),
+    case vectum_transport_ffi:connect_broker(
+             Cfg, ?SESSION_CONNECT_TIMEOUT_MS, 5000) of
+        {error, Reason} ->
+            Err = connect_error_result(Reason),
+            St1 = fail_all_pending(St, Err),
+            enter_backoff(St1);
+        {ok, Tr, Sock} ->
+            Now = now_ms(),
+            St1 = St#{
+                transport => Tr,
+                sock => Sock,
+                buf => <<>>,
+                server_max => 0,
+                phase => await_info,
+                handshake_deadline => Now + ?HANDSHAKE_TIMEOUT_MS,
+                handshake_started => Now,
+                next_connect_at => 0
+            },
+            case vectum_transport_ffi:sock_setopts(
+                     Tr, Sock, [{active, once}]) of
+                ok ->
+                    St1;
+                {error, SetOptReason} ->
+                    vectum_transport_ffi:close_sock(Tr, Sock),
+                    St2 = close_and_clear(St1),
+                    St3 = fail_all_pending(St2, {error, {retryable,
+                        sock_reason_bin(SetOptReason)}}),
+                    enter_backoff(St3)
+            end
+    end.
+
+connect_error_result(Reason) ->
+    case vectum_transport_ffi:publish_connect_error(Reason) of
+        timeout -> {error, timeout};
+        {retryable, Bin} -> {error, {retryable, Bin}}
+    end.
+
+handle_disconnect(St, ReasonBin) ->
+    St1 = close_and_clear(St),
+    St2 = fail_all_pending(St1, {error, {retryable, ReasonBin}}),
+    enter_backoff(St2).
+
+enter_backoff(St) ->
+    Delay = maps:get(backoff_ms, St),
+    Next = now_ms() + Delay,
+    NewBackoff = vectum_transport_ffi:increase_backoff(
+        Delay, ?RECONNECT_MAX_MS),
+    St#{
+        phase => backoff,
+        sock => undefined,
+        transport => undefined,
+        buf => <<>>,
+        pending => maps:get(pending, St),
+        sendq => queue:new(),
+        inflight => queue:new(),
+        keepalive_pending => false,
+        keepalive_sent_at => 0,
+        next_connect_at => Next,
+        backoff_ms => NewBackoff,
+        handshake_deadline => 0
+    }.
+
+close_and_clear(St) ->
+    close_session_socket(St),
+    St#{sock => undefined, transport => undefined, buf => <<>>}.
+
+close_session_socket(St) ->
+    case maps:get(sock, St) of
+        undefined ->
+            ok;
+        Sock ->
+            vectum_transport_ffi:close_sock(maps:get(transport, St), Sock)
+    end.
+
+fail_all_pending(St, Result) ->
+    Pending = maps:get(pending, St),
+    St1 = maps:fold(fun(Ref, Req, Acc) ->
+        Mon = maps:get(mon, Req),
+        case Mon of
+            undefined -> ok;
+            _ -> _ = erlang:demonitor(Mon, [flush]), ok
+        end,
+        case maps:get(from, Req) of
+            undefined -> ok;
+            From -> From ! {session_reply, Ref, Result}
+        end,
+        Acc
+    end, St, Pending),
+    St1#{
+        pending => #{},
+        pmon => #{},
+        sendq => queue:new(),
+        inflight => queue:new(),
+        keepalive_pending => false,
+        keepalive_sent_at => 0
+    }.
+
+finish_pending(St, Ref, Result) ->
+    case maps:take(Ref, maps:get(pending, St)) of
+        error ->
+            St;
+        {Req, Pending2} ->
+            Mon = maps:get(mon, Req),
+            Pmon2 = case Mon of
+                undefined -> maps:get(pmon, St);
+                _ ->
+                    _ = erlang:demonitor(Mon, [flush]),
+                    maps:remove(Mon, maps:get(pmon, St))
+            end,
+            case maps:get(from, Req) of
+                undefined -> ok;
+                From -> From ! {session_reply, Ref, Result}
+            end,
+            St#{pending => Pending2, pmon => Pmon2}
+    end.
+
+reply_session(From, Ref, Result) ->
+    From ! {session_reply, Ref, Result},
+    ok.
+
+session_timeout(St) ->
+    Now = now_ms(),
+    case maps:get(phase, St) of
+        backoff ->
+            erlang:max(maps:get(next_connect_at, St) - Now, 0);
+        failed_permanent ->
+            60000;
+        await_info ->
+            handshake_timeout(St, Now);
+        await_pong ->
+            handshake_timeout(St, Now);
+        active ->
+            active_timeout(St, Now)
+    end.
+
+handshake_timeout(St, Now) ->
+    PendingTimes = [
+        maps:get(deadline, Req) - Now
+        || {_Ref, Req} <- maps:to_list(maps:get(pending, St))
+    ],
+    Candidates = [maps:get(handshake_deadline, St) - Now | PendingTimes],
+    clamp_timeout(min_timeout(Candidates, 60000)).
+
+active_timeout(St, Now) ->
+    PendingTimes = [
+        maps:get(deadline, Req) - Now
+        || {_Ref, Req} <- maps:to_list(maps:get(pending, St))
+    ],
+    KeepTime = case maps:get(keepalive_pending, St) of
+        true ->
+            (maps:get(keepalive_sent_at, St)
+                + ?KEEPALIVE_PONG_TIMEOUT_MS) - Now;
+        false ->
+            (maps:get(last_ping_at, St)
+                + ?KEEPALIVE_PING_MS) - Now
+    end,
+    clamp_timeout(min_timeout([KeepTime | PendingTimes], 60000)).
+
+min_timeout([], Default) ->
+    Default;
+min_timeout(List, Default) ->
+    min(Default, lists:min(List)).
+
+clamp_timeout(T) when T < 0 -> 0;
+clamp_timeout(T) -> T.
+
+parse_info_max(Json, Default) ->
+    case catch json:decode(Json) of
+        #{<<"max_payload">> := Max} when is_integer(Max), Max > 0 ->
+            Max;
+        _ ->
+            Default
+    end.
+
+sock_reason_bin(Reason) ->
+    iolist_to_binary([
+        <<"connect: ">>, vectum_transport_ffi:format_reason(Reason)
+    ]).
+
+now_ms() ->
+    vectum_transport_ffi:now_ms().

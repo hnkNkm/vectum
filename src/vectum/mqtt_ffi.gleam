@@ -84,3 +84,37 @@ pub fn auth_parts(auth: MqttAuth) -> #(String, String) {
     MqttUserPassAuth(username, password) -> #(username, password)
   }
 }
+
+/// 永続 publish session を起動する。接続・再接続・keepalive・PUBACK/QoS0
+/// barrier は session プロセスが管理し、owner(manager) 死亡で終了する。
+@external(erlang, "vectum_mqtt_ffi", "session_start")
+pub fn session_start(
+  broker: String,
+  username: String,
+  password: String,
+  client_id: String,
+  keepalive: Int,
+  owner: Pid,
+) -> Result(Pid, String)
+
+@external(erlang, "vectum_mqtt_ffi", "session_publish")
+pub fn session_publish(
+  pid: Pid,
+  topic: String,
+  payload: String,
+  qos: Int,
+  retain: Bool,
+  timeout_ms: Int,
+) -> Result(Nil, PublishError)
+
+@external(erlang, "vectum_mqtt_ffi", "session_retire")
+pub fn session_retire(pid: Pid) -> Nil
+
+@external(erlang, "vectum_mqtt_ffi", "session_stop")
+pub fn session_stop(pid: Pid) -> Nil
+
+@external(erlang, "vectum_mqtt_ffi", "session_max_pending")
+pub fn session_max_pending() -> Int
+
+@external(erlang, "vectum_mqtt_ffi", "session_pending")
+pub fn session_pending(pid: Pid) -> Int

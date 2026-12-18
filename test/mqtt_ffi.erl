@@ -21,7 +21,8 @@
     clear_published/1,
     pubacks/1,
     clear_pubacks/1,
-    pingreqs/1
+    pingreqs/1,
+    send_puback/2
 ]).
 
 %% Self-contained fake MQTT 3.1.1 broker for deterministic tests.
@@ -123,6 +124,11 @@ clear_pubacks(Port) ->
 
 pingreqs(Port) ->
     call(Port, pingreqs).
+
+%% Test-only: inject a raw PUBACK for a client QoS1 packet id (used with
+%% no_puback mode to control ack ordering deterministically).
+send_puback(Port, PacketId) when is_integer(PacketId), PacketId >= 0, PacketId =< 65535 ->
+    call(Port, {send_raw, <<16#40, 2, PacketId:16/big>>}).
 
 ensure_table() ->
     case ets:info(?TAB) of

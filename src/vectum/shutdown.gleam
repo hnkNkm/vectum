@@ -81,6 +81,34 @@ pub fn install_handler(on_shutdown: fn() -> Nil, on_reload: fn() -> Nil) -> Nil
 
 const default_grace_ms = 10_000
 
+@external(erlang, "vectum_destination_ffi", "shutdown_hook_put")
+fn hook_put(hook: fn(Int) -> Nil) -> Nil
+
+@external(erlang, "vectum_destination_ffi", "shutdown_hook_get")
+fn hook_get() -> Result(fn(Int) -> Nil, Nil)
+
+@external(erlang, "vectum_destination_ffi", "shutdown_hook_clear")
+fn hook_clear() -> Nil
+
+/// drain 完了後に実行する shutdown hook を登録する。destination manager は
+/// ここに永続 session の停止処理を登録し、worker drain 中は session を
+/// 閉じず、drain 後に残り猶予内で閉じる。
+pub fn install_post_drain_hook(hook: fn(Int) -> Nil) -> Nil {
+  hook_put(hook)
+}
+
+pub fn clear_post_drain_hook() -> Nil {
+  hook_clear()
+}
+
+/// 登録済み post-drain hook を残り猶予 (ms) 付きで実行する。
+pub fn run_post_drain_hook(remaining_ms: Int) -> Nil {
+  case hook_get() {
+    Ok(hook) -> hook(int.max(remaining_ms, 0))
+    Error(_) -> Nil
+  }
+}
+
 @external(erlang, "vectum_ffi", "monotonic_ms")
 fn monotonic_ms() -> Int
 
@@ -122,7 +150,11 @@ pub fn run_shutdown_sequence() -> Nil {
     #("active_tasks", int.to_string(active_tasks())),
   ])
   // 締切は monotonic 基準。wall-clock (NTP ステップ) の影響を受けない。
-  wait_for_drain(monotonic_ms() + grace_ms())
+  let deadline = monotonic_ms() + grace_ms()
+  wait_for_drain(deadline)
+  // 配送ワーカーの drain が完了してから永続 destination session を閉じる。
+  // 残り猶予を超えない範囲で socket close / exit を待つ。
+  run_post_drain_hook(int.max(deadline - monotonic_ms(), 0))
   log.info([#("msg", "shutdown_complete")])
   env.halt(0)
 }
@@ -139,7 +171,7 @@ pub fn draining_complete() -> Bool {
   && active_tasks() <= 0
 }
 
-fn wait_for_drain(deadline_ms: Int) -> Nil {
+pub fn wait_for_drain(deadline_ms: Int) -> Nil {
   case draining_complete() || monotonic_ms() >= deadline_ms {
     True -> Nil
     False -> {

@@ -20,7 +20,8 @@
     subscribes/1,
     published/1,
     clear_published/1,
-    pongs/1
+    pongs/1,
+    set_mode/2
 ]).
 
 %% Self-contained fake Core NATS server for deterministic tests.
@@ -114,6 +115,14 @@ clear_published(Port) ->
 
 pongs(Port) ->
     call(Port, pongs).
+
+%% Test-only: switch the mode of already-connected client connections
+%% (e.g. normal -> no_pong after the handshake PONG so the next publish
+%% barrier PING is ignored).
+set_mode(Port, Mode) when is_binary(Mode) ->
+    call(Port, {set_mode, binary_to_existing_atom(Mode, utf8)});
+set_mode(Port, Mode) when is_atom(Mode) ->
+    call(Port, {set_mode, Mode}).
 
 ensure_table() ->
     case ets:info(?TAB) of
@@ -250,6 +259,9 @@ handle_call(clear_published, State) ->
     {ok, State#{published => []}};
 handle_call(pongs, State) ->
     {maps:get(pongs, State), State};
+handle_call({set_mode, Mode}, State) ->
+    broadcast(State, {set_mode, Mode}),
+    {ok, State#{mode => Mode}};
 handle_call({publish, Subject, Reply, Payload}, State) ->
     broadcast(State, {deliver, Subject, Reply, Payload}),
     {ok, State};
@@ -351,6 +363,8 @@ conn_loop(Sock, Main, Buf, Pending, Subs, Mode) ->
             _ = gen_tcp:close(Sock),
             Main ! {conn_closed, self()},
             ok;
+        {set_mode, NewMode} ->
+            conn_loop(Sock, Main, Buf, Pending, Subs, NewMode);
         {tcp_closed, Sock} ->
             Main ! {conn_closed, self()},
             ok;
