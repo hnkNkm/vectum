@@ -138,6 +138,26 @@ pub fn default_getenv(name: String) -> Result(String, Nil) {
   env.get(name)
 }
 
+fn read_config_text(path: String) -> Result(String, ConfigError) {
+  case simplifile.read(path) {
+    Ok(text) -> Ok(text)
+    Error(error) ->
+      Error(
+        ConfigError([
+          "failed to read config " <> path <> ": " <> string.inspect(error),
+        ]),
+      )
+  }
+}
+
+fn parse_toml_doc(text: String) -> Result(Dict(String, Toml), ConfigError) {
+  case tom.parse(text) {
+    Error(error) ->
+      Error(ConfigError(["invalid TOML: " <> string.inspect(error)]))
+    Ok(doc) -> Ok(doc)
+  }
+}
+
 pub fn load(path: String) -> Result(Config, ConfigError) {
   load_with(path, default_getenv)
 }
@@ -146,40 +166,22 @@ pub fn load_with(
   path: String,
   getenv: fn(String) -> Result(String, Nil),
 ) -> Result(Config, ConfigError) {
-  case simplifile.read(path) {
-    Ok(text) -> parse_with(text, getenv)
-    Error(error) ->
-      Error(
-        ConfigError([
-          "failed to read config " <> path <> ": " <> string.inspect(error),
-        ]),
-      )
-  }
+  use text <- result.try(read_config_text(path))
+  parse_with(text, getenv)
 }
 
 /// dead-letter 系コマンド用に `[storage] path` だけ読む。
 /// webhook secret などの無関係な検証エラーで操作不能にならないようにする。
 pub fn load_storage_path(path: String) -> Result(String, ConfigError) {
-  case simplifile.read(path) {
-    Error(error) ->
-      Error(
-        ConfigError([
-          "failed to read config " <> path <> ": " <> string.inspect(error),
-        ]),
-      )
-    Ok(text) -> parse_storage_path(text)
-  }
+  use text <- result.try(read_config_text(path))
+  parse_storage_path(text)
 }
 
 pub fn parse_storage_path(text: String) -> Result(String, ConfigError) {
-  case tom.parse(text) {
-    Error(error) ->
-      Error(ConfigError(["invalid TOML: " <> string.inspect(error)]))
-    Ok(doc) ->
-      case decode_storage(doc) {
-        Ok(storage) -> Ok(storage.path)
-        Error(messages) -> Error(ConfigError(messages))
-      }
+  use doc <- result.try(parse_toml_doc(text))
+  case decode_storage(doc) {
+    Ok(storage) -> Ok(storage.path)
+    Error(messages) -> Error(ConfigError(messages))
   }
 }
 
@@ -191,11 +193,8 @@ pub fn parse_with(
   text: String,
   getenv: fn(String) -> Result(String, Nil),
 ) -> Result(Config, ConfigError) {
-  case tom.parse(text) {
-    Error(error) ->
-      Error(ConfigError(["invalid TOML: " <> string.inspect(error)]))
-    Ok(doc) -> decode_config(doc, getenv)
-  }
+  use doc <- result.try(parse_toml_doc(text))
+  decode_config(doc, getenv)
 }
 
 pub fn find_source(config: Config, name: String) -> Result(Source, Nil) {
@@ -439,23 +438,13 @@ fn retention_days(
 /// `hmac_secret_env` / `auth_bearer_env` が参照する環境変数は解決しない
 /// (`prune` / dead 系と同じく secret 不要)。
 pub fn load_replay(path: String) -> Result(ReplayConfig, ConfigError) {
-  case simplifile.read(path) {
-    Error(error) ->
-      Error(
-        ConfigError([
-          "failed to read config " <> path <> ": " <> string.inspect(error),
-        ]),
-      )
-    Ok(text) -> parse_replay(text)
-  }
+  use text <- result.try(read_config_text(path))
+  parse_replay(text)
 }
 
 pub fn parse_replay(text: String) -> Result(ReplayConfig, ConfigError) {
-  case tom.parse(text) {
-    Error(error) ->
-      Error(ConfigError(["invalid TOML: " <> string.inspect(error)]))
-    Ok(doc) -> decode_replay(doc)
-  }
+  use doc <- result.try(parse_toml_doc(text))
+  decode_replay(doc)
 }
 
 fn decode_replay(doc: Dict(String, Toml)) -> Result(ReplayConfig, ConfigError) {
@@ -519,32 +508,20 @@ fn validate_replay(
 pub fn load_retention(
   path: String,
 ) -> Result(#(String, Retention), ConfigError) {
-  case simplifile.read(path) {
-    Error(error) ->
-      Error(
-        ConfigError([
-          "failed to read config " <> path <> ": " <> string.inspect(error),
-        ]),
-      )
-    Ok(text) -> parse_retention(text)
-  }
+  use text <- result.try(read_config_text(path))
+  parse_retention(text)
 }
 
 pub fn parse_retention(
   text: String,
 ) -> Result(#(String, Retention), ConfigError) {
-  case tom.parse(text) {
-    Error(error) ->
-      Error(ConfigError(["invalid TOML: " <> string.inspect(error)]))
-    Ok(doc) ->
-      case decode_storage(doc), decode_retention(doc) {
-        Ok(storage_config), Ok(retention) ->
-          Ok(#(storage_config.path, retention))
-        Error(storage_messages), Error(retention_messages) ->
-          Error(ConfigError(list.append(storage_messages, retention_messages)))
-        Error(messages), Ok(_) -> Error(ConfigError(messages))
-        Ok(_), Error(messages) -> Error(ConfigError(messages))
-      }
+  use doc <- result.try(parse_toml_doc(text))
+  case decode_storage(doc), decode_retention(doc) {
+    Ok(storage_config), Ok(retention) -> Ok(#(storage_config.path, retention))
+    Error(storage_messages), Error(retention_messages) ->
+      Error(ConfigError(list.append(storage_messages, retention_messages)))
+    Error(messages), Ok(_) -> Error(ConfigError(messages))
+    Ok(_), Error(messages) -> Error(ConfigError(messages))
   }
 }
 
@@ -1760,7 +1737,7 @@ fn validate_source(source: Source) -> List(String) {
           validate_type_from_json(source.type_from_json, label),
           validate_type_selector("type_fixed", source.type_fixed, label),
         )
-      let broker_errors = validate_nats_broker(broker, label)
+      let broker_errors = validate_broker(broker, label, nats_broker_spec)
       let subject_errors =
         validate_nats_subject(subject, label <> " subject", True)
       let queue_errors = validate_nats_queue_group(queue_group, label)
@@ -1786,7 +1763,7 @@ fn validate_source(source: Source) -> List(String) {
           validate_type_from_json(source.type_from_json, label),
           validate_type_selector("type_fixed", source.type_fixed, label),
         )
-      let broker_errors = validate_mqtt_broker(broker, label)
+      let broker_errors = validate_broker(broker, label, mqtt_broker_spec)
       let topic_errors =
         validate_mqtt_topic(topic, label <> " topic filter", True)
       let qos_errors = validate_mqtt_qos(qos, label)
@@ -1844,7 +1821,31 @@ fn validate_type_from_json(
   }
 }
 
-fn validate_nats_broker(broker: String, subject: String) -> List(String) {
+type BrokerSpec {
+  BrokerSpec(
+    schemes: List(String),
+    schemes_label: String,
+    credential_hint: String,
+  )
+}
+
+const nats_broker_spec = BrokerSpec(
+  schemes: ["nats", "tls"],
+  schemes_label: "nats or tls",
+  credential_hint: "use token_env or password_env",
+)
+
+const mqtt_broker_spec = BrokerSpec(
+  schemes: ["mqtt", "mqtts"],
+  schemes_label: "mqtt or mqtts",
+  credential_hint: "use username and password_env",
+)
+
+fn validate_broker(
+  broker: String,
+  subject: String,
+  spec: BrokerSpec,
+) -> List(String) {
   case has_control_or_whitespace(broker) {
     True -> [subject <> " broker URL must not contain whitespace"]
     False ->
@@ -1852,19 +1853,25 @@ fn validate_nats_broker(broker: String, subject: String) -> List(String) {
         Error(_) -> [subject <> " has invalid broker URL"]
         Ok(parsed) -> {
           let scheme_errors = case parsed.scheme {
-            Some("nats") | Some("tls") -> []
-            Some(scheme) -> [
-              subject
-              <> " broker URL scheme must be nats or tls, got "
-              <> scheme,
-            ]
+            Some(scheme) ->
+              case list.contains(spec.schemes, scheme) {
+                True -> []
+                False -> [
+                  subject
+                  <> " broker URL scheme must be "
+                  <> spec.schemes_label
+                  <> ", got "
+                  <> scheme,
+                ]
+              }
             None -> [subject <> " has invalid broker URL"]
           }
           let userinfo_errors = case parsed.userinfo {
             None -> []
             Some(_) -> [
               subject
-              <> " broker URL must not embed credentials; use token_env or password_env",
+              <> " broker URL must not embed credentials; "
+              <> spec.credential_hint,
             ]
           }
           let host_errors = case parsed.host {
@@ -1950,62 +1957,6 @@ fn validate_nats_subject(
             },
             token_errors,
           )
-        }
-      }
-  }
-}
-
-fn validate_mqtt_broker(broker: String, subject: String) -> List(String) {
-  case has_control_or_whitespace(broker) {
-    True -> [subject <> " broker URL must not contain whitespace"]
-    False ->
-      case uri.parse(broker) {
-        Error(_) -> [subject <> " has invalid broker URL"]
-        Ok(parsed) -> {
-          let scheme_errors = case parsed.scheme {
-            Some("mqtt") | Some("mqtts") -> []
-            Some(scheme) -> [
-              subject
-              <> " broker URL scheme must be mqtt or mqtts, got "
-              <> scheme,
-            ]
-            None -> [subject <> " has invalid broker URL"]
-          }
-          let userinfo_errors = case parsed.userinfo {
-            None -> []
-            Some(_) -> [
-              subject
-              <> " broker URL must not embed credentials; use username and password_env",
-            ]
-          }
-          let host_errors = case parsed.host {
-            Some(host) if host != "" -> []
-            _ -> [subject <> " broker URL must include a host"]
-          }
-          let port_errors = case parsed.port {
-            None -> []
-            Some(port) if port >= 1 && port <= 65_535 -> []
-            Some(_) -> [
-              subject <> " broker URL port must be between 1 and 65535",
-            ]
-          }
-          let rest_errors = case
-            parsed.path == "" || parsed.path == "/",
-            parsed.query,
-            parsed.fragment
-          {
-            True, None, None -> []
-            _, _, _ -> [
-              subject <> " broker URL must not include path, query, or fragment",
-            ]
-          }
-          list.flatten([
-            scheme_errors,
-            userinfo_errors,
-            host_errors,
-            port_errors,
-            rest_errors,
-          ])
         }
       }
   }
@@ -2281,7 +2232,7 @@ fn validate_destination(destination: Destination) -> List(String) {
     }
     NatsDestination(name:, broker:, subject:, timeout_ms:, ..) -> {
       let label = "destination " <> name
-      let broker_errors = validate_nats_broker(broker, label)
+      let broker_errors = validate_broker(broker, label, nats_broker_spec)
       let subject_errors =
         validate_nats_subject(subject, label <> " subject", False)
       let timeout_errors = validate_timeout_ms(timeout_ms, label)
@@ -2298,7 +2249,7 @@ fn validate_destination(destination: Destination) -> List(String) {
       ..,
     ) -> {
       let label = "destination " <> name
-      let broker_errors = validate_mqtt_broker(broker, label)
+      let broker_errors = validate_broker(broker, label, mqtt_broker_spec)
       let topic_errors = validate_mqtt_topic(topic, label <> " topic", False)
       let qos_errors = validate_mqtt_qos(qos, label)
       let keepalive_errors = validate_mqtt_keepalive(keepalive, label)
@@ -2552,7 +2503,6 @@ const source_keys = [
   "password_env",
   "topic",
   "qos",
-  "retain",
   "client_id",
   "keepalive",
   "path",

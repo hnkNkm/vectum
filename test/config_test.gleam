@@ -1810,3 +1810,73 @@ destinations = [\"ok\"]
 "
   let assert Ok(_) = config.parse_with(wildcard, getenv)
 }
+
+pub fn retain_is_destination_only_and_rejected_for_all_sources_test() {
+  let http_source =
+    "
+[[sources]]
+name = \"s\"
+type_fixed = \"ping\"
+retain = true
+"
+  let assert Error(config.ConfigError(http_messages)) =
+    config.parse_with(http_source, getenv)
+  assert list.any(http_messages, fn(message) {
+    string.contains(message, "retain")
+  })
+  assert !list.any(http_messages, fn(message) {
+    string.contains(message, "unknown config key")
+  })
+
+  let nats_source =
+    "
+[[sources]]
+name = \"nats-bus\"
+type = \"nats\"
+broker = \"nats://127.0.0.1:4222\"
+subject = \"events\"
+type_fixed = \"ping\"
+retain = true
+"
+  let assert Error(config.ConfigError(nats_messages)) =
+    config.parse_with(nats_source, getenv)
+  assert list.any(nats_messages, fn(message) {
+    string.contains(message, "retain")
+  })
+  assert !list.any(nats_messages, fn(message) {
+    string.contains(message, "unknown config key")
+  })
+
+  let mqtt_source =
+    "
+[[sources]]
+name = \"mqtt-bus\"
+type = \"mqtt\"
+broker = \"mqtt://127.0.0.1:1883\"
+topic = \"sensors/#\"
+type_fixed = \"ping\"
+retain = false
+"
+  let assert Error(config.ConfigError(mqtt_messages)) =
+    config.parse_with(mqtt_source, getenv)
+  assert list.any(mqtt_messages, fn(message) {
+    string.contains(message, "retain")
+    && string.contains(message, "destination")
+  })
+  assert !list.any(mqtt_messages, fn(message) {
+    string.contains(message, "unknown config key")
+  })
+
+  // Destination retain remains accepted and known (no warning).
+  let mqtt_destination =
+    "
+[[destinations]]
+name = \"out\"
+type = \"mqtt\"
+broker = \"mqtt://127.0.0.1:1883\"
+topic = \"out/events\"
+retain = true
+"
+  let assert Ok(parsed) = config.parse_with(mqtt_destination, getenv)
+  assert parsed.warnings == []
+}
