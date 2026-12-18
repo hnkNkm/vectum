@@ -29,6 +29,15 @@ fn raw_bytes(bytes: List(Int)) -> String
 @external(erlang, "source_test_ffi", "range")
 fn int_range(from: Int, to: Int) -> List(Int)
 
+@external(erlang, "source_test_ffi", "queue_len")
+fn queue_len(pid: process.Pid) -> Int
+
+@external(erlang, "source_test_ffi", "suspend")
+fn suspend(pid: process.Pid) -> Nil
+
+@external(erlang, "source_test_ffi", "resume")
+fn resume(pid: process.Pid) -> Nil
+
 @external(erlang, "nats_ffi", "start")
 fn server_start() -> Int
 
@@ -1119,4 +1128,59 @@ pub fn source_burst_backpressure_persists_every_message_test() {
   let seen = list.fold(ns, dict.new(), fn(acc, n) { dict.insert(acc, n, True) })
   assert dict.size(seen) == total
   source_teardown(manager, store, m, saved, port)
+}
+
+pub fn batch_mixed_persistence_and_rejections_preserve_metadata_test() {
+  let saved = save_globals()
+  let port = server_start()
+  let routes =
+    "[[routes]]\n"
+    <> "name = \"ok\"\n"
+    <> "source = \"bus\"\n"
+    <> "event = \"ok\"\n"
+    <> "destinations = [\"http-out\"]\n"
+  let toml = base_toml(port, "events.batch", "", 1024, routes)
+  let logs =
+    capture_output(fn() {
+      let assert Ok(#(_cfg, store, m, manager)) = source_setup(port, toml)
+      let workers = nats_manager.worker_pids(manager)
+      let assert [entry] = workers
+      let worker = entry.1
+      suspend(worker)
+      let base = queue_len(worker)
+      let _ = server_publish(port, "events.batch", "{\"type\":\"ok\",\"n\":1}")
+      let _ = server_publish(port, "events.batch", "{invalid")
+      let _ = server_publish(port, "events.batch", "{\"type\":\"ok\",\"n\":2}")
+      let _ = server_publish(port, "events.batch", "{\"type\":\"unrouted\"}")
+      let _ = server_publish(port, "events.batch", "{\"type\":\"ok\",\"n\":3}")
+      assert wait_until(fn() { queue_len(worker) >= base + 5 }, 3000)
+      resume(worker)
+      assert wait_until(
+        fn() { event_count(store) == 3 && rejected_count(m) == 2 },
+        4000,
+      )
+      let assert Ok(events) = storage.call_list_events(store, None, None, 10)
+      assert list.length(events) == 3
+      let ns =
+        list.map(events, fn(item) {
+          case event.get_path(item.data, "n") {
+            Ok(event.Int(n)) -> n
+            _ -> -1
+          }
+        })
+      assert list.sort(ns, int.compare) == [1, 2, 3]
+      assert list.all(events, fn(item) {
+        dict.get(item.metadata, "nats.subject") == Ok("events.batch")
+      })
+      let assert Ok(snap) = metrics.snapshot(m)
+      assert snap.events_received == 3
+      assert snap.events_rejected == 2
+      source_teardown(manager, store, m, saved, port)
+      Nil
+    })
+  assert string.contains(logs, "nats_message_rejected")
+  assert string.contains(logs, "invalid json")
+  assert string.contains(logs, "no matching routes")
+  assert string.contains(logs, "event_accepted")
+  Nil
 }

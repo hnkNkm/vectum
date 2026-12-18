@@ -1,6 +1,7 @@
 import gleam/dict
 import gleam/dynamic/decode
 import gleam/erlang/process
+import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/string
@@ -2286,4 +2287,544 @@ pub fn call_get_event_body_returns_typed_errors_and_snapshot_test() {
   let assert Error(storage.EventUnavailable(_)) =
     storage.call_get_event_body(store, "evt-body-store-ok")
   remove_db(path)
+}
+
+// ---- accept_many / coalescing ----
+
+@external(erlang, "source_test_ffi", "range")
+fn int_range(from: Int, to: Int) -> List(Int)
+
+@external(erlang, "source_test_ffi", "suspend")
+fn suspend(pid: process.Pid) -> Nil
+
+@external(erlang, "source_test_ffi", "resume")
+fn resume(pid: process.Pid) -> Nil
+
+@external(erlang, "trace_ffi", "start_exec_trace")
+fn trace_start(pid: process.Pid) -> process.Pid
+
+@external(erlang, "trace_ffi", "stop_exec_trace")
+fn trace_stop(target: process.Pid, collector: process.Pid) -> Nil
+
+@external(erlang, "trace_ffi", "exec_counts")
+fn trace_counts(collector: process.Pid) -> #(Int, Int, Int, Int)
+
+@external(erlang, "trace_ffi", "wait_exec_count")
+fn trace_wait(
+  collector: process.Pid,
+  which: String,
+  min: Int,
+  timeout_ms: Int,
+) -> Bool
+
+@external(erlang, "process_ffi", "message_queue_len")
+fn message_queue_len(pid: process.Pid) -> Int
+
+fn accept_item(
+  event: event.Event,
+  destinations: List(String),
+  payloads: List(Option(String)),
+  now_ms: Int,
+  delivery_ids: List(String),
+) -> storage.AcceptItem {
+  storage.AcceptItem(event:, destinations:, payloads:, now_ms:, delivery_ids:)
+}
+
+fn is_constraint_error(error: sqlight.Error) -> Bool {
+  case error {
+    sqlight.SqlightError(code:, ..) ->
+      case code {
+        sqlight.Constraint
+        | sqlight.ConstraintCheck
+        | sqlight.ConstraintForeignkey
+        | sqlight.ConstraintNotnull
+        | sqlight.ConstraintPrimarykey
+        | sqlight.ConstraintUnique -> True
+        _ -> False
+      }
+  }
+}
+
+fn spawn_accept_call(
+  store: storage.Store,
+  event: event.Event,
+  destinations: List(String),
+  payloads: List(Option(String)),
+  now_ms: Int,
+  delivery_ids: List(String),
+  replies: process.Subject(Result(List(storage.Delivery), sqlight.Error)),
+) -> Nil {
+  let _ =
+    process.spawn_unlinked(fn() {
+      let result =
+        storage.call_accept_with_payloads(
+          store,
+          event,
+          destinations,
+          payloads,
+          now_ms,
+          delivery_ids,
+        )
+      process.send(replies, result)
+      Nil
+    })
+  Nil
+}
+
+pub fn accept_many_empty_returns_ok_without_work_test() {
+  use conn <- with_db
+  let assert Ok([]) = storage.accept_many(conn, [])
+  let assert Ok(0) = storage.count_pending(conn)
+  // 接続はそのまま再利用できる。
+  let assert Ok([_]) =
+    storage.accept(conn, sample_event("evt-after-empty"), ["ci"], 1000, ["d-ae"])
+  Nil
+}
+
+pub fn accept_many_commits_batch_with_dedup_payloads_and_envelopes_test() {
+  use conn <- with_db
+  let ev1 = sample_event("evt-many-1")
+  let ev2 = sample_event("evt-many-2")
+  let item1 =
+    accept_item(
+      ev1,
+      ["ci", "audit", "ci"],
+      [Some("payload-ci"), None, Some("payload-dup")],
+      1000,
+      ["dm-1", "dm-2", "dm-3"],
+    )
+  let item2 =
+    accept_item(ev2, ["audit"], [Some("payload-audit-2")], 1100, ["dm-4"])
+  let assert Ok([Ok(d1s), Ok(d2s)]) = storage.accept_many(conn, [item1, item2])
+  assert list.map(d1s, fn(d) { #(d.event_id, d.destination, d.payload) })
+    == [
+      #("evt-many-1", "ci", Some("payload-ci")),
+      #("evt-many-1", "audit", None),
+    ]
+  assert list.map(d2s, fn(d) { #(d.event_id, d.destination, d.payload) })
+    == [#("evt-many-2", "audit", Some("payload-audit-2"))]
+  let assert Ok(loaded1) = storage.get_event(conn, "evt-many-1")
+  assert loaded1 == ev1
+  let assert Ok(loaded2) = storage.get_event(conn, "evt-many-2")
+  assert loaded2 == ev2
+  assert raw_event_envelope(conn, "evt-many-1")
+    == Some(event.envelope_string(ev1))
+  assert raw_event_envelope(conn, "evt-many-2")
+    == Some(event.envelope_string(ev2))
+  let assert Ok(body1) = storage.get_event_body(conn, "evt-many-1")
+  assert body1 == event.envelope_string(ev1)
+  let assert Ok(body2) = storage.get_event_body(conn, "evt-many-2")
+  assert body2 == event.envelope_string(ev2)
+  let assert Ok(3) = storage.count_pending(conn)
+  Nil
+}
+
+pub fn accept_many_malformed_items_are_item_level_misuse_test() {
+  use conn <- with_db
+  let good1 =
+    accept_item(sample_event("evt-iso-good-1"), ["ci"], [Some("p")], 1000, [
+      "d-iso-1",
+    ])
+  let bad_payload =
+    accept_item(
+      sample_event("evt-iso-bad-payload"),
+      ["ci", "audit"],
+      [Some("only")],
+      1000,
+      ["d-iso-2", "d-iso-3"],
+    )
+  let bad_ids =
+    accept_item(
+      sample_event("evt-iso-bad-ids"),
+      ["ci", "audit"],
+      [None, None],
+      1000,
+      ["only-one"],
+    )
+  let good2 = accept_item(sample_event("evt-iso-good-2"), [], [], 1000, [])
+  let assert Ok([Ok(_), Error(payload_err), Error(ids_err), Ok([])]) =
+    storage.accept_many(conn, [good1, bad_payload, bad_ids, good2])
+  assert payload_err
+    == sqlight.SqlightError(
+      sqlight.Misuse,
+      "payloads shorter than destinations",
+      -1,
+    )
+  assert ids_err
+    == sqlight.SqlightError(
+      sqlight.Misuse,
+      "delivery_ids shorter than destinations",
+      -1,
+    )
+  let assert Ok(_) = storage.get_event(conn, "evt-iso-good-1")
+  let assert Ok(_) = storage.get_event(conn, "evt-iso-good-2")
+  let assert Error(storage.EventNotFound) =
+    storage.get_event(conn, "evt-iso-bad-payload")
+  let assert Error(storage.EventNotFound) =
+    storage.get_event(conn, "evt-iso-bad-ids")
+  Nil
+}
+
+pub fn accept_many_constraint_failure_isolates_items_test() {
+  use conn <- with_db
+  let existing = sample_event("evt-many-existing")
+  let assert Ok([_]) = storage.accept(conn, existing, ["ci"], 900, ["d-exists"])
+  let ok1 =
+    accept_item(sample_event("evt-many-ok-1"), ["ci"], [None], 1000, ["d-ok-1"])
+  let dup_event =
+    accept_item(sample_event("evt-many-existing"), ["audit"], [None], 1000, [
+      "d-dup-event",
+    ])
+  let dup_delivery =
+    accept_item(sample_event("evt-many-ok-2"), ["audit"], [None], 1000, [
+      "d-exists",
+    ])
+  let ok2 =
+    accept_item(sample_event("evt-many-ok-3"), ["audit"], [None], 1000, [
+      "d-ok-3",
+    ])
+  let assert Ok([Ok(_), Error(dup_event_err), Error(dup_delivery_err), Ok(_)]) =
+    storage.accept_many(conn, [ok1, dup_event, dup_delivery, ok2])
+  assert is_constraint_error(dup_event_err)
+  assert is_constraint_error(dup_delivery_err)
+  let assert Ok(_) = storage.get_event(conn, "evt-many-ok-1")
+  let assert Ok(_) = storage.get_event(conn, "evt-many-ok-3")
+  // dup_delivery の event insert も item transaction ごと巻き戻る。
+  let assert Error(storage.EventNotFound) =
+    storage.get_event(conn, "evt-many-ok-2")
+  let assert Ok(existing_deliveries) =
+    storage.list_event_deliveries(conn, "evt-many-existing")
+  assert list.map(existing_deliveries, fn(d) { d.id }) == ["d-exists"]
+  // 同一 batch 内の重複 event ID は先頭が勝ち、後続だけが Error になる。
+  let same1 =
+    accept_item(sample_event("evt-many-same"), ["ci"], [None], 1000, [
+      "d-same-1",
+    ])
+  let same2 =
+    accept_item(sample_event("evt-many-same"), ["ci"], [None], 1000, [
+      "d-same-2",
+    ])
+  let assert Ok([Ok([d_same]), Error(same_err)]) =
+    storage.accept_many(conn, [same1, same2])
+  assert d_same.id == "d-same-1"
+  assert is_constraint_error(same_err)
+  let assert Ok(same_events) = storage.list_events(conn, None, None, 100)
+  assert list.filter(same_events, fn(e) { e.id == "evt-many-same" })
+    |> list.length
+    == 1
+  Nil
+}
+
+pub fn accept_many_non_constraint_error_rolls_back_and_reuses_connection_test() {
+  use conn <- with_db
+  let assert Ok(Nil) =
+    sqlight.exec(
+      "create trigger fail_batch_abort before insert on events
+       when new.id = 'evt-abort-2'
+       begin select raise(abort, 'batch abort'); end",
+      conn,
+    )
+  let item1 =
+    accept_item(sample_event("evt-abort-1"), ["ci"], [None], 1000, ["d-ab-1"])
+  let item2 =
+    accept_item(sample_event("evt-abort-2"), ["ci"], [None], 1000, ["d-ab-2"])
+  let assert Error(error) = storage.accept_many(conn, [item1, item2])
+  case error {
+    sqlight.SqlightError(code: sqlight.ConstraintTrigger, ..) -> Nil
+    _ -> panic as "expected non-isolated trigger abort error"
+  }
+  // batch 全体が 1 transaction なので item1 も残らない。
+  let assert Error(storage.EventNotFound) =
+    storage.get_event(conn, "evt-abort-1")
+  let assert Error(storage.EventNotFound) =
+    storage.get_event(conn, "evt-abort-2")
+  let assert Ok(0) = storage.count_pending(conn)
+  // trigger を外せば同じ接続で再利用できる。
+  let assert Ok(Nil) = sqlight.exec("drop trigger fail_batch_abort", conn)
+  let assert Ok([Ok(_), Ok(_)]) = storage.accept_many(conn, [item1, item2])
+  let assert Ok(_) = storage.get_event(conn, "evt-abort-1")
+  let assert Ok(_) = storage.get_event(conn, "evt-abort-2")
+  Nil
+}
+
+pub fn accept_many_retry_is_idempotent_and_preserves_order_test() {
+  use conn <- with_db
+  let items = [
+    accept_item(sample_event("evt-order-1"), ["ci"], [None], 1000, ["d-ord-1"]),
+    accept_item(sample_event("evt-order-2"), ["ci"], [None], 1001, ["d-ord-2"]),
+    accept_item(sample_event("evt-order-3"), ["ci"], [None], 1002, ["d-ord-3"]),
+  ]
+  let assert Ok([Ok([d1]), Ok([d2]), Ok([d3])]) =
+    storage.accept_many(conn, items)
+  assert #(d1.event_id, d2.event_id, d3.event_id)
+    == #("evt-order-1", "evt-order-2", "evt-order-3")
+  // 同じ batch を再投入しても重複せず、全件が制約 Error になる。
+  let assert Ok([Error(e1), Error(e2), Error(e3)]) =
+    storage.accept_many(conn, items)
+  assert is_constraint_error(e1)
+  assert is_constraint_error(e2)
+  assert is_constraint_error(e3)
+  let assert Ok(events) = storage.list_events(conn, None, None, 10)
+  assert list.length(events) == 3
+  let assert Ok(3) = storage.count_pending(conn)
+  Nil
+}
+
+pub fn concurrent_accepts_coalesce_into_one_transaction_test() {
+  let assert Ok(store) = storage.start(":memory:")
+  let assert Ok(store_pid) = process.subject_owner(store.subject)
+  let collector = trace_start(store_pid)
+  let replies = process.new_subject()
+  suspend(store_pid)
+  list.each(int_range(0, 15), fn(n) {
+    spawn_accept_call(
+      store,
+      sample_event("evt-c-" <> int.to_string(n)),
+      ["ci"],
+      [None],
+      1000 + n,
+      ["d-c-" <> int.to_string(n)],
+      replies,
+    )
+  })
+  assert wait_until(fn() { message_queue_len(store_pid) >= 16 }, 2000)
+  resume(store_pid)
+  let results =
+    list.fold(int_range(0, 15), [], fn(acc, _) {
+      case process.receive(replies, 5000) {
+        Ok(result) -> [result, ..acc]
+        Error(_) -> acc
+      }
+    })
+  assert list.length(results) == 16
+  assert list.all(results, fn(result) {
+    case result {
+      Ok(_) -> True
+      Error(_) -> False
+    }
+  })
+  assert trace_wait(collector, "commit", 1, 2000)
+  process.sleep(40)
+  let #(begins, commits, rollbacks, _) = trace_counts(collector)
+  assert begins == 1
+  assert commits == 1
+  assert rollbacks == 0
+  trace_stop(store_pid, collector)
+  let assert Ok(events) = storage.call_list_events(store, None, None, 100)
+  assert list.length(events) == 16
+  process.unlink(store_pid)
+  process.kill(store_pid)
+  Nil
+}
+
+pub fn concurrent_accepts_over_cap_split_into_bounded_batches_test() {
+  let assert Ok(store) = storage.start(":memory:")
+  let assert Ok(store_pid) = process.subject_owner(store.subject)
+  let collector = trace_start(store_pid)
+  let replies = process.new_subject()
+  let total = 33
+  suspend(store_pid)
+  list.each(int_range(0, total - 1), fn(n) {
+    spawn_accept_call(
+      store,
+      sample_event("evt-cap-" <> int.to_string(n)),
+      ["ci"],
+      [None],
+      2000 + n,
+      ["d-cap-" <> int.to_string(n)],
+      replies,
+    )
+  })
+  assert wait_until(fn() { message_queue_len(store_pid) >= total }, 3000)
+  resume(store_pid)
+  let results =
+    list.fold(int_range(1, total), [], fn(acc, _) {
+      case process.receive(replies, 5000) {
+        Ok(result) -> [result, ..acc]
+        Error(_) -> acc
+      }
+    })
+  assert list.length(results) == total
+  assert list.all(results, fn(result) {
+    case result {
+      Ok(_) -> True
+      Error(_) -> False
+    }
+  })
+  assert trace_wait(collector, "commit", 2, 3000)
+  process.sleep(40)
+  let #(begins, commits, rollbacks, _) = trace_counts(collector)
+  assert begins == 2
+  assert commits == 2
+  assert rollbacks == 0
+  trace_stop(store_pid, collector)
+  process.unlink(store_pid)
+  process.kill(store_pid)
+  Nil
+}
+
+pub fn concurrent_accepts_isolate_constraint_and_outer_errors_test() {
+  // Constraint error は batch 内で隔離され、成功項目だけ commit される。
+  let assert Ok(store) = storage.start(":memory:")
+  let assert Ok(store_pid) = process.subject_owner(store.subject)
+  let collector = trace_start(store_pid)
+  let replies = process.new_subject()
+  suspend(store_pid)
+  spawn_accept_call(
+    store,
+    sample_event("evt-actor-same"),
+    ["ci"],
+    [None],
+    1000,
+    ["d-actor-same-1"],
+    replies,
+  )
+  spawn_accept_call(
+    store,
+    sample_event("evt-actor-same"),
+    ["ci"],
+    [None],
+    1001,
+    ["d-actor-same-2"],
+    replies,
+  )
+  spawn_accept_call(
+    store,
+    sample_event("evt-actor-fresh"),
+    ["ci"],
+    [None],
+    1002,
+    ["d-actor-fresh"],
+    replies,
+  )
+  assert wait_until(fn() { message_queue_len(store_pid) >= 3 }, 2000)
+  resume(store_pid)
+  let results =
+    list.fold(int_range(1, 3), [], fn(acc, _) {
+      case process.receive(replies, 5000) {
+        Ok(result) -> [result, ..acc]
+        Error(_) -> acc
+      }
+    })
+  assert list.length(results) == 3
+  let oks =
+    list.filter_map(results, fn(result) {
+      case result {
+        Ok([delivery]) -> Ok(delivery.event_id)
+        _ -> Error(Nil)
+      }
+    })
+  assert list.length(oks) == 2
+  assert list.contains(oks, "evt-actor-same")
+  assert list.contains(oks, "evt-actor-fresh")
+  let errors =
+    list.filter_map(results, fn(result) {
+      case result {
+        Error(error) -> Ok(error)
+        Ok(_) -> Error(Nil)
+      }
+    })
+  assert list.length(errors) == 1
+  case list.first(errors) {
+    Ok(error) -> {
+      assert is_constraint_error(error)
+      Nil
+    }
+    Error(_) -> panic as "expected constraint error"
+  }
+  assert trace_wait(collector, "commit", 2, 3000)
+  process.sleep(30)
+  let #(begins, commits, rollbacks, _) = trace_counts(collector)
+  // 1 batch tx + 3 per-item fallback tx; 2 commit, 2 rollback.
+  assert begins == 4
+  assert commits == 2
+  assert rollbacks == 2
+  trace_stop(store_pid, collector)
+  process.unlink(store_pid)
+  process.kill(store_pid)
+
+  // 非制約エラーは batch 全体を rollback し、待機中の全 caller に Error を返す。
+  let path = "tmp/vectum-accept-coalesce-outer-error-test.db"
+  let _ = simplifile.create_directory("tmp")
+  remove_db(path)
+  let assert Ok(conn) = storage.connect(path)
+  let assert Ok(Nil) = storage.migrate(conn)
+  let assert Ok(Nil) =
+    sqlight.exec(
+      "create trigger fail_coalesce_abort before insert on events
+       when new.id = 'evt-coalesce-poison'
+       begin select raise(abort, 'poison'); end",
+      conn,
+    )
+  let assert Ok(Nil) = sqlight.close(conn)
+  let assert Ok(store2) = storage.start(path)
+  let assert Ok(store2_pid) = process.subject_owner(store2.subject)
+  let replies2 = process.new_subject()
+  suspend(store2_pid)
+  spawn_accept_call(
+    store2,
+    sample_event("evt-coalesce-ok"),
+    ["ci"],
+    [None],
+    1000,
+    ["d-poison-ok"],
+    replies2,
+  )
+  spawn_accept_call(
+    store2,
+    sample_event("evt-coalesce-poison"),
+    ["ci"],
+    [None],
+    1001,
+    ["d-poison-bad"],
+    replies2,
+  )
+  assert wait_until(fn() { message_queue_len(store2_pid) >= 2 }, 2000)
+  resume(store2_pid)
+  let results2 =
+    list.fold(int_range(1, 2), [], fn(acc, _) {
+      case process.receive(replies2, 5000) {
+        Ok(result) -> [result, ..acc]
+        Error(_) -> acc
+      }
+    })
+  assert list.length(results2) == 2
+  assert list.all(results2, fn(result) {
+    case result {
+      Error(_) -> True
+      Ok(_) -> False
+    }
+  })
+  let assert Ok(events) = storage.call_list_events(store2, None, None, 10)
+  assert events == []
+  process.unlink(store2_pid)
+  process.kill(store2_pid)
+  remove_db(path)
+  Nil
+}
+
+pub fn single_accept_stays_one_transaction_test() {
+  let assert Ok(store) = storage.start(":memory:")
+  let assert Ok(store_pid) = process.subject_owner(store.subject)
+  let collector = trace_start(store_pid)
+  let assert Ok([delivery]) =
+    storage.call_accept_with_payloads(
+      store,
+      sample_event("evt-single-tx"),
+      ["ci"],
+      [None],
+      1000,
+      ["d-single-tx"],
+    )
+  assert delivery.destination == "ci"
+  assert trace_wait(collector, "commit", 1, 2000)
+  process.sleep(30)
+  let #(begins, commits, rollbacks, _) = trace_counts(collector)
+  assert begins == 1
+  assert commits == 1
+  assert rollbacks == 0
+  trace_stop(store_pid, collector)
+  process.unlink(store_pid)
+  process.kill(store_pid)
+  Nil
 }

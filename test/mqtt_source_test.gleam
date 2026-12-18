@@ -7,6 +7,7 @@ import gleam/option.{None, Some}
 import gleam/string
 import mist
 import simplifile
+import sqlight
 import vectum/clock
 import vectum/config
 import vectum/config_store
@@ -42,6 +43,22 @@ fn mqtt_publish_packet(
 
 @external(erlang, "log_capture_ffi", "await_log")
 fn await_log(pattern: String, timeout_ms: Int) -> Bool
+
+@external(erlang, "source_test_ffi", "queue_len")
+fn queue_len(pid: process.Pid) -> Int
+
+@external(erlang, "source_test_ffi", "suspend")
+fn suspend(pid: process.Pid) -> Nil
+
+@external(erlang, "source_test_ffi", "resume")
+fn resume(pid: process.Pid) -> Nil
+
+@external(erlang, "source_test_ffi", "send_invalid_reply")
+fn send_invalid_reply(
+  subject: process.Subject(
+    Result(List(Result(List(storage.Delivery), sqlight.Error)), sqlight.Error),
+  ),
+) -> Nil
 
 @external(erlang, "mqtt_ffi", "start")
 fn server_start() -> Int
@@ -1224,4 +1241,528 @@ pub fn source_burst_backpressure_persists_all_and_acks_qos1_test() {
   assert dict.size(seen) == total
   assert list.length(server_pubacks(port)) == total
   source_teardown(manager, store, m, saved, port)
+}
+
+// ---- source batching / MQTT ACK matrix ----
+
+fn start_fake_store(
+  handler: fn(
+    process.Subject(
+      Result(List(Result(List(storage.Delivery), sqlight.Error)), sqlight.Error),
+    ),
+    List(storage.AcceptItem),
+  ) -> Nil,
+) -> #(storage.Store, process.Pid) {
+  let ready = process.new_subject()
+  let pid =
+    process.spawn_unlinked(fn() {
+      let subject = process.new_subject()
+      process.send(ready, subject)
+      fake_store_loop(subject, handler)
+    })
+  let assert Ok(subject) = process.receive(ready, 1000)
+  #(storage.Store(subject), pid)
+}
+
+fn fake_store_loop(
+  subject: process.Subject(storage.Message),
+  handler: fn(
+    process.Subject(
+      Result(List(Result(List(storage.Delivery), sqlight.Error)), sqlight.Error),
+    ),
+    List(storage.AcceptItem),
+  ) -> Nil,
+) -> Nil {
+  case process.receive(subject, 5000) {
+    Ok(message) -> {
+      case message {
+        storage.AcceptMany(reply:, items:) -> handler(reply, items)
+        _ -> Nil
+      }
+      fake_store_loop(subject, handler)
+    }
+    Error(_) -> Nil
+  }
+}
+
+fn source_setup_fake_store(
+  port: Int,
+  topic: String,
+  toml: String,
+  store: storage.Store,
+) -> Result(#(config.Config, metrics.Metrics, mqtt_manager.Manager), Nil) {
+  let cfg = parse_config(toml, no_env)
+  let assert Ok(m) = metrics.start()
+  registry.put_store(store)
+  registry.put_metrics(m)
+  config_store.publish(cfg)
+  let assert Ok(started) = mqtt_manager.start_supervised(cfg)
+  let manager = started.data
+  let ready =
+    wait_until(
+      fn() { server_active_connections(port) >= 1 && subscribed(port, topic) },
+      5000,
+    )
+  case ready {
+    True -> Ok(#(cfg, m, manager))
+    False -> Error(Nil)
+  }
+}
+
+fn worker_pid(manager: mqtt_manager.Manager) -> process.Pid {
+  let assert [entry] = mqtt_manager.worker_pids(manager)
+  entry.1
+}
+
+fn publish_batch_qos(
+  port: Int,
+  worker: process.Pid,
+  qos: Int,
+  messages: List(#(String, String)),
+) -> Nil {
+  suspend(worker)
+  let base = queue_len(worker)
+  list.each(messages, fn(entry) {
+    server_publish_qos(port, entry.0, entry.1, qos, False)
+  })
+  assert wait_until(
+    fn() { queue_len(worker) >= base + list.length(messages) },
+    3000,
+  )
+  resume(worker)
+  Nil
+}
+
+fn kill_fake_store(pid: process.Pid) -> Nil {
+  process.unlink(pid)
+  process.kill(pid)
+  Nil
+}
+
+pub fn batch_puback_waits_for_commit_and_acks_all_items_test() {
+  let saved = save_globals()
+  let port = server_start()
+  let routes =
+    "[[routes]]\n"
+    <> "name = \"ok\"\n"
+    <> "source = \"bus\"\n"
+    <> "event = \"ok\"\n"
+    <> "destinations = [\"http-out\"]\n"
+  let toml = base_toml(port, "sensors/#", 1, 60, 1024, routes)
+  let started_inbox = process.new_subject()
+  let #(store, fake_pid) =
+    start_fake_store(fn(reply, items) {
+      let gate = process.new_subject()
+      process.send(started_inbox, #(list.length(items), gate))
+      let assert Ok(Nil) = process.receive(gate, 5000)
+      process.send(reply, Ok(list.map(items, fn(_) { Ok([]) })))
+      Nil
+    })
+  let assert Ok(#(_cfg, m, manager)) =
+    source_setup_fake_store(port, "sensors/#", toml, store)
+  let worker = worker_pid(manager)
+  publish_batch_qos(port, worker, 1, [
+    #("sensors/ok", "{\"type\":\"ok\",\"n\":1}"),
+    #("sensors/ok", "{\"type\":\"ok\",\"n\":2}"),
+  ])
+  let assert Ok(#(batch_size, gate)) = process.receive(started_inbox, 2000)
+  assert batch_size == 2
+  process.sleep(50)
+  assert server_pubacks(port) == []
+  process.send(gate, Nil)
+  assert wait_until(fn() { list.length(server_pubacks(port)) == 2 }, 3000)
+  assert list.sort(server_pubacks(port), int.compare) == [1, 2]
+  assert wait_until(
+    fn() {
+      case metrics.snapshot(m) {
+        Ok(snap) -> snap.events_received == 2 && snap.events_rejected == 0
+        Error(_) -> False
+      }
+    },
+    2000,
+  )
+  mqtt_manager.stop(manager)
+  let _ = wait_until(fn() { server_active_connections(port) == 0 }, 2000)
+  kill_fake_store(fake_pid)
+  restore_globals(saved)
+  kill_subject(m.subject)
+  server_stop(port)
+  Nil
+}
+
+pub fn batch_constraint_isolated_failure_acks_only_success_test() {
+  let saved = save_globals()
+  let port = server_start()
+  let routes =
+    "[[routes]]\n"
+    <> "name = \"ok\"\n"
+    <> "source = \"bus\"\n"
+    <> "event = \"ok\"\n"
+    <> "destinations = [\"http-out\"]\n"
+  let toml = base_toml(port, "sensors/#", 1, 60, 1024, routes)
+  let #(store, fake_pid) =
+    start_fake_store(fn(reply, items) {
+      let results =
+        list.index_map(items, fn(_item, index) {
+          case index {
+            0 -> Ok([])
+            _ ->
+              Error(sqlight.SqlightError(
+                sqlight.ConstraintUnique,
+                "UNIQUE constraint failed: events.id",
+                -1,
+              ))
+          }
+        })
+      process.send(reply, Ok(results))
+      Nil
+    })
+  let logs =
+    capture_output(fn() {
+      let assert Ok(#(_cfg, m, manager)) =
+        source_setup_fake_store(port, "sensors/#", toml, store)
+      let worker = worker_pid(manager)
+      publish_batch_qos(port, worker, 1, [
+        #("sensors/ok", "{\"type\":\"ok\",\"n\":1}"),
+        #("sensors/ok", "{\"type\":\"ok\",\"n\":2}"),
+      ])
+      assert wait_until(
+        fn() {
+          list.length(server_pubacks(port)) == 1 && rejected_count(m) == 1
+        },
+        3000,
+      )
+      process.sleep(100)
+      assert server_pubacks(port) == [1]
+      assert wait_until(
+        fn() {
+          case metrics.snapshot(m) {
+            Ok(snap) -> snap.events_received == 1 && snap.events_rejected == 1
+            Error(_) -> False
+          }
+        },
+        2000,
+      )
+      mqtt_manager.stop(manager)
+      let _ = wait_until(fn() { server_active_connections(port) == 0 }, 2000)
+      kill_fake_store(fake_pid)
+      restore_globals(saved)
+      kill_subject(m.subject)
+      server_stop(port)
+      Nil
+    })
+  assert string.contains(logs, "persist_failed")
+  assert string.contains(logs, "mqtt_message_rejected")
+  Nil
+}
+
+pub fn batch_outer_storage_failure_never_acks_and_rejects_each_test() {
+  let saved = save_globals()
+  let port = server_start()
+  let routes =
+    "[[routes]]\n"
+    <> "name = \"ok\"\n"
+    <> "source = \"bus\"\n"
+    <> "event = \"ok\"\n"
+    <> "destinations = [\"http-out\"]\n"
+  let toml = base_toml(port, "sensors/#", 1, 60, 1024, routes)
+  let #(store, fake_pid) =
+    start_fake_store(fn(reply, _items) {
+      process.send(
+        reply,
+        Error(sqlight.SqlightError(
+          sqlight.BusyTimeout,
+          "storage call timeout",
+          -1,
+        )),
+      )
+      Nil
+    })
+  let logs =
+    capture_output(fn() {
+      let assert Ok(#(_cfg, m, manager)) =
+        source_setup_fake_store(port, "sensors/#", toml, store)
+      let worker = worker_pid(manager)
+      publish_batch_qos(port, worker, 1, [
+        #("sensors/ok", "{\"type\":\"ok\",\"n\":1}"),
+        #("sensors/ok", "{\"type\":\"ok\",\"n\":2}"),
+      ])
+      assert wait_until(
+        fn() {
+          case metrics.snapshot(m) {
+            Ok(snap) -> snap.events_received == 0 && snap.events_rejected == 2
+            Error(_) -> False
+          }
+        },
+        3000,
+      )
+      process.sleep(100)
+      assert server_pubacks(port) == []
+      mqtt_manager.stop(manager)
+      let _ = wait_until(fn() { server_active_connections(port) == 0 }, 2000)
+      kill_fake_store(fake_pid)
+      restore_globals(saved)
+      kill_subject(m.subject)
+      server_stop(port)
+      Nil
+    })
+  assert string.contains(logs, "persist_failed")
+  assert string.contains(logs, "mqtt_message_rejected")
+  Nil
+}
+
+pub fn batch_rejection_acks_immediately_while_commit_is_pending_test() {
+  let saved = save_globals()
+  let port = server_start()
+  let routes =
+    "[[routes]]\n"
+    <> "name = \"ok\"\n"
+    <> "source = \"bus\"\n"
+    <> "event = \"ok\"\n"
+    <> "destinations = [\"http-out\"]\n"
+  let toml = base_toml(port, "sensors/#", 1, 60, 1024, routes)
+  let started_inbox = process.new_subject()
+  let #(store, fake_pid) =
+    start_fake_store(fn(reply, items) {
+      let gate = process.new_subject()
+      process.send(started_inbox, #(list.length(items), gate))
+      let assert Ok(Nil) = process.receive(gate, 5000)
+      process.send(reply, Ok(list.map(items, fn(_) { Ok([]) })))
+      Nil
+    })
+  let logs =
+    capture_output(fn() {
+      let assert Ok(#(_cfg, m, manager)) =
+        source_setup_fake_store(port, "sensors/#", toml, store)
+      let worker = worker_pid(manager)
+      publish_batch_qos(port, worker, 1, [
+        #("sensors/ok", "{\"type\":"),
+        #("sensors/ok", "{\"type\":\"ok\"}"),
+      ])
+      let assert Ok(#(batch_size, gate)) = process.receive(started_inbox, 2000)
+      assert batch_size == 1
+      assert wait_until(fn() { server_pubacks(port) == [1] }, 2000)
+      process.sleep(50)
+      assert server_pubacks(port) == [1]
+      process.send(gate, Nil)
+      assert wait_until(fn() { list.length(server_pubacks(port)) == 2 }, 3000)
+      assert list.sort(server_pubacks(port), int.compare) == [1, 2]
+      assert wait_until(
+        fn() {
+          case metrics.snapshot(m) {
+            Ok(snap) -> snap.events_received == 1 && snap.events_rejected == 1
+            Error(_) -> False
+          }
+        },
+        2000,
+      )
+      mqtt_manager.stop(manager)
+      let _ = wait_until(fn() { server_active_connections(port) == 0 }, 2000)
+      kill_fake_store(fake_pid)
+      restore_globals(saved)
+      kill_subject(m.subject)
+      server_stop(port)
+      Nil
+    })
+  assert string.contains(logs, "invalid json")
+  assert string.contains(logs, "mqtt_message_rejected")
+  assert string.contains(logs, "event_accepted")
+  Nil
+}
+
+pub fn batch_shutdown_during_commit_commits_without_ack_test() {
+  let saved = save_globals()
+  let port = server_start()
+  let routes =
+    "[[routes]]\n"
+    <> "name = \"ok\"\n"
+    <> "source = \"bus\"\n"
+    <> "event = \"ok\"\n"
+    <> "destinations = [\"http-out\"]\n"
+  let toml = base_toml(port, "sensors/#", 1, 60, 1024, routes)
+  let started_inbox = process.new_subject()
+  let #(store, fake_pid) =
+    start_fake_store(fn(reply, items) {
+      let gate = process.new_subject()
+      process.send(started_inbox, #(list.length(items), gate))
+      let assert Ok(Nil) = process.receive(gate, 5000)
+      process.send(reply, Ok(list.map(items, fn(_) { Ok([]) })))
+      Nil
+    })
+  let base_accepts = shutdown.active_accepts()
+  let assert Ok(#(_cfg, m, manager)) =
+    source_setup_fake_store(port, "sensors/#", toml, store)
+  let worker = worker_pid(manager)
+  publish_batch_qos(port, worker, 1, [
+    #("sensors/ok", "{\"type\":\"ok\",\"n\":1}"),
+    #("sensors/ok", "{\"type\":\"ok\",\"n\":2}"),
+  ])
+  let assert Ok(#(batch_size, gate)) = process.receive(started_inbox, 2000)
+  assert batch_size == 2
+  assert shutdown.active_accepts() == base_accepts + 1
+  shutdown.set_shutting_down(True)
+  process.send(gate, Nil)
+  assert wait_until(
+    fn() {
+      case metrics.snapshot(m) {
+        Ok(snap) -> snap.events_received == 2
+        Error(_) -> False
+      }
+    },
+    3000,
+  )
+  assert wait_until(fn() { shutdown.active_accepts() == base_accepts }, 2000)
+  process.sleep(100)
+  assert server_pubacks(port) == []
+  mqtt_manager.stop(manager)
+  let _ = wait_until(fn() { server_active_connections(port) == 0 }, 2000)
+  kill_fake_store(fake_pid)
+  restore_globals(saved)
+  kill_subject(m.subject)
+  server_stop(port)
+  Nil
+}
+
+pub fn batch_shutdown_before_flush_drops_pending_without_persist_or_ack_test() {
+  let saved = save_globals()
+  let port = server_start()
+  let routes =
+    "[[routes]]\n"
+    <> "name = \"ok\"\n"
+    <> "source = \"bus\"\n"
+    <> "event = \"ok\"\n"
+    <> "destinations = [\"http-out\"]\n"
+  let toml = base_toml(port, "sensors/#", 1, 60, 1024, routes)
+  let called = process.new_subject()
+  let #(store, fake_pid) =
+    start_fake_store(fn(reply, items) {
+      process.send(called, list.length(items))
+      process.send(reply, Ok(list.map(items, fn(_) { Ok([]) })))
+      Nil
+    })
+  let assert Ok(#(_cfg, m, manager)) =
+    source_setup_fake_store(port, "sensors/#", toml, store)
+  let worker = worker_pid(manager)
+  suspend(worker)
+  let base = queue_len(worker)
+  shutdown.set_shutting_down(True)
+  server_publish_qos(port, "sensors/ok", "{\"type\":\"ok\",\"n\":1}", 1, False)
+  server_publish_qos(port, "sensors/ok", "{\"type\":\"ok\",\"n\":2}", 1, False)
+  assert wait_until(fn() { queue_len(worker) >= base + 2 }, 3000)
+  resume(worker)
+  assert wait_until(
+    fn() { !process.is_alive(worker) || server_active_connections(port) == 0 },
+    3000,
+  )
+  process.sleep(100)
+  assert process.receive(called, 100) == Error(Nil)
+  assert server_pubacks(port) == []
+  assert wait_until(
+    fn() {
+      case metrics.snapshot(m) {
+        Ok(snap) -> snap.events_received == 0 && snap.events_rejected == 0
+        Error(_) -> False
+      }
+    },
+    2000,
+  )
+  mqtt_manager.stop(manager)
+  let _ = wait_until(fn() { server_active_connections(port) == 0 }, 2000)
+  kill_fake_store(fake_pid)
+  restore_globals(saved)
+  kill_subject(m.subject)
+  server_stop(port)
+  Nil
+}
+
+pub fn batch_qos0_success_does_not_puback_test() {
+  let saved = save_globals()
+  let port = server_start()
+  let routes =
+    "[[routes]]\n"
+    <> "name = \"ok\"\n"
+    <> "source = \"bus\"\n"
+    <> "event = \"ok\"\n"
+    <> "destinations = [\"http-out\"]\n"
+  let toml = base_toml(port, "sensors/#", 1, 60, 1024, routes)
+  let called = process.new_subject()
+  let #(store, fake_pid) =
+    start_fake_store(fn(reply, items) {
+      process.send(called, list.length(items))
+      process.send(reply, Ok(list.map(items, fn(_) { Ok([]) })))
+      Nil
+    })
+  let assert Ok(#(_cfg, m, manager)) =
+    source_setup_fake_store(port, "sensors/#", toml, store)
+  let worker = worker_pid(manager)
+  publish_batch_qos(port, worker, 0, [
+    #("sensors/ok", "{\"type\":\"ok\",\"n\":1}"),
+  ])
+  let assert Ok(1) = process.receive(called, 2000)
+  assert wait_until(
+    fn() {
+      case metrics.snapshot(m) {
+        Ok(snap) -> snap.events_received == 1
+        Error(_) -> False
+      }
+    },
+    2000,
+  )
+  process.sleep(50)
+  assert server_pubacks(port) == []
+  mqtt_manager.stop(manager)
+  let _ = wait_until(fn() { server_active_connections(port) == 0 }, 2000)
+  kill_fake_store(fake_pid)
+  restore_globals(saved)
+  kill_subject(m.subject)
+  server_stop(port)
+  Nil
+}
+
+pub fn batch_worker_panic_releases_guard_and_never_acks_test() {
+  let saved = save_globals()
+  let port = server_start()
+  let routes =
+    "[[routes]]\n"
+    <> "name = \"ok\"\n"
+    <> "source = \"bus\"\n"
+    <> "event = \"ok\"\n"
+    <> "destinations = [\"http-out\"]\n"
+  let toml = base_toml(port, "sensors/#", 1, 60, 1024, routes)
+  let started_inbox = process.new_subject()
+  let #(store, fake_pid) =
+    start_fake_store(fn(reply, items) {
+      process.send(started_inbox, list.length(items))
+      send_invalid_reply(reply)
+      Nil
+    })
+  let base_accepts = shutdown.active_accepts()
+  let logs =
+    capture_output(fn() {
+      let assert Ok(#(_cfg, m, manager)) =
+        source_setup_fake_store(port, "sensors/#", toml, store)
+      let worker = worker_pid(manager)
+      publish_batch_qos(port, worker, 1, [
+        #("sensors/ok", "{\"type\":\"ok\",\"n\":1}"),
+        #("sensors/ok", "{\"type\":\"ok\",\"n\":2}"),
+      ])
+      let assert Ok(2) = process.receive(started_inbox, 2000)
+      assert await_log("message processing panicked", 2000)
+      assert wait_until(
+        fn() { shutdown.active_accepts() == base_accepts },
+        2000,
+      )
+      process.sleep(100)
+      assert server_pubacks(port) == []
+      assert process.is_alive(worker)
+      mqtt_manager.stop(manager)
+      let _ = wait_until(fn() { server_active_connections(port) == 0 }, 2000)
+      kill_fake_store(fake_pid)
+      restore_globals(saved)
+      kill_subject(m.subject)
+      server_stop(port)
+      Nil
+    })
+  assert string.contains(logs, "message processing panicked")
+  Nil
 }

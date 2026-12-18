@@ -8,7 +8,9 @@
 //// 確定してから返す(shutdown 破棄・storage 障害・panic 時は ack しない)。
 
 import gleam/erlang/process.{type Pid}
-import gleam/option.{None, Some}
+import gleam/list
+import gleam/option.{type Option, None, Some}
+import gleam/string
 import vectum/accept
 import vectum/clock
 import vectum/config.{
@@ -16,11 +18,13 @@ import vectum/config.{
 }
 import vectum/id
 import vectum/ingest
+import vectum/metrics
 import vectum/mqtt_ffi
 import vectum/registry
 import vectum/shutdown
 import vectum/source_event
 import vectum/source_worker
+import vectum/storage
 
 /// 1 MQTT Source 分のループ。manager が停止/設定変更時に
 /// `vectum_worker_cmd` の "stop" を送るか、manager 自体が死ぬと終了する。
@@ -47,7 +51,17 @@ fn ops() -> source_worker.Ops(source_event.MqttEvent) {
     resume: mqtt_ffi.source_resume,
     decode_event: source_event.decode_mqtt_event,
     handle_event: handle_event,
+    batchable: batchable,
+    handle_batch: handle_batch,
+    drop_batch: drop_batch,
   )
+}
+
+fn batchable(event: source_event.MqttEvent) -> Option(Int) {
+  case event {
+    source_event.MqttMessage(payload:, ..) -> Some(string.byte_size(payload))
+    _ -> None
+  }
 }
 
 fn handle_event(
@@ -81,17 +95,10 @@ fn handle_event(
         broker,
         reason,
       )
-    source_event.MqttMessage(
-      topic:,
-      payload:,
-      qos:,
-      retain:,
-      packet_id:,
-      size:,
-      gen:,
-    ) -> {
-      let should_ack = process_message(state, topic, payload, qos, retain, size)
-      ack_if(state, should_ack, qos, gen, packet_id)
+    source_event.MqttMessage(..) as message -> {
+      // 通常は batching 経路で処理される。直接呼ばれた場合も同じ処理を通す。
+      let _ =
+        source_worker.run_admitted(fn() { handle_batch(state, [message]) })
       Nil
     }
     source_event.MqttMessageTooLarge(topic:, qos:, packet_id:, size:, gen:, ..) -> {
@@ -138,143 +145,197 @@ fn ack_if(
   }
 }
 
-fn process_message(
-  state: source_worker.State,
-  topic: String,
-  payload: String,
-  qos: Int,
-  retain: Bool,
-  size: Int,
-) -> Bool {
-  case shutdown.is_shutting_down() {
-    True -> {
-      source_worker.log_message_dropped(
-        source_worker.Mqtt,
-        state.source.name,
-        topic,
-        "shutting down",
-      )
-      False
-    }
-    False ->
-      case
-        source_worker.run_admitted(fn() {
-          process_message_admitted(state, topic, payload, qos, retain, size)
-        })
-      {
-        Ok(should_ack) -> should_ack
-        Error(_) -> {
-          source_worker.log_adapter_error(
-            source_worker.Mqtt,
-            state.source.name,
-            source_worker.broker_of(source_worker.Mqtt, state.source),
-            "message processing panicked",
-          )
-          False
-        }
-      }
-  }
+type PendingMqttAccept {
+  PendingMqttAccept(
+    store: storage.Store,
+    metrics: metrics.Metrics,
+    topic: String,
+    qos: Int,
+    gen: Int,
+    packet_id: Int,
+    accepted: accept.Accepted,
+  )
 }
 
-fn process_message_admitted(
+fn drop_batch(
   state: source_worker.State,
-  topic: String,
-  payload: String,
-  qos: Int,
-  retain: Bool,
-  size: Int,
-) -> Bool {
-  let live_config = source_worker.current_config(state.config)
-  let source_name = state.source.name
-  case config.find_source(live_config, source_name) {
-    Error(_) -> {
-      source_worker.reject_without_registry(
-        source_worker.Mqtt,
-        state,
-        topic,
-        404,
-        "unknown source",
-      )
-      True
+  events: List(source_event.MqttEvent),
+) -> Nil {
+  list.each(events, fn(event) {
+    case event {
+      source_event.MqttMessage(topic:, ..) ->
+        source_worker.log_message_dropped(
+          source_worker.Mqtt,
+          state.source.name,
+          topic,
+          "shutting down",
+        )
+      _ -> Nil
     }
-    Ok(source) ->
-      case source.adapter {
-        MqttSource(..) ->
-          case registry.get_store_alive(), registry.get_metrics_alive() {
-            Ok(store), Ok(metrics) -> {
-              case size > live_config.server.max_body_bytes {
-                True -> {
-                  source_worker.reject_with_metrics(
-                    source_worker.Mqtt,
-                    source_name,
-                    topic,
-                    metrics,
-                    413,
-                    "payload size exceeded",
-                  )
-                  True
-                }
-                False -> {
-                  let accepted =
-                    accept.normalize_mqtt(
-                      live_config,
-                      source_name,
-                      topic,
-                      qos,
-                      retain,
-                      payload,
-                      clock.now_rfc3339(),
-                      id.event_id(),
-                    )
-                  case accepted {
-                    Error(accept.Reject(status, reason)) -> {
-                      source_worker.reject_with_metrics(
-                        source_worker.Mqtt,
-                        source_name,
-                        topic,
-                        metrics,
-                        status,
-                        reason,
-                      )
-                      True
-                    }
-                    Ok(accepted_event) ->
-                      case ingest.persist(store, metrics, accepted_event) {
-                        Ok(_) -> True
-                        Error(rejection) -> {
-                          source_worker.log_message_rejected(
+  })
+}
+
+fn handle_batch(
+  state: source_worker.State,
+  events: List(source_event.MqttEvent),
+) -> Nil {
+  let source_name = state.source.name
+  let accepted =
+    list.fold(events, [], fn(acc, event) {
+      case event {
+        source_event.MqttMessage(
+          topic:,
+          payload:,
+          qos:,
+          retain:,
+          packet_id:,
+          size:,
+          gen:,
+        ) -> {
+          let live_config = source_worker.current_config(state.config)
+          case config.find_source(live_config, source_name) {
+            Error(_) -> {
+              source_worker.reject_without_registry(
+                source_worker.Mqtt,
+                state,
+                topic,
+                404,
+                "unknown source",
+              )
+              ack_if(state, True, qos, gen, packet_id)
+              acc
+            }
+            Ok(source) ->
+              case source.adapter {
+                MqttSource(..) ->
+                  case
+                    registry.get_store_alive(),
+                    registry.get_metrics_alive()
+                  {
+                    Ok(store), Ok(metrics) ->
+                      case size > live_config.server.max_body_bytes {
+                        True -> {
+                          source_worker.reject_with_metrics(
                             source_worker.Mqtt,
                             source_name,
                             topic,
-                            rejection.status,
-                            rejection.reason,
+                            metrics,
+                            413,
+                            "payload size exceeded",
                           )
-                          // 永続化失敗は一時障害なので ack せず再配信に委ねる。
-                          False
+                          ack_if(state, True, qos, gen, packet_id)
+                          acc
+                        }
+                        False -> {
+                          let normalized =
+                            accept.normalize_mqtt(
+                              live_config,
+                              source_name,
+                              topic,
+                              qos,
+                              retain,
+                              payload,
+                              clock.now_rfc3339(),
+                              id.event_id(),
+                            )
+                          case normalized {
+                            Error(accept.Reject(status, reason)) -> {
+                              source_worker.reject_with_metrics(
+                                source_worker.Mqtt,
+                                source_name,
+                                topic,
+                                metrics,
+                                status,
+                                reason,
+                              )
+                              ack_if(state, True, qos, gen, packet_id)
+                              acc
+                            }
+                            Ok(accepted_event) -> [
+                              PendingMqttAccept(
+                                store:,
+                                metrics:,
+                                topic:,
+                                qos:,
+                                gen:,
+                                packet_id:,
+                                accepted: accepted_event,
+                              ),
+                              ..acc
+                            ]
+                          }
                         }
                       }
+                    _, _ -> {
+                      source_worker.log_storage_unavailable(
+                        source_worker.Mqtt,
+                        source_name,
+                        topic,
+                      )
+                      // 一時障害で永続化できていないので ACK しない。
+                      acc
+                    }
                   }
+                _ -> {
+                  source_worker.reject_without_registry(
+                    source_worker.Mqtt,
+                    state,
+                    topic,
+                    404,
+                    "unknown source",
+                  )
+                  ack_if(state, True, qos, gen, packet_id)
+                  acc
                 }
               }
-            }
-            _, _ -> {
-              source_worker.log_storage_unavailable(
+          }
+        }
+        _ -> acc
+      }
+    })
+    |> list.reverse()
+  case accepted {
+    [] -> Nil
+    [PendingMqttAccept(store:, metrics:, ..), ..] -> {
+      let items = list.map(accepted, fn(item) { item.accepted })
+      let results = ingest.persist_many(store, metrics, items)
+      log_batch_persist_results(state, source_name, accepted, results)
+    }
+  }
+}
+
+fn log_batch_persist_results(
+  state: source_worker.State,
+  source_name: String,
+  accepted: List(PendingMqttAccept),
+  results: List(Result(ingest.Outcome, ingest.Rejection)),
+) -> Nil {
+  case accepted {
+    [] -> Nil
+    [PendingMqttAccept(topic:, qos:, gen:, packet_id:, ..), ..rest_accepted] ->
+      case results {
+        [] -> Nil
+        [result, ..rest_results] -> {
+          case result {
+            Ok(_) -> ack_if(state, True, qos, gen, packet_id)
+            Error(rejection) -> {
+              source_worker.log_message_rejected(
                 source_worker.Mqtt,
                 source_name,
                 topic,
+                rejection.status,
+                rejection.reason,
               )
-              False
+              // 永続化失敗の項目は ACK しない(再配信に委ねる)。
+              Nil
             }
           }
-        _ -> {
-          source_worker.reject_without_registry(
-            source_worker.Mqtt,
+          log_batch_persist_results(
             state,
-            topic,
-            404,
-            "unknown source",
+            source_name,
+            rest_accepted,
+            rest_results,
           )
-          True
         }
       }
   }

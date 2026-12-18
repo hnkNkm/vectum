@@ -4,8 +4,10 @@
 import gleam/int
 import gleam/list
 import gleam/string
+import sqlight
 import vectum/accept
 import vectum/clock
+import vectum/event
 import vectum/id
 import vectum/log
 import vectum/metrics.{type Metrics}
@@ -57,15 +59,7 @@ pub fn persist(
       ids,
     )
   {
-    Error(error) -> {
-      metrics.record_rejected(metrics)
-      log.error([
-        #("msg", "persist_failed"),
-        #("source", event.source),
-        #("error", string.inspect(error)),
-      ])
-      Error(Rejection(500, "persist failed"))
-    }
+    Error(error) -> persist_failed(metrics, event, error)
     Ok(persisted) -> {
       metrics.record_received(metrics)
       log.info([
@@ -78,4 +72,91 @@ pub fn persist(
       Ok(Outcome(event_id: event.id, deliveries: list.length(persisted)))
     }
   }
+}
+
+/// 正規化済み Event 群を storage の 1 回の accept_many で永続化する。
+/// 結果は accepted と同じ長さ・位置対応で、ログと metrics は `persist` と同一。
+/// 1 件の制約違反は storage 側で隔離され、他の正常項目は commit される。
+pub fn persist_many(
+  store: Store,
+  metrics: Metrics,
+  accepted: List(accept.Accepted),
+) -> List(Result(Outcome, Rejection)) {
+  case accepted {
+    [] -> []
+    _ -> {
+      let now_ms = clock.now_ms()
+      let items =
+        list.map(accepted, fn(item) {
+          let accept.Accepted(event:, deliveries:) = item
+          let destinations =
+            list.map(deliveries, fn(planned) { planned.destination })
+          let payloads = list.map(deliveries, fn(planned) { planned.payload })
+          let ids = list.map(destinations, fn(_) { id.delivery_id() })
+          storage.AcceptItem(
+            event:,
+            destinations:,
+            payloads:,
+            now_ms:,
+            delivery_ids: ids,
+          )
+        })
+      case storage.call_accept_many(store, items) {
+        Ok(results) -> persist_many_results(metrics, accepted, results)
+        Error(error) ->
+          list.map(accepted, fn(item) {
+            let accept.Accepted(event:, ..) = item
+            persist_failed(metrics, event, error)
+          })
+      }
+    }
+  }
+}
+
+fn persist_many_results(
+  metrics: Metrics,
+  accepted: List(accept.Accepted),
+  results: List(Result(List(storage.Delivery), sqlight.Error)),
+) -> List(Result(Outcome, Rejection)) {
+  case accepted {
+    [] -> []
+    [accept.Accepted(event:, ..), ..rest_accepted] ->
+      case results {
+        [] -> []
+        [result, ..rest_results] -> {
+          let outcome = case result {
+            Ok(persisted) -> {
+              metrics.record_received(metrics)
+              log.info([
+                #("msg", "event_accepted"),
+                #("event_id", event.id),
+                #("source", event.source),
+                #("event_type", event.event_type),
+                #("deliveries", int.to_string(list.length(persisted))),
+              ])
+              Ok(Outcome(event_id: event.id, deliveries: list.length(persisted)))
+            }
+            Error(error) -> persist_failed(metrics, event, error)
+          }
+          [
+            outcome,
+            ..persist_many_results(metrics, rest_accepted, rest_results)
+          ]
+        }
+      }
+  }
+}
+
+fn persist_failed(
+  metrics: Metrics,
+  event: event.Event,
+  error: sqlight.Error,
+) -> Result(Outcome, Rejection) {
+  metrics.record_rejected(metrics)
+  log.error([
+    #("msg", "persist_failed"),
+    #("source", event.source),
+    #("error", string.inspect(error)),
+  ])
+  Error(Rejection(500, "persist failed"))
 }

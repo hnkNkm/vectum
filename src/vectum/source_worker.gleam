@@ -9,6 +9,7 @@ import gleam/dynamic.{type Dynamic}
 import gleam/erlang/atom
 import gleam/erlang/process.{type Pid, type Selector}
 import gleam/int
+import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/string
 import vectum/clock
@@ -22,6 +23,14 @@ import vectum/shutdown
 import vectum/source_event
 
 const poll_interval_ms = 200
+
+/// 受信メッセージをまとめて永続化する source batch の上限。
+/// 1 件目は上限を超えても受け入れ、追加直後に flush する。
+pub const source_batch_max_items = 32
+
+pub const source_batch_max_bytes = 4_194_304
+
+pub const source_batch_wait_ms = 2
 
 pub type Kind {
   Nats
@@ -57,7 +66,15 @@ pub type Ops(event) {
     resume: fn(Pid) -> Nil,
     decode_event: fn(Dynamic) -> Result(event, Nil),
     handle_event: fn(State, event) -> Nil,
+    /// batch 可能なら payload バイト数、即時処理なら None。
+    batchable: fn(event) -> Option(Int),
+    handle_batch: fn(State, List(event)) -> Nil,
+    drop_batch: fn(State, List(event)) -> Nil,
   )
+}
+
+type PendingBatch(event) {
+  PendingBatch(items: List(event), count: Int, bytes: Int, deadline_ms: Int)
 }
 
 type Msg {
@@ -95,7 +112,7 @@ pub fn run(
       next_socket_start_ms: 0,
     )
     |> start_socket(ops)
-  loop(state, selector, ops)
+  loop(state, selector, ops, None)
 }
 
 fn decode_worker_cmd(dynamic: Dynamic) -> Msg {
@@ -105,26 +122,198 @@ fn decode_worker_cmd(dynamic: Dynamic) -> Msg {
   }
 }
 
-fn loop(state: State, selector: Selector(Msg), ops: Ops(event)) -> Nil {
-  case process.selector_receive(selector, poll_interval_ms) {
+fn loop(
+  state: State,
+  selector: Selector(Msg),
+  ops: Ops(event),
+  pending: Option(PendingBatch(event)),
+) -> Nil {
+  let timeout =
+    batch_receive_timeout(
+      pending_deadline(pending),
+      clock.now_ms(),
+      poll_interval_ms,
+    )
+  case process.selector_receive(selector, timeout) {
     Ok(Raw(dynamic)) -> {
-      case ops.decode_event(dynamic) {
-        Ok(event) -> ops.handle_event(state, event)
-        Error(_) -> Nil
+      let pending = flush_if_due(state, ops, pending)
+      let pending = case ops.decode_event(dynamic) {
+        Ok(event) ->
+          case ops.batchable(event) {
+            Some(item_bytes) ->
+              add_to_batch(state, ops, pending, event, item_bytes)
+            None -> {
+              flush_batch(state, ops, pending)
+              ops.handle_event(state, event)
+              None
+            }
+          }
+        Error(_) -> {
+          flush_batch(state, ops, pending)
+          None
+        }
       }
       resume_socket(state.socket, ops)
-      loop(state, selector, ops)
+      loop(state, selector, ops, pending)
     }
     Ok(WorkerCmd(source_event.Stop)) -> {
+      // pending batch は永続化も ACK もせず破棄する(少なくとも一度の配送)。
       close_socket(state.socket, ops)
       Nil
     }
-    Ok(WorkerCmd(source_event.Unknown)) -> loop(state, selector, ops)
+    Ok(WorkerCmd(source_event.Unknown)) -> loop(state, selector, ops, pending)
     Ok(ManagerDown) -> {
       close_socket(state.socket, ops)
       Nil
     }
-    Error(Nil) -> loop(tick(state, ops), selector, ops)
+    Error(Nil) -> {
+      let pending = flush_if_due(state, ops, pending)
+      let state = tick(state, ops)
+      loop(state, selector, ops, pending)
+    }
+  }
+}
+
+/// selector の待ち時間。pending batch があれば wait deadline までの残り時間を
+/// poll_interval_ms で上界にする。
+pub fn batch_receive_timeout(
+  deadline_ms: Option(Int),
+  now_ms: Int,
+  poll_ms: Int,
+) -> Int {
+  case deadline_ms {
+    None -> poll_ms
+    Some(deadline) -> int.min(poll_ms, int.max(deadline - now_ms, 0))
+  }
+}
+
+/// 既存 batch に次の 1 件を足すと上限を超えるか(先頭の 1 件は常に許可)。
+pub fn batch_should_flush_before(
+  count: Int,
+  bytes: Int,
+  next_bytes: Int,
+) -> Bool {
+  case count <= 0 {
+    True -> False
+    False ->
+      count >= source_batch_max_items
+      || bytes + next_bytes > source_batch_max_bytes
+  }
+}
+
+/// 追加後の batch が即時 flush の上限に達したか。
+pub fn batch_reached_limit(count: Int, bytes: Int) -> Bool {
+  count >= source_batch_max_items || bytes >= source_batch_max_bytes
+}
+
+fn pending_deadline(pending: Option(PendingBatch(event))) -> Option(Int) {
+  case pending {
+    None -> None
+    Some(PendingBatch(deadline_ms:, ..)) -> Some(deadline_ms)
+  }
+}
+
+fn flush_if_due(
+  state: State,
+  ops: Ops(event),
+  pending: Option(PendingBatch(event)),
+) -> Option(PendingBatch(event)) {
+  case pending {
+    None -> None
+    Some(PendingBatch(deadline_ms:, ..) as batch) ->
+      case clock.now_ms() >= deadline_ms {
+        True -> {
+          flush_batch(state, ops, Some(batch))
+          None
+        }
+        False -> Some(batch)
+      }
+  }
+}
+
+fn add_to_batch(
+  state: State,
+  ops: Ops(event),
+  pending: Option(PendingBatch(event)),
+  event: event,
+  item_bytes: Int,
+) -> Option(PendingBatch(event)) {
+  let now = clock.now_ms()
+  case pending {
+    None -> start_batch(state, ops, event, item_bytes, now)
+    Some(PendingBatch(items:, count:, bytes:, deadline_ms:) as batch) ->
+      case batch_should_flush_before(count, bytes, item_bytes) {
+        True -> {
+          flush_batch(state, ops, Some(batch))
+          start_batch(state, ops, event, item_bytes, now)
+        }
+        False -> {
+          let next =
+            PendingBatch(
+              items: [event, ..items],
+              count: count + 1,
+              bytes: bytes + item_bytes,
+              deadline_ms:,
+            )
+          case batch_reached_limit(next.count, next.bytes) {
+            True -> {
+              flush_batch(state, ops, Some(next))
+              None
+            }
+            False -> Some(next)
+          }
+        }
+      }
+  }
+}
+
+fn start_batch(
+  state: State,
+  ops: Ops(event),
+  event: event,
+  item_bytes: Int,
+  now: Int,
+) -> Option(PendingBatch(event)) {
+  let batch =
+    PendingBatch(
+      items: [event],
+      count: 1,
+      bytes: item_bytes,
+      deadline_ms: now + source_batch_wait_ms,
+    )
+  case batch_reached_limit(batch.count, batch.bytes) {
+    True -> {
+      flush_batch(state, ops, Some(batch))
+      None
+    }
+    False -> Some(batch)
+  }
+}
+
+fn flush_batch(
+  state: State,
+  ops: Ops(event),
+  pending: Option(PendingBatch(event)),
+) -> Nil {
+  case pending {
+    None -> Nil
+    Some(PendingBatch(items:, ..)) -> {
+      let events = list.reverse(items)
+      case shutdown.is_shutting_down() {
+        True -> ops.drop_batch(state, events)
+        False ->
+          case run_admitted(fn() { ops.handle_batch(state, events) }) {
+            Ok(_) -> Nil
+            Error(_) ->
+              log_adapter_error(
+                ops.kind,
+                state.source.name,
+                ops.broker_of(state.source),
+                "message processing panicked",
+              )
+          }
+      }
+    }
   }
 }
 
