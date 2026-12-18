@@ -720,3 +720,82 @@ pub fn mqtt_source_rejects_retain_test() {
     })
   })
 }
+
+pub fn mqtt_explicit_client_id_must_be_unique_per_broker_test() {
+  let source = fn(
+    name: String,
+    broker: String,
+    client_id_line: String,
+    extra: String,
+  ) {
+    "[[sources]]\nname = \""
+    <> name
+    <> "\"\ntype = \"mqtt\"\nbroker = \""
+    <> broker
+    <> "\"\ntopic = \"a/#\"\ntype_fixed = \"ping\"\n"
+    <> client_id_line
+    <> extra
+  }
+  let destination = fn(name: String, broker: String, client_id_line: String) {
+    "[[destinations]]\nname = \""
+    <> name
+    <> "\"\ntype = \"mqtt\"\nbroker = \""
+    <> broker
+    <> "\"\ntopic = \"out/events\"\n"
+    <> client_id_line
+  }
+  let broker_a = "mqtt://127.0.0.1:1883"
+  let broker_b = "mqtt://127.0.0.1:1884"
+  let shared = "client_id = \"shared-client\"\n"
+
+  let assert_conflict = fn(toml: String, first: String, second: String) {
+    let assert Error(config.ConfigError(messages)) =
+      config.parse_with(toml, no_env)
+    assert list.any(messages, fn(message) {
+      string.contains(message, first)
+      && string.contains(message, second)
+      && string.contains(message, "client_id")
+    })
+    assert list.all(messages, fn(message) {
+      !string.contains(message, "src-secret")
+    })
+  }
+
+  // source-source(keepalive / credentials が違っても同じ broker + client_id は衝突)
+  let duplicate_sources =
+    source(
+      "s1",
+      broker_a,
+      shared,
+      "keepalive = 30\nusername = \"alice\"\npassword = \"src-secret\"\n",
+    )
+    <> source("s2", broker_a, shared, "keepalive = 60\n")
+  assert_conflict(duplicate_sources, "source s1", "source s2")
+
+  // source-destination
+  let duplicate_source_destination =
+    source("s1", broker_a, shared, "") <> destination("d1", broker_a, shared)
+  assert_conflict(duplicate_source_destination, "source s1", "destination d1")
+
+  // destination-destination
+  let duplicate_destinations =
+    destination("d1", broker_a, shared) <> destination("d2", broker_a, shared)
+  assert_conflict(duplicate_destinations, "destination d1", "destination d2")
+
+  // 衝突しないケース: 別 broker、別 client_id、明示 vs 未指定、
+  // 未指定同士の複数接続、client_id の大文字小文字違い。
+  let allowed = [
+    source("s1", broker_a, shared, "") <> destination("d1", broker_b, shared),
+    source("s1", broker_a, "client_id = \"a-node\"\n", "")
+      <> destination("d1", broker_a, "client_id = \"b-node\"\n"),
+    source("s1", broker_a, shared, "") <> destination("d1", broker_a, ""),
+    source("s1", broker_a, "", "")
+      <> source("s2", broker_a, "", "")
+      <> destination("d1", broker_a, ""),
+    source("s1", broker_a, "client_id = \"Node\"\n", "")
+      <> destination("d1", broker_a, "client_id = \"node\"\n"),
+  ]
+  list.each(allowed, fn(toml) {
+    let assert Ok(_) = config.parse_with(toml, no_env)
+  })
+}
