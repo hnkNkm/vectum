@@ -294,11 +294,25 @@ pub fn connect(path: String) -> Result(sqlight.Connection, sqlight.Error) {
   sqlight.open(path)
 }
 
-/// 読み取り専用接続。SQLite URI の `mode=ro` を使い、書き込みも migrate もできない。
-/// WAL モードの DB は `-wal`/`-shm` が無い状態で書き込み不可のディレクトリに置かれると
-/// `mode=ro` で開けないため、その場合だけ `-wal`/`-journal` が無いことを確認して
-/// `immutable=1` にフォールバックする。
+/// 読み取り専用接続。書き込みも migrate もできない。
+/// WAL モードの DB を `-wal`/`-shm` が無い状態で `mode=ro` で開くと SQLite が
+/// sidecar を作ってしまうため、活動中の WAL/SHM が無い checkpoint 済み DB は
+/// `immutable=1` で開いてファイルを一切変更しない。WAL に未 checkpoint の内容が
+/// ある場合・WAL/SHM の両方が存在する場合(活動中の可能性がある)は、commit 済み
+/// データを失わないよう `mode=ro` を使う(SHM が無い WAL では mode=ro が SHM を
+/// 作るが、WAL の内容を読むことを優先する)。書き込み不可のディレクトリで
+/// `mode=ro` が失敗した場合のみ、WAL/journal が無いことを確認して `immutable=1`
+/// にフォールバックする。
 pub fn connect_readonly(
+  path: String,
+) -> Result(sqlight.Connection, sqlight.Error) {
+  case should_open_immutable(path) {
+    True -> open_immutable_readonly(path)
+    False -> open_mode_readonly(path)
+  }
+}
+
+fn open_mode_readonly(
   path: String,
 ) -> Result(sqlight.Connection, sqlight.Error) {
   case sqlight.open(readonly_uri(path)) {
@@ -314,6 +328,29 @@ pub fn connect_readonly(
           }
         }
       }
+  }
+}
+
+/// 読取り時に SQLite が `-wal`/`-shm` を作らないよう、sidecar が無い
+/// checkpoint 済み DB では immutable オープンを使う。WAL が非空、または
+/// WAL/SHM が両方存在する場合は活動中とみなし、`mode=ro` で読む。
+fn should_open_immutable(path: String) -> Bool {
+  case path {
+    ":memory:" -> False
+    _ -> {
+      let wal_active = case simplifile.file_info(path <> "-wal") {
+        Error(_) -> False
+        Ok(wal) -> wal.size > 0 || file_nonempty(path <> "-shm")
+      }
+      !wal_active && !file_nonempty(path <> "-journal")
+    }
+  }
+}
+
+fn file_nonempty(path: String) -> Bool {
+  case simplifile.file_info(path) {
+    Error(_) -> False
+    Ok(info) -> info.size > 0
   }
 }
 
