@@ -1615,7 +1615,7 @@ fn table_column_names(conn: sqlight.Connection, table: String) -> List(String) {
   columns
 }
 
-pub fn ensure_text_column_handles_duplicate_and_other_errors_test() {
+pub fn ensure_text_column_handles_recheck_after_alter_error_test() {
   let assert Ok(conn) = storage.connect(":memory:")
   let assert Ok(Nil) = sqlight.exec("create table t (a text)", conn)
 
@@ -1636,17 +1636,51 @@ pub fn ensure_text_column_handles_duplicate_and_other_errors_test() {
       "alter table t add column b text",
     )
 
-  // pragma が未検出のまま競合 ALTER が duplicate column name を返しても成功扱い。
+  // sqlight.exec は複文を実行し、1 文目で列追加後に 2 文目のエラーを返す。
+  let assert Error(sqlight.SqlightError(message: probe_message, ..)) =
+    sqlight.exec(
+      "alter table t add column probe text; select * from missing_after_probe",
+      conn,
+    )
+  assert string.contains(string.lowercase(probe_message), "no such table")
+  assert table_column_names(conn, "t") == ["a", "b", "probe"]
+
+  // エラー文字列が duplicate column name でなくても、ALTER 後に pragma を
+  // 再確認して対象列が存在すれば冪等成功とする。
   let assert Ok(Nil) =
+    storage.ensure_text_column(
+      conn,
+      "t",
+      "c",
+      "alter table t add column c text; select * from missing_after_alter",
+    )
+  assert table_column_names(conn, "t") == ["a", "b", "probe", "c"]
+
+  // 実際の duplicate column name エラーでも、対象列が再確認できれば成功。
+  let assert Ok(Nil) =
+    storage.ensure_text_column(
+      conn,
+      "t",
+      "d",
+      "alter table t add column d text; alter table t add column d text",
+    )
+  assert table_column_names(conn, "t") == ["a", "b", "probe", "c", "d"]
+
+  // duplicate column name を含むメッセージでも、対象列が存在しなければ
+  // メッセージだけで成功扱いにはせず元のエラーを返す。
+  let assert Error(sqlight.SqlightError(message: duplicate_message, ..)) =
     storage.ensure_text_column(
       conn,
       "t",
       "race_check_column",
       "alter table t add column b text",
     )
-  assert table_column_names(conn, "t") == ["a", "b"]
+  assert string.contains(
+    string.lowercase(duplicate_message),
+    "duplicate column name",
+  )
 
-  // duplicate column 以外の ALTER エラーはそのまま返す。
+  // 対象列が追加されない通常の ALTER 失敗は元のエラーを返す。
   let assert Error(sqlight.SqlightError(message: message, ..)) =
     storage.ensure_text_column(
       conn,
@@ -1655,6 +1689,47 @@ pub fn ensure_text_column_handles_duplicate_and_other_errors_test() {
       "alter table missing_table add column x text",
     )
   assert string.contains(string.lowercase(message), "no such table")
+}
+
+/// ALTER エラー後の再確認判定はエラーメッセージに依存せず、再確認クエリ
+/// 自体が失敗した場合も元の ALTER エラーを優先する。
+pub fn ensure_column_after_alter_error_preserves_original_error_test() {
+  let original =
+    sqlight.SqlightError(sqlight.GenericError, "localized error message", -1)
+  assert storage.ensure_column_after_alter_error(
+      "claim_deadline_ms",
+      original,
+      fn() { Ok(["id", "claim_deadline_ms"]) },
+    )
+    == Ok(Nil)
+
+  assert storage.ensure_column_after_alter_error(
+      "claim_deadline_ms",
+      original,
+      fn() { Ok(["id", "payload"]) },
+    )
+    == Error(original)
+
+  let recheck_error = sqlight.SqlightError(sqlight.Busy, "recheck failed", -1)
+  assert storage.ensure_column_after_alter_error(
+      "claim_deadline_ms",
+      original,
+      fn() { Error(recheck_error) },
+    )
+    == Error(original)
+
+  let duplicate_error =
+    sqlight.SqlightError(
+      sqlight.GenericError,
+      "duplicate column name: other",
+      -1,
+    )
+  assert storage.ensure_column_after_alter_error(
+      "claim_deadline_ms",
+      duplicate_error,
+      fn() { Ok(["other"]) },
+    )
+    == Error(duplicate_error)
 }
 
 // ---- I/O performance workstream: schema indexes, dynamic ops queries ----
