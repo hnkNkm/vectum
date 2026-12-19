@@ -167,6 +167,50 @@ pub fn metadata_numeric_eq_matches_test() {
   assert route.matches_route(r, e)
 }
 
+pub fn metadata_numeric_range_coercion_test() {
+  let metadata_route = fn(op: filter.Op, value: event.EventValue) {
+    Route(
+      name: "m",
+      source: "github",
+      event: "*",
+      destinations: ["out"],
+      filters: [Filter(path: "metadata.x-retry", op:, value:)],
+      condition: None,
+      transform: None,
+    )
+  }
+
+  // 数値フィルタ値なら metadata の文字列を数値へ解決し直して range 比較する。
+  let e = meta_ev([#("x-retry", "5")])
+  assert route.matches_route(metadata_route(filter.Gte, event.Int(5)), e)
+  assert route.matches_route(metadata_route(filter.Gt, event.Int(4)), e)
+  assert route.matches_route(metadata_route(filter.Lt, event.Int(6)), e)
+  assert route.matches_route(metadata_route(filter.Lte, event.Int(5)), e)
+
+  // filter 値が文字列なら metadata も文字列のまま扱い、数値 range にしない。
+  assert !route.matches_route(metadata_route(filter.Lt, event.String("6")), e)
+  assert !route.matches_route(metadata_route(filter.Gt, event.String("4")), e)
+
+  // 小数 metadata は Float に解決される。
+  let decimal = meta_ev([#("x-retry", "5.5")])
+  assert route.matches_route(
+    metadata_route(filter.Gt, event.Float(5.0)),
+    decimal,
+  )
+  assert route.matches_route(
+    metadata_route(filter.Eq, event.Float(5.5)),
+    decimal,
+  )
+
+  // 数値でない metadata は string として eq のみ。
+  let text = meta_ev([#("x-retry", "abc")])
+  assert !route.matches_route(metadata_route(filter.Gt, event.Int(0)), text)
+  assert route.matches_route(
+    metadata_route(filter.Eq, event.String("abc")),
+    text,
+  )
+}
+
 pub fn metadata_filter_does_not_leak_into_data_test() {
   // Data 側に同名キーがあっても、metadata. プレフィックスは Metadata を見る
   let e =

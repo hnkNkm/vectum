@@ -1,6 +1,5 @@
-import gleam/float
-import gleam/int
 import gleam/list
+import gleam/order
 import gleam/string
 import vectum/event.{type EventValue}
 
@@ -181,41 +180,18 @@ fn result_is_ok(result: Result(a, b)) -> Bool {
 }
 
 fn compare_numbers(op: Op, left: EventValue, right: EventValue) -> Bool {
-  // Int 同士は整数のまま比較する。Float 経由では 2^53 超で誤順序になる。
-  case left, right {
-    event.Int(a), event.Int(b) ->
+  // Int/Float のみを exact に比較する。String は数値として解釈しない
+  // (Metadata の数値化は route 側で filter 値が数値のときだけ行う)。
+  case event.compare_numbers(left, right) {
+    Ok(ordering) ->
       case op {
-        Gt -> a > b
-        Gte -> a >= b
-        Lt -> a < b
-        Lte -> a <= b
+        Gt -> ordering == order.Gt
+        Gte -> ordering != order.Lt
+        Lt -> ordering == order.Lt
+        Lte -> ordering != order.Gt
         _ -> False
       }
-    _, _ ->
-      case as_number(left), as_number(right) {
-        Ok(a), Ok(b) ->
-          case op {
-            Gt -> a >. b
-            Gte -> a >=. b
-            Lt -> a <. b
-            Lte -> a <=. b
-            _ -> False
-          }
-        _, _ -> False
-      }
-  }
-}
-
-fn as_number(value: EventValue) -> Result(Float, Nil) {
-  case value {
-    event.Int(n) -> Ok(int.to_float(n))
-    event.Float(n) -> Ok(n)
-    event.String(text) ->
-      case int.parse(text) {
-        Ok(n) -> Ok(int.to_float(n))
-        Error(_) -> float.parse(text)
-      }
-    _ -> Error(Nil)
+    Error(_) -> False
   }
 }
 
