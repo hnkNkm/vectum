@@ -368,7 +368,8 @@ active_data(St, Cfg, Data) ->
 
 resume_from_pause(St, Cfg) ->
     Owner = maps:get(owner, Cfg),
-    case handle_data(St, <<>>) of
+    St1 = resume_keepalive(St),
+    case handle_data(St1, <<>>) of
         {ok, St2} ->
             arm_or_pause(St2, Cfg);
         {paused, St2} ->
@@ -376,6 +377,16 @@ resume_from_pause(St, Cfg) ->
         {error, Reason} ->
             send_event(Owner, <<"error">>, Reason, <<>>, <<>>, 0),
             {disconnected, Reason}
+    end.
+
+%% Paused mode suppresses PONG timeouts because socket reads are stopped.
+%% On resume, give the outstanding PING a fresh timeout window from now so an
+%% old paused ping cannot trigger an immediate spurious timeout before queued
+%% PONG frames are read (mirrors MQTT source resume_keepalive).
+resume_keepalive(St) ->
+    case maps:get(awaiting_pong, St) of
+        true -> St#{ping_sent_at => vectum_transport_ffi:now_ms()};
+        false -> St
     end.
 
 keepalive(St, Cfg) ->
@@ -766,13 +777,62 @@ classify_server_error_typed(ErrRaw) ->
     end.
 
 clean_text(Bin) when is_binary(Bin) ->
-    S0 = unicode:characters_to_list(Bin),
+    S0 = unicode:characters_to_list(sanitize_utf8(Bin)),
     S1 = string:trim(S0),
     S2 = string:trim(S1, both, "'"),
     S3 = string:trim(S2),
     unicode:characters_to_binary(S3);
 clean_text(_) ->
     <<>>.
+
+%% Replace invalid UTF-8 bytes with ASCII '?' so malformed server -ERR
+%% lines map to normal protocol/auth errors instead of crashing the parser.
+%% Scan valid runs with binary matching and emit slices; batch consecutive
+%% invalid bytes into one count before building the replacement binary.
+%% Total work and retained memory are linear in the input size.
+sanitize_utf8(Bin) when is_binary(Bin) ->
+    case sanitize_utf8_scan(Bin, Bin, 0, 0, 0, []) of
+        [Only] -> Only;
+        Chunks -> iolist_to_binary(Chunks)
+    end.
+
+%% Rest is the unread suffix of Original at byte offset Pos.
+%% Start is the offset of the current un-emitted valid run; QCount is the
+%% number of consecutive invalid bytes seen after that run (or before the
+%% next valid run). Acc holds completed chunks in reverse output order.
+sanitize_utf8_scan(<<>>, Original, Pos, Start, QCount, Acc) ->
+    Acc1 = case Pos > Start of
+        true -> [binary:part(Original, Start, Pos - Start) | Acc];
+        false -> Acc
+    end,
+    Acc2 = case QCount > 0 of
+        true -> [question_bytes(QCount) | Acc1];
+        false -> Acc1
+    end,
+    lists:reverse(Acc2);
+sanitize_utf8_scan(<<C/utf8, Rest/binary>>, Original, Pos, Start, QCount, Acc) ->
+    {Start1, Acc1} = case QCount > 0 of
+        true -> {Pos, [question_bytes(QCount) | Acc]};
+        false -> {Start, Acc}
+    end,
+    NextPos = Pos + utf8_byte_size(C),
+    sanitize_utf8_scan(Rest, Original, NextPos, Start1, 0, Acc1);
+sanitize_utf8_scan(<<_Bad, Rest/binary>>, Original, Pos, Start, QCount, Acc) ->
+    {Start1, Acc1, QCount1} = case Pos > Start of
+        true ->
+            {Pos + 1, [binary:part(Original, Start, Pos - Start) | Acc], 1};
+        false ->
+            {Pos + 1, Acc, QCount + 1}
+    end,
+    sanitize_utf8_scan(Rest, Original, Pos + 1, Start1, QCount1, Acc1).
+
+utf8_byte_size(C) when C =< 16#7F -> 1;
+utf8_byte_size(C) when C =< 16#7FF -> 2;
+utf8_byte_size(C) when C =< 16#FFFF -> 3;
+utf8_byte_size(_) -> 4.
+
+question_bytes(1) -> <<"?">>;
+question_bytes(Count) -> binary:copy(<<"?">>, Count).
 
 parse_non_negative_int(Bin) ->
     try binary_to_integer(Bin) of
@@ -1363,8 +1423,8 @@ send_nats_publish_now(St, Ref) ->
                                 integer_to_binary(Size), <<"\r\n">>,
                                 Payload, <<"\r\nPING\r\n">>
                             ]),
-                            case vectum_transport_ffi:sock_send_state(
-                                     St, Frame) of
+                            case vectum_transport_ffi:sock_send_state_deadline(
+                                     St, Frame, Deadline) of
                                 ok ->
                                     Pending2 = maps:put(
                                         Ref, Req#{sent => true},
@@ -1375,8 +1435,10 @@ send_nats_publish_now(St, Ref) ->
                                         pending => Pending2,
                                         inflight => Inflight2
                                     };
+                                {error, timeout} ->
+                                    handle_publish_send_timeout(St, Ref);
                                 {error, Reason} ->
-                                    handle_disconnect(
+                                    handle_disconnect_abortive(
                                         St, sock_reason_bin(Reason))
                             end
                     end
@@ -1556,6 +1618,35 @@ handle_disconnect(St, ReasonBin) ->
     St2 = fail_all_pending(St1, {error, {retryable, ReasonBin}}),
     enter_backoff(St2).
 
+%% A send timeout may leave a partial PUB/PING frame on the socket (or the
+%% kernel auto-closed it via send_timeout_close), so never reuse the stream:
+%% fail the timed-out publish with Timeout, abortively close, and let the
+%% remaining pending requests retry after reconnect.
+handle_publish_send_timeout(St, Ref) ->
+    St1 = finish_pending(St, Ref, {error, timeout}),
+    St2 = close_and_clear_abortive(St1),
+    St3 = fail_all_pending(St2, {error, {retryable,
+        <<"connect: timeout">>}}),
+    enter_backoff(St3).
+
+handle_disconnect_abortive(St, ReasonBin) ->
+    St1 = close_and_clear_abortive(St),
+    St2 = fail_all_pending(St1, {error, {retryable, ReasonBin}}),
+    enter_backoff(St2).
+
+close_and_clear_abortive(St) ->
+    close_session_socket_abortive(St),
+    St#{sock => undefined, transport => undefined, buf => <<>>}.
+
+close_session_socket_abortive(St) ->
+    case maps:get(sock, St) of
+        undefined ->
+            ok;
+        Sock ->
+            vectum_transport_ffi:close_sock_abortive(
+                maps:get(transport, St), Sock)
+    end.
+
 enter_backoff(St) ->
     Delay = maps:get(backoff_ms, St),
     Next = now_ms() + Delay,
@@ -1678,6 +1769,7 @@ min_timeout(List, Default) ->
     min(Default, lists:min(List)).
 
 clamp_timeout(T) when T < 0 -> 0;
+clamp_timeout(T) when T > 4294967295 -> 4294967295;
 clamp_timeout(T) -> T.
 
 parse_info_max(Json, Default) ->

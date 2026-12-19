@@ -97,6 +97,113 @@ pub fn int_comparison_is_exact_test() {
   assert filter.matches(f, data)
 }
 
+fn data_with(value: event.EventValue) -> event.EventValue {
+  event.Object(dict.from_list([#("n", value)]))
+}
+
+fn range_matches(
+  data_value: event.EventValue,
+  op: filter.Op,
+  filter_value: event.EventValue,
+) -> Bool {
+  filter.matches(
+    Filter(path: "n", op:, value: filter_value),
+    data_with(data_value),
+  )
+}
+
+pub fn numeric_range_does_not_coerce_strings_test() {
+  // Data の文字列は数値比較に参加しない。
+  let data_string = data_with(event.String("5"))
+  assert !filter.matches(
+    Filter(path: "n", op: filter.Gt, value: event.Int(4)),
+    data_string,
+  )
+  assert !filter.matches(
+    Filter(path: "n", op: filter.Gte, value: event.Int(5)),
+    data_string,
+  )
+  assert !filter.matches(
+    Filter(path: "n", op: filter.Lt, value: event.Int(6)),
+    data_string,
+  )
+  assert !filter.matches(
+    Filter(path: "n", op: filter.Lte, value: event.Int(5)),
+    data_string,
+  )
+
+  // filter value 側の文字列も数値比較に参加しない。
+  assert !range_matches(event.Int(5), filter.Lt, event.String("4"))
+  assert !range_matches(event.Int(5), filter.Gt, event.String("4"))
+  assert !range_matches(event.Float(5.0), filter.Lte, event.String("4"))
+
+  // eq / neq は従来どおり数値同士の等価と、異種型の非等価を保つ。
+  assert !filter.matches(
+    Filter(path: "n", op: filter.Eq, value: event.Int(5)),
+    data_string,
+  )
+  assert filter.matches(
+    Filter(path: "n", op: filter.Neq, value: event.Int(5)),
+    data_string,
+  )
+  assert range_matches(event.Int(5), filter.Eq, event.Float(5.0))
+  assert !range_matches(event.Int(5), filter.Neq, event.Float(5.0))
+}
+
+pub fn numeric_range_is_exact_beyond_2_53_test() {
+  let two_53 = 9_007_199_254_740_992
+  let odd = 9_007_199_254_740_993
+  let float_two_53 = 9_007_199_254_740_992.0
+
+  // Int(2^53+1) > Float(2^53) を Float 丸めなしで判定する。
+  assert range_matches(event.Int(odd), filter.Gt, event.Float(float_two_53))
+  assert range_matches(event.Int(odd), filter.Gte, event.Float(float_two_53))
+  assert !range_matches(event.Int(odd), filter.Lt, event.Float(float_two_53))
+  assert !range_matches(event.Int(odd), filter.Lte, event.Float(float_two_53))
+  assert !range_matches(event.Int(odd), filter.Eq, event.Float(float_two_53))
+  assert range_matches(event.Int(odd), filter.Neq, event.Float(float_two_53))
+
+  // 逆方向: Float(2^53) < Int(2^53+1)。
+  assert range_matches(event.Float(float_two_53), filter.Lt, event.Int(odd))
+  assert range_matches(event.Float(float_two_53), filter.Lte, event.Int(odd))
+  assert !range_matches(event.Float(float_two_53), filter.Gt, event.Int(odd))
+  assert !range_matches(event.Float(float_two_53), filter.Gte, event.Int(odd))
+  assert !range_matches(event.Float(float_two_53), filter.Eq, event.Int(odd))
+  assert range_matches(event.Float(float_two_53), filter.Neq, event.Int(odd))
+
+  // 2^53 ちょうどは正確に等しい。
+  assert range_matches(event.Int(two_53), filter.Eq, event.Float(float_two_53))
+  assert range_matches(event.Int(two_53), filter.Gte, event.Float(float_two_53))
+  assert range_matches(event.Int(two_53), filter.Lte, event.Float(float_two_53))
+  assert !range_matches(event.Int(two_53), filter.Gt, event.Float(float_two_53))
+  assert !range_matches(event.Int(two_53), filter.Lt, event.Float(float_two_53))
+
+  // 小数部と負値。
+  assert range_matches(event.Int(5), filter.Lt, event.Float(5.5))
+  assert range_matches(event.Int(5), filter.Gt, event.Float(4.5))
+  assert range_matches(event.Int(-5), filter.Gt, event.Float(-5.5))
+  assert range_matches(event.Int(-5), filter.Lt, event.Float(-4.5))
+  assert range_matches(event.Float(-2.5), filter.Lt, event.Int(-2))
+  assert range_matches(event.Float(-2.5), filter.Gt, event.Int(-3))
+  assert range_matches(event.Float(2.5), filter.Gt, event.Int(2))
+  assert range_matches(event.Float(2.5), filter.Lt, event.Int(3))
+}
+
+pub fn contains_array_uses_exact_numeric_equality_test() {
+  let two_53 = 9_007_199_254_740_992
+  let odd = 9_007_199_254_740_993
+  let float_two_53 = 9_007_199_254_740_992.0
+
+  let haystack = event.Array([event.Int(odd)])
+  assert !range_matches(haystack, filter.Contains, event.Float(float_two_53))
+  assert range_matches(haystack, filter.Contains, event.Int(odd))
+  assert range_matches(
+    event.Array([event.Int(two_53)]),
+    filter.Contains,
+    event.Float(float_two_53),
+  )
+}
+
 // ---- Grouped condition(#36) ----
 
 fn resolve_in(

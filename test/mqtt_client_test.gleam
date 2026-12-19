@@ -24,6 +24,18 @@ fn server_start_no_puback() -> Int
 @external(erlang, "mqtt_ffi", "start_connack_code")
 fn server_start_connack_code(code: Int) -> Int
 
+@external(erlang, "mqtt_ffi", "start_publish_before_suback")
+fn server_start_publish_before_suback(
+  topic: String,
+  payload: String,
+  qos: Int,
+) -> Int
+
+@external(erlang, "mqtt_ffi", "start_publish_before_suback_frames")
+fn server_start_publish_before_suback_frames(
+  frames: List(#(String, String, Int)),
+) -> Int
+
 @external(erlang, "mqtt_ffi", "stop")
 fn server_stop(port: Int) -> Nil
 
@@ -120,6 +132,277 @@ fn flush_events() -> Nil
 
 fn broker(port: Int) -> String {
   "mqtt://127.0.0.1:" <> int.to_string(port)
+}
+
+fn publish_mqtt_periodically(
+  port: Int,
+  stop: process.Subject(Int),
+  seq: Int,
+) -> Nil {
+  server_publish_qos(port, "sensors/tick", "m-" <> int.to_string(seq), 0, False)
+  case process.receive(stop, 100) {
+    Ok(_) -> Nil
+    Error(_) -> publish_mqtt_periodically(port, stop, seq + 1)
+  }
+}
+
+pub fn source_accepts_publish_before_suback_and_acks_qos1_test() {
+  flush_events()
+  let port = server_start_publish_before_suback("sensors/pre", "{\"v\":1}", 1)
+  let assert Ok(pid) =
+    mqtt_ffi.source_start(
+      broker(port),
+      "",
+      "",
+      "",
+      "sensors/#",
+      1,
+      60,
+      1024,
+      process.self(),
+    )
+  let assert #("connected", _broker, _, _, _, _, _, _) =
+    receive_event_erlang("connected", 3000)
+  let assert #("message", topic, payload, qos, retain, packet_id, size, gen) =
+    receive_event_erlang("message", 3000)
+  assert topic == "sensors/pre"
+  assert payload == "{\"v\":1}"
+  assert qos == 1
+  assert retain == 0
+  assert packet_id == 1
+  assert size == string.byte_size(payload)
+  assert gen > 0
+  assert server_connections(port) == 1
+  assert server_active_connections(port) == 1
+  assert server_pubacks(port) == []
+
+  mqtt_ffi.source_ack(pid, gen, packet_id)
+  assert wait_until(fn() { server_pubacks(port) == [1] }, 2000)
+  assert server_connections(port) == 1
+  mqtt_ffi.source_close(pid)
+  assert wait_until(fn() { server_active_connections(port) == 0 }, 2000)
+  server_stop(port)
+  flush_events()
+}
+
+pub fn source_accepts_multiple_publishes_before_suback_test() {
+  flush_events()
+  let port =
+    server_start_publish_before_suback_frames([
+      #("sensors/pre", "m-1", 0),
+      #("sensors/pre", "m-2", 0),
+      #("sensors/pre", "m-3", 0),
+    ])
+  let assert Ok(pid) =
+    mqtt_ffi.source_start(
+      broker(port),
+      "",
+      "",
+      "",
+      "sensors/#",
+      0,
+      60,
+      1024,
+      process.self(),
+    )
+  let assert #("connected", _broker, _, _, _, _, _, _) =
+    receive_event_erlang("connected", 3000)
+  list.each(["m-1", "m-2", "m-3"], fn(expected) {
+    let assert #("message", topic, payload, qos, retain, packet_id, size, gen) =
+      receive_event_erlang("message", 3000)
+    assert topic == "sensors/pre"
+    assert payload == expected
+    assert qos == 0
+    assert retain == 0
+    assert packet_id == 0
+    assert size == string.byte_size(expected)
+    assert gen > 0
+  })
+  assert server_connections(port) == 1
+  assert server_active_connections(port) == 1
+  assert server_pubacks(port) == []
+
+  mqtt_ffi.source_close(pid)
+  assert wait_until(fn() { server_active_connections(port) == 0 }, 2000)
+  server_stop(port)
+  flush_events()
+}
+
+pub fn source_rejects_pre_suback_publish_buffer_over_byte_cap_test() {
+  flush_events()
+  let large = repeat_binary("x", 40_000)
+  let port =
+    server_start_publish_before_suback_frames([
+      #("sensors/pre", large, 0),
+      #("sensors/pre", large, 0),
+    ])
+  let assert Ok(pid) =
+    mqtt_ffi.source_start(
+      broker(port),
+      "",
+      "",
+      "",
+      "sensors/#",
+      0,
+      60,
+      1024,
+      process.self(),
+    )
+  let assert #("error", reason, _, _, _, _, _, _) =
+    receive_event_erlang("error", 3000)
+  assert string.starts_with(reason, "protocol: ")
+  assert string.contains(reason, "pre-SUBACK")
+
+  mqtt_ffi.source_close(pid)
+  assert wait_until(fn() { !mqtt_ffi.source_is_alive(pid) }, 2000)
+  server_stop(port)
+  flush_events()
+}
+
+pub fn source_rejects_too_many_pre_suback_publishes_test() {
+  flush_events()
+  let frames =
+    list.map(int_range(1, 1025), fn(n) {
+      #("sensors/pre", "m-" <> int.to_string(n), 0)
+    })
+  let port = server_start_publish_before_suback_frames(frames)
+  let assert Ok(pid) =
+    mqtt_ffi.source_start(
+      broker(port),
+      "",
+      "",
+      "",
+      "sensors/#",
+      0,
+      60,
+      1024,
+      process.self(),
+    )
+  let assert #("error", reason, _, _, _, _, _, _) =
+    receive_event_erlang("error", 3000)
+  assert string.starts_with(reason, "protocol: ")
+  assert string.contains(reason, "pre-SUBACK")
+
+  mqtt_ffi.source_close(pid)
+  assert wait_until(fn() { !mqtt_ffi.source_is_alive(pid) }, 2000)
+  server_stop(port)
+  flush_events()
+}
+
+pub fn source_rejects_malformed_pre_suback_publish_test() {
+  flush_events()
+  let port = server_start_publish_before_suback("sensors/pre", "{}", 2)
+  let assert Ok(pid) =
+    mqtt_ffi.source_start(
+      broker(port),
+      "",
+      "",
+      "",
+      "sensors/#",
+      1,
+      60,
+      1024,
+      process.self(),
+    )
+  let assert #("error", reason, _, _, _, _, _, _) =
+    receive_event_erlang("error", 3000)
+  assert string.contains(reason, "QoS 2 is not supported")
+  assert wait_until(
+    fn() { mqtt_ffi.source_is_alive(pid) && server_connections(port) >= 2 },
+    3000,
+  )
+  mqtt_ffi.source_close(pid)
+  assert wait_until(fn() { server_active_connections(port) == 0 }, 2000)
+  server_stop(port)
+  flush_events()
+}
+
+pub fn source_keepalive_pings_under_continuous_traffic_test() {
+  flush_events()
+  let port = server_start()
+  let assert Ok(pid) =
+    mqtt_ffi.source_start(
+      broker(port),
+      "",
+      "",
+      "",
+      "sensors/#",
+      0,
+      1,
+      1024,
+      process.self(),
+    )
+  assert wait_until(
+    fn() {
+      server_active_connections(port) == 1
+      && list.length(server_subscribes(port)) == 1
+    },
+    3000,
+  )
+  let assert #("connected", _broker, _, _, _, _, _, _) =
+    receive_event_erlang("connected", 3000)
+  let ready = process.new_subject()
+  let _ =
+    process.spawn(fn() {
+      let stop = process.new_subject()
+      process.send(ready, stop)
+      publish_mqtt_periodically(port, stop, 0)
+    })
+  let assert Ok(stop) = process.receive(ready, 1000)
+  let pinged = wait_until(fn() { server_pingreqs(port) >= 2 }, 3500)
+  let conns = server_connections(port)
+  let active = server_active_connections(port)
+  process.send(stop, 1)
+  assert pinged
+  assert conns == 1
+  assert active == 1
+  assert mqtt_ffi.source_is_alive(pid)
+  mqtt_ffi.source_close(pid)
+  assert wait_until(fn() { server_active_connections(port) == 0 }, 2000)
+  server_stop(port)
+  flush_events()
+}
+
+pub fn oversized_utf8_fields_rejected_before_wire_test() {
+  flush_events()
+  let big = repeat_binary("x", 65_536)
+  let port = server_start()
+  assert mqtt_ffi.publish(
+      broker(port),
+      big,
+      "",
+      "",
+      "out/events",
+      "{}",
+      0,
+      False,
+      60,
+      1000,
+    )
+    == Error(publish_error.Retryable("invalid arguments"))
+  assert mqtt_ffi.source_start(
+      broker(port),
+      "",
+      "",
+      "",
+      big,
+      0,
+      60,
+      1024,
+      process.self(),
+    )
+    == Error(source_error.InvalidArguments)
+  assert mqtt_ffi.session_start(broker(port), "", big, "", 60, process.self())
+    == Error("invalid arguments")
+  let assert Ok(session) =
+    mqtt_ffi.session_start(broker(port), "", "", "", 60, process.self())
+  assert wait_until(fn() { server_connections(port) == 1 }, 2000)
+  assert mqtt_ffi.session_publish(session, big, "{}", 0, False, 1000)
+    == Error(publish_error.Retryable("invalid arguments"))
+  mqtt_ffi.session_stop(session)
+  assert server_connections(port) == 1
+  server_stop(port)
+  flush_events()
 }
 
 fn wait_until(cond: fn() -> Bool, timeout_ms: Int) -> Bool {

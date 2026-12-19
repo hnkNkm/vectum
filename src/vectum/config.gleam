@@ -876,7 +876,21 @@ fn decode_mqtt_auth(
     Some(user), Some(pass) ->
       case string.trim(user) {
         "" -> ResultError([subject <> " has empty username"])
-        _ -> Ok(MqttUserPassAuth(user, pass))
+        _ ->
+          case string.byte_size(user) > 65_535 {
+            True ->
+              ResultError([
+                subject <> " username must be at most 65535 bytes",
+              ])
+            False ->
+              case string.byte_size(pass) > 65_535 {
+                True ->
+                  ResultError([
+                    subject <> " password must be at most 65535 bytes",
+                  ])
+                False -> Ok(MqttUserPassAuth(user, pass))
+              }
+          }
       }
     Some(_), None ->
       ResultError([subject <> " sets username without password/password_env"])
@@ -1328,6 +1342,7 @@ fn decode_filter_at(
   subject: String,
 ) -> Result(Filter, List(String)) {
   use path <- result.try(req_string(table, ["path"]))
+  use _ <- result.try(validate_filter_path(path, subject))
   use op_name <- result.try(req_string(table, ["op"]))
   use op <- result.try(
     filter.parse_op(op_name)
@@ -1351,6 +1366,22 @@ fn decode_filter_at(
       }
   })
   Ok(Filter(path:, op:, value:))
+}
+
+/// Filter / condition leaf の path は transform / type_from_json と同じ
+/// 非空 dotted segment 規則に従う。`metadata.` プレフィックスも含めて
+/// 空・先頭/末尾/連続ドットを拒否する。
+fn validate_filter_path(
+  path: String,
+  subject: String,
+) -> Result(Nil, List(String)) {
+  case transform.valid_path(path) {
+    True -> Ok(Nil)
+    False ->
+      ResultError([
+        subject <> " filter path \"" <> path <> "\" is not a valid dotted path",
+      ])
+  }
 }
 
 /// group のネストは root を 1 段として最大 4 段(#36)。leaf は最深 group の下に
@@ -1762,11 +1793,16 @@ fn validate_server(server: ServerConfig) -> List(String) {
 }
 
 fn validate_delivery(policy: Policy, concurrency: Int) -> List(String) {
+  let timeout_error = case policy.timeout_ms > max_timeout_ms {
+    True ->
+      Some("delivery.timeout_ms must be <= " <> int.to_string(max_timeout_ms))
+    False -> require_positive(policy.timeout_ms, "delivery.timeout_ms")
+  }
   [
     require_positive(policy.max_attempts, "delivery.max_attempts"),
     require_positive(policy.initial_backoff_ms, "delivery.initial_backoff_ms"),
     require_positive(policy.max_backoff_ms, "delivery.max_backoff_ms"),
-    require_positive(policy.timeout_ms, "delivery.timeout_ms"),
+    timeout_error,
     require_positive(concurrency, "delivery.concurrency"),
     case policy.initial_backoff_ms <= policy.max_backoff_ms {
       True -> None
@@ -1971,7 +2007,9 @@ fn validate_broker(
   spec: BrokerSpec,
 ) -> List(String) {
   case has_control_or_whitespace(broker) {
-    True -> [subject <> " broker URL must not contain whitespace"]
+    True -> [
+      subject <> " broker URL must not contain whitespace or control characters",
+    ]
     False ->
       case uri.parse(broker) {
         ResultError(_) -> [subject <> " has invalid broker URL"]
@@ -2003,7 +2041,13 @@ fn validate_broker(
             _ -> [subject <> " broker URL must include a host"]
           }
           let port_errors = case parsed.port {
-            None -> []
+            None ->
+              case has_explicit_empty_port(broker) {
+                True -> [
+                  subject <> " broker URL port must be between 1 and 65535",
+                ]
+                False -> []
+              }
             Some(port) if port >= 1 && port <= 65_535 -> []
             Some(_) -> [
               subject <> " broker URL port must be between 1 and 65535",
@@ -2028,6 +2072,30 @@ fn validate_broker(
           ])
         }
       }
+  }
+}
+
+/// `scheme://authority` の authority が明示的な空 port(末尾 `:`)で終わるかを
+/// 生の文字列で検出する。`uri.parse` は `host:` `[::1]:` を port 未指定として
+/// 扱うため、`/` `?` `#` の手前までの authority 末尾を確認する。
+fn has_explicit_empty_port(url: String) -> Bool {
+  case string.split_once(url, on: "://") {
+    ResultError(_) -> False
+    Ok(#(_scheme, rest)) -> {
+      let authority =
+        rest
+        |> truncate_at("/")
+        |> truncate_at("?")
+        |> truncate_at("#")
+      string.ends_with(authority, ":")
+    }
+  }
+}
+
+fn truncate_at(text: String, delimiter: String) -> String {
+  case string.split_once(text, on: delimiter) {
+    Ok(#(before, _)) -> before
+    ResultError(_) -> text
   }
 }
 
@@ -2220,11 +2288,29 @@ fn validate_nats_queue_group(
   }
 }
 
+/// C0(<=0x1F)・DEL/C1(0x7F..0x9F)・Unicode White_Space をすべて拒否する。
+/// NBSP / OGHAM SPACE MARK / U+2000..200A / LINE SE PARAGRAPH SEP /
+/// NARROW NO-BREAK SPACE / MEDIUM MATH SPACE / IDEOGRAPHIC SPACE を含む。
+fn is_control_or_whitespace_code(code: Int) -> Bool {
+  code <= 0x1F
+  || code >= 0x7F
+  && code <= 0x9F
+  || code == 0x20
+  || code == 0xA0
+  || code == 0x1680
+  || code >= 0x2000
+  && code <= 0x200A
+  || code == 0x2028
+  || code == 0x2029
+  || code == 0x202F
+  || code == 0x205F
+  || code == 0x3000
+}
+
 fn has_control_or_whitespace(text: String) -> Bool {
   string.to_utf_codepoints(text)
   |> list.any(fn(codepoint) {
-    let code = string.utf_codepoint_to_int(codepoint)
-    code <= 32 || code == 127
+    is_control_or_whitespace_code(string.utf_codepoint_to_int(codepoint))
   })
 }
 
@@ -2246,9 +2332,11 @@ fn validate_source_path(source: Source) -> List(String) {
   let forbidden =
     string.contains(source.path, "?")
     || string.contains(source.path, "#")
-    || has_whitespace(source.path)
+    || has_control_or_whitespace(source.path)
   let chars = case forbidden {
-    True -> [subject <> " must not contain '?', '#' or whitespace"]
+    True -> [
+      subject <> " must not contain '?', '#' or whitespace/control characters",
+    ]
     False -> []
   }
   list.append(empty, list.append(starts, list.append(root, chars)))
@@ -2372,12 +2460,8 @@ fn validate_auth_header_conflict(
   }
 }
 
-fn has_whitespace(text: String) -> Bool {
-  string.contains(text, " ")
-  || string.contains(text, "\t")
-  || string.contains(text, "\n")
-  || string.contains(text, "\r")
-}
+/// Erlang の `receive after` が受け付ける最大タイムアウト(ms)。
+const max_timeout_ms = 4_294_967_295
 
 fn validate_timeout_ms(
   timeout_ms: Option(Int),
@@ -2385,8 +2469,11 @@ fn validate_timeout_ms(
 ) -> List(String) {
   case timeout_ms {
     None -> []
-    Some(ms) if ms >= 1 -> []
-    Some(_) -> [subject <> " timeout_ms must be >= 1"]
+    Some(ms) if ms >= 1 && ms <= max_timeout_ms -> []
+    Some(ms) if ms < 1 -> [subject <> " timeout_ms must be >= 1"]
+    Some(_) -> [
+      subject <> " timeout_ms must be <= " <> int.to_string(max_timeout_ms),
+    ]
   }
 }
 
@@ -2477,7 +2564,14 @@ fn validate_http_destination_url(url: String, name: String) -> List(String) {
                 _ -> [label <> " has invalid URL: host must not be empty"]
               }
               let port_errors = case parsed.port {
-                None -> []
+                None ->
+                  case has_explicit_empty_port(url) {
+                    True -> [
+                      label
+                      <> " has invalid URL: port must be between 1 and 65535",
+                    ]
+                    False -> []
+                  }
                 Some(port) if port >= 1 && port <= 65_535 -> []
                 Some(_) -> [
                   label <> " has invalid URL: port must be between 1 and 65535",

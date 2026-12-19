@@ -49,12 +49,14 @@ value = "critical"
 | --- | --- |
 | `eq` | 等しい |
 | `neq` | 等しくない |
-| `gt` / `gte` / `lt` / `lte` | 数値比較 |
+| `gt` / `gte` / `lt` / `lte` | 数値比較(左辺・右辺とも `Int` / `Float` のときのみ有効) |
 | `contains` | 文字列包含、または配列に値が含まれる |
 | `exists` | フィールドが存在する |
 | `not_exists` | フィールドが存在しない |
 
 複数フィルタは AND。OR が必要な場合は下記の grouped condition(`[routes.condition]`)を使う。object の dotted path(例: `repository.name`)はサポートする。配列添字は対象外。任意コード実行はしない。
+
+Filter の `path`(legacy `[[routes.filters]]` と grouped condition の leaf 共通)は非空の dotted path 規則に従う。空文字列・先頭/末尾/連続する `.` を含む path は設定エラーになり、`metadata.` プレフィックスを使う場合も remainder は同じ規則を満たす必要がある(有効な `metadata.x-github-event` などの扱いは不変)。
 
 `path` に `metadata.` プレフィックスを付けると、Event Data ではなく **Metadata(HTTP ヘッダ由来)** を条件にできる。
 
@@ -65,7 +67,9 @@ op = "eq"
 value = "push"
 ```
 
-プレフィックスがない場合は従来どおり Data の dotted path を解釈する。Metadata のキーは大小文字を区別しない(`X-GitHub-Event` と `x-github-event` は同じヘッダにマッチ)。Metadata の値は文字列として保持するが、フィルタの `value` が数値の場合は数値として解釈して比較する。
+プレフィックスがない場合は従来どおり Data の dotted path を解釈する。Metadata のキーは大小文字を区別しない(`X-GitHub-Event` と `x-github-event` は同じヘッダにマッチ)。Metadata の値は文字列として保持するが、フィルタの `value` が数値の場合は数値として解釈して比較する。この Metadata の数値化は従来どおりで、Data の文字列値やフィルタの文字列 `value` を数値へ変換するものではない。
+
+数値比較(`gt` / `gte` / `lt` / `lte`)は Event 側の解決値とフィルタ `value` の両方が `Int` または `Float` の場合だけ比較し、それ以外(String など)は False になる。`eq` / `neq` も型をまたいだ数値化はせず、`Int` と `Float` の混合比較は 2^53 を超える整数でも精度を落とさない exact 比較(整数部と小数部の比較)を行う。例: `9007199254740993` と `9007199254740992.0` は等しくない。配列要素の `contains` も同じ exact な等価比較を継承する。JSON 由来の `Float` は有限値(NaN / Infinity を除く)を前提とする。
 
 `eq` / `neq` / 比較演算子 / `contains` は、対象 path が存在しない場合 False になる。フィールドが存在しないことは `not_exists` で表現する。
 
@@ -97,8 +101,8 @@ filters = [
 
 group ノードの `filters` には leaf または group を並べられる。ネストする group は
 インライン table(`{ op = "all", filters = [...] }`)で書く。leaf の `op` / `value` は
-`[[routes.filters]]` と同じ規則(`exists` / `not_exists` では `value` 省略可、
-dotted path / `metadata.` もそのまま使える)。
+`[[routes.filters]]` と同じ規則(`exists` / `not_exists` では `value` 省略可)。
+`path` は非空 dotted path(空 segment 不可)で、`metadata.` プレフィックス時も remainder が同じ規則を満たす。
 
 制約:
 

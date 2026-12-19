@@ -3,6 +3,7 @@
 
 import gleam/int
 import gleam/list
+import gleam/option.{type Option, None, Some}
 import gleam/string
 import sqlight
 import vectum/accept
@@ -29,7 +30,20 @@ pub fn reject(
   status: Int,
   reason: String,
 ) -> Rejection {
-  metrics.record_rejected(metrics)
+  reject_optional(Some(metrics), source, status, reason)
+}
+
+/// Metrics が不在でも拒否ログは必ず出し、計測だけ省略する。
+pub fn reject_optional(
+  metrics: Option(Metrics),
+  source: String,
+  status: Int,
+  reason: String,
+) -> Rejection {
+  case metrics {
+    Some(metrics) -> metrics.record_rejected(metrics)
+    None -> Nil
+  }
   log.error([
     #("msg", "event_rejected"),
     #("source", source),
@@ -59,7 +73,7 @@ pub fn persist(
       ids,
     )
   {
-    Error(error) -> persist_failed(metrics, event, error)
+    Error(error) -> persist_failed(Some(metrics), event, error)
     Ok(persisted) -> {
       metrics.record_received(metrics)
       log.info([
@@ -80,6 +94,15 @@ pub fn persist(
 pub fn persist_many(
   store: Store,
   metrics: Metrics,
+  accepted: List(accept.Accepted),
+) -> List(Result(Outcome, Rejection)) {
+  persist_many_optional(store, Some(metrics), accepted)
+}
+
+/// Metrics が不在でも永続化は行い、受理/拒否の計測だけ省略する。
+pub fn persist_many_optional(
+  store: Store,
+  metrics: Option(Metrics),
   accepted: List(accept.Accepted),
 ) -> List(Result(Outcome, Rejection)) {
   case accepted {
@@ -114,7 +137,7 @@ pub fn persist_many(
 }
 
 fn persist_many_results(
-  metrics: Metrics,
+  metrics: Option(Metrics),
   accepted: List(accept.Accepted),
   results: List(Result(List(storage.Delivery), sqlight.Error)),
 ) -> List(Result(Outcome, Rejection)) {
@@ -126,7 +149,10 @@ fn persist_many_results(
         [result, ..rest_results] -> {
           let outcome = case result {
             Ok(persisted) -> {
-              metrics.record_received(metrics)
+              case metrics {
+                Some(metrics) -> metrics.record_received(metrics)
+                None -> Nil
+              }
               log.info([
                 #("msg", "event_accepted"),
                 #("event_id", event.id),
@@ -148,11 +174,14 @@ fn persist_many_results(
 }
 
 fn persist_failed(
-  metrics: Metrics,
+  metrics: Option(Metrics),
   event: event.Event,
   error: sqlight.Error,
 ) -> Result(Outcome, Rejection) {
-  metrics.record_rejected(metrics)
+  case metrics {
+    Some(metrics) -> metrics.record_rejected(metrics)
+    None -> Nil
+  }
   log.error([
     #("msg", "persist_failed"),
     #("source", event.source),

@@ -5,16 +5,16 @@ SQS / Kafka / WebSocket は将来 Adapter。どの経路も受理後の Event �
 `route.plan_deliveries`(transform 含む)、SQLite 永続化、metrics / ログは共通の
 `accept` / `ingest` を使う。
 
-NATS / MQTT Source の接続プロセスは、オーナー worker のメールボックス長による送信側バックプレッシャーを持つ(#103)。ウォーターマークは high=128 / low=64 で固定。`{active, once}` を再設定する前に worker の `message_queue_len` を確認し、high 以上ならソケット読み取りを一時停止する。worker は各 Raw イベントを処理した後(厳密デコードで破棄された不正イベントを含む)に `source_resume` で `resume` を送り、キューが low 以下(または境界付きタイマー確認で低水位を確認)のときだけ再開する。一時停止中もソケットバッファとパーサ状態(NATS の `buf` / `discard`、MQTT の `buf` / `discard` / `pending`)を保持し、FIFO 順序とメッセージ損失ゼロを維持する。一時停止中も stop、owner の DOWN、`max_bytes` 変更、MQTT の `mqtt_ack`、keepalive タイマーは処理するため、停止・設定変更・owner 死亡で大量バックログを待たない。broker からの切断通知や PING/PONG 応答の処理は低水位到達まで遅延し得る(NATS の keepalive PING 送信は継続する。MQTT は一時停止中も keepalive 間隔ごとに未読の PINGRESP があっても `PINGREQ` を送り続け、PONG タイムアウト判定は抑止する。resume 時は待機中の `PINGREQ` の送信時刻基準を現在時刻へリセットし、低水位到達まで読めなかった応答で即座に誤タイムアウト再接続しない)。ソース接続の TCP/TLS には `{send_timeout, 5000}` と `{send_timeout_close, true}` を設定し、エラー終了時は abortive close でソケットを閉じる。
+NATS / MQTT Source の接続プロセスは、オーナー worker のメールボックス長による送信側バックプレッシャーを持つ(#103)。ウォーターマークは high=128 / low=64 で固定。`{active, once}` を再設定する前に worker の `message_queue_len` を確認し、high 以上ならソケット読み取りを一時停止する。worker は各 Raw イベントを処理した後(厳密デコードで破棄された不正イベントを含む)に `source_resume` で `resume` を送り、キューが low 以下(または境界付きタイマー確認で低水位を確認)のときだけ再開する。一時停止中もソケットバッファとパーサ状態(NATS の `buf` / `discard`、MQTT の `buf` / `discard` / `pending`)を保持し、FIFO 順序とメッセージ損失ゼロを維持する。一時停止中も stop、owner の DOWN、`max_bytes` 変更、MQTT の `mqtt_ack`、keepalive タイマーは処理するため、停止・設定変更・owner 死亡で大量バックログを待たない。broker からの切断通知や PING/PONG 応答の処理は低水位到達まで遅延し得る(NATS の keepalive PING 送信は継続する。MQTT は一時停止中も keepalive 間隔ごとに未読の PINGRESP があっても `PINGREQ` を送り続け、PONG タイムアウト判定は抑止する。resume 時は待機中の `PINGREQ` の送信時刻基準を現在時刻へリセットし、低水位到達まで読めなかった応答で即座に誤タイムアウト再接続しない)。NATS の pause からの resume でも待機中 PING の基準時刻を現在時刻へ更新する。active の MQTT keepalive は絶対 deadline で管理し、連続受信や queued ACK で遅延しない。ソース接続の TCP/TLS には `{send_timeout, 5000}` と `{send_timeout_close, true}` を設定し、エラー終了時は abortive close でソケットを閉じる。
 
 ### Source batching (#109)
 
 NATS / MQTT Source worker は受信メッセージを最大 32 件 / 4 MiB / 2 ms の batch にまとめ、`ingest.persist_many` → `storage.call_accept_many` で 1 トランザクション永続化する。1 件目は上限を超えても受理し、追加直後に flush する。2 件目以降は item / byte 上限を超える前に pending を flush してから新 batch を開始する。item 上限、byte 上限、2 ms wait deadline、selector timeout、非 batchable event(control event)、decode エラーでは pending を flush する。control event(connected / disconnected / reconnecting / error / oversize / invalid 等)は pending を flush してから即時処理し、順序を保つ。Stop / ManagerDown では pending を永続化・ACK せず破棄する。`flush_batch` は停止フラグ確認より先に `shutdown.with_accept_guard` を取得し、guard 内で shutdown 中なら pending を永続化・ACK せず drop する(shutdown drain が `active_accepts` 0 を観測して終了する競合を防ぐ)。各 Raw 処理後(デコード破棄を含む)には従来どおり `source_resume` を呼ぶ。
 
-- pending batch は Stop / ManagerDown / shutdown では永続化も ACK もせず破棄する(no-ACK-on-shutdown を維持)。shutdown 時は項目ごとに `nats_message_dropped` / `mqtt_message_dropped` を記録する。**MQTT Source は clean session のため、未 ACK の QoS 1 メッセージや pending batch を broker が再接続後に再配信する保証はない**。Stop / ManagerDown / hot reload による worker 停止、shutdown、storage 利用不可、persist 失敗で ACK しなかった項目は失われ得る。graceful shutdown では flush 前の pending(最大 2 ms の wait window 分)が破棄され、commit 完了後の shutdown では ACK を抑制する。NATS にも ACK/再配信はない。したがって MQTT/NATS Source の受理から永続化までは at-most-once の既知の制限を持ち、Vectum の at-least-once は SQLite に永続化された Event / Delivery の再試行から先を保証する。MQTT プロトコルとしての persistent session (clean session=false) は現行機能に含まれない。
+- pending batch は Stop / ManagerDown / shutdown では永続化も ACK もせず破棄する(no-ACK-on-shutdown を維持)。shutdown 中の Stop / ManagerDown では元の受信順で `drop_batch` を呼び、項目ごとに `nats_message_dropped` / `mqtt_message_dropped` を記録する(shutdown 外の hot reload / plain stop は drop ログなしで破棄)。graceful shutdown では NatsManager / MqttManager が次の ≤200ms reconcile tick で shutdown を検知して live worker に Stop を送り、worker は `with_accept_guard` 付きの guarded drop(panic は adapter error として抑止)後に終了する。source manager の worker 起動は `with_accept_guard` 内で shutdown を再確認してから許可し、起動時は worker より先に tracker を起動して `task_started` で `active_tasks` を所有する(guarded after で 1 回解放、manager 死亡時は worker を停止/kill)。`wait_for_drain` は worker の終了を待ってから `shutdown_complete` に進む。**MQTT Source は clean session のため、未 ACK の QoS 1 メッセージや pending batch を broker が再接続後に再配信する保証はない**。Stop / ManagerDown / hot reload による worker 停止、shutdown、storage 利用不可、persist 失敗で ACK しなかった項目は失われ得る。graceful shutdown では flush 前の pending(最大 2 ms の wait window 分)が破棄され、commit 完了後の shutdown では ACK を抑制する。NATS にも ACK/再配信はない。したがって MQTT/NATS Source の受理から永続化までは at-most-once の既知の制限を持ち、Vectum の at-least-once は SQLite に永続化された Event / Delivery の再試行から先を保証する。MQTT プロトコルとしての persistent session (clean session=false) は現行機能に含まれない。
 - flush は `run_guarded_value` 内で `shutdown.with_accept_guard` を取得してから停止フラグを確認し、停止中なら `drop_batch`、そうでなければ `handle_batch` を実行する。in-flight commit を shutdown drain が待ち、panic 時は guard を解放し adapter error をログする。
-- NATS は項目ごとに live config / source 存在 / oversize / `accept.normalize_nats` を処理し、正常項目を `persist_many` に渡す。ログ・metrics・拒否は従来どおり項目ごとに 1 回。
-- MQTT は項目ごとに `accept.normalize_mqtt` と packet metadata(gen / packet_id / qos)を処理する。QoS 1 ACK は次の matrix に従う: 正規化拒否(invalid JSON / missing type / no route / transform / oversize)は拒否直後に ACK、batch commit 成功項目は commit 後に ACK、制約で隔離された一部失敗は成功項目のみ ACK(失敗項目は ACK せず、clean session のため broker 再配信は保証されない)、外側 storage failure / timeout は全項目 ACK なし、panic 時は ACK なし、flush 前 shutdown は破棄して persist / ACK なし、commit 中 shutdown は commit 完了後に ACK を抑制する。QoS 0 は ACK なし。接続 gen / packet_id guard は維持する。
+- NATS は項目ごとに live config / source 存在 / oversize / `accept.normalize_nats` を処理し、正常項目を `persist_many` に渡す。ログ・metrics・拒否は従来どおり項目ごとに 1 回。Metrics actor 不在時は永続化を継続して計測だけ省略し、拒否ログは項目ごとに維持する。
+- MQTT は項目ごとに `accept.normalize_mqtt` と packet metadata(gen / packet_id / qos)を処理する。QoS 1 ACK は次の matrix に従う: 正規化拒否(invalid JSON / missing type / no route / transform / oversize)は拒否直後に ACK、batch commit 成功項目は commit 後に ACK、制約で隔離された一部失敗は成功項目のみ ACK(失敗項目は ACK せず、clean session のため broker 再配信は保証されない)、外側 storage failure / timeout は全項目 ACK なし、panic 時は ACK なし、flush 前 shutdown は破棄して persist / ACK なし、commit 中 shutdown は commit 完了後に ACK を抑制する。QoS 0 は ACK なし。接続 gen / packet_id guard は維持する。Metrics actor 不在時は永続化と QoS 1 ACK を継続して計測だけ省略する(拒否ログは維持)。
 
 ## HTTP Ingress
 
@@ -52,7 +52,7 @@ POST /events/:source
 - 受理 guard(`shutdown.with_accept_guard`)を取得した後に shutdown フラグを確認する。guard 内で shutdown 中なら `503 shutting down` を返し、guard を解放する。`persist_event` と source worker の batch flush も同じ順序で、drain が `active_accepts` 0 を観測して終了する直前に受付処理が始まる競合を防ぐ。
 
 永続化失敗時は `500`。`POST` は起動準備中(actor 未登録)や shutdown 中に `503` を返し、
-`GET /ready` も shutdown 中は `503` になる。マッチする Route がなくても Source と
+`GET /ready` も shutdown 中は `503` になる。`GET /health` はプロセス生存のみを見て config/store/metrics を解決せず常に `200` を返す。`GET /ready` は shutdown フラグと live Store への ping だけで判定し、metrics actor や config snapshot が不在でも Store が生きていれば `200`、shutdown 中・Store 不在/無応答なら `503` を返す。`/metrics` と POST は従来どおり config/store/metrics の生存が必要。マッチする Route がなくても Source と
 Event Type が取れれば `202` を返し、Delivery 件数は 0 になる。
 
 Storage actor は単発の `Accept` に続く mailbox 内の連続 `Accept` を、追加タイマーなしで
@@ -79,7 +79,7 @@ hmac_header = "X-Hub-Signature-256"
 | --- | --- |
 | `name` | Source 識別子。受信パスの既定値 `/events/<name>` を決める |
 | `type` | `"http"`(既定)。`"nats"` / `"mqtt"` は専用の Source 設定を参照 |
-| `path` | 受信パス。既定は `/events/<name>`。`/` で始まり `/` 単独でなく、`?` `#` 空白を含まないこと。HTTP Source 間で重複不可。`/health` `/ready` `/metrics` と衝突不可 |
+| `path` | 受信パス。既定は `/events/<name>`。`/` で始まり `/` 単独でなく、`?` `#`・C0/DEL/C1/Unicode whitespace を含まないこと。HTTP Source 間で重複不可。`/health` `/ready` `/metrics` と衝突不可 |
 | `type_from_header` | HTTP ヘッダから Event Type を取る。RFC 7230 の HTTP header field-name (`tchar` のみ、空・空白・colon・制御文字・非 ASCII は不可) |
 | `type_from_json` | Payload の dotted path から Event Type を取る |
 | `type_fixed` | 固定の Event Type |
@@ -151,8 +151,7 @@ password_env = "MQTT_PASSWORD"
 ```
 
 - MQTT 3.1.1 で `broker` へ接続し (clean session)、`topic` を設定 `qos` (0/1) で購読する。
-  切断時は capped backoff (500ms〜5000ms) で再接続し、自動で再購読する。keepalive
-  間隔で PINGREQ を送り、PINGRESP が返らなければ再接続する
+  切断時は capped backoff (500ms〜5000ms) で再接続し、自動で再購読する。handshake(CONNECT/CONNACK/SUBSCRIBE) 中に SUBACK 前に届いた有効な PUBLISH は per-frame 上限 64 KiB(`HANDSHAKE_FRAME_LIMIT`)に加え、pre-SUBACK aggregate で PUBLISH body 合計 64 KiB・最大 1024 frame に制限して順にバッファし、SUBACK 後に元の順序で active parser へ 1 回の iolist 結合で replay する(MQTT 3.1.1 は SUBACK 前の retained/queued 配信を許す)。aggregate 上限超過は `protocol: pre-SUBACK buffer too large`、不正な pre-SUBACK frame / per-frame 64 KiB 超は `protocol: frame too large` 等の handshake error として切断・再接続する。active 中の keepalive は絶対 deadline で管理し、連続受信や queued ACK 処理で PINGREQ 送信・PONG timeout が遅延しない。PINGRESP が返らなければ再接続する
 - `topic` は wildcard (`+` 単一 level、`#` 最終 level かつ level 全体)を許可する。
   `qos = 2` / MQTT 5 はスコープ外で、`qos = 2` は設定エラー
 - 受信 payload は JSON 必須。Content-Type / HMAC / Bearer の HTTP 検証は行わない
@@ -177,7 +176,7 @@ password_env = "MQTT_PASSWORD"
   commit 後に ACK、制約エラーで隔離された一部失敗は成功項目のみ ACK(失敗項目は ACK せず、clean session のため broker 再配信は保証されない)、外側 storage 障害・
   panic・shutdown 時は ACK しない。flush 前の pending は shutdown で破棄する。QoS 0 は
   ack しない(#109)
-- 一時停止中も keepalive タイマーは処理し、keepalive 間隔ごとに未読 PINGRESP の有無に関わらず `PINGREQ` を送り続ける。PONG タイムアウト判定は一時停止中抑止し、resume 時に待機中 `PINGREQ` の基準時刻をリセットする
+- active の keepalive は絶対 deadline で管理し、連続した受信フレームや queued ACK 処理で `PINGREQ` 送信や `PINGRESP` timeout 判定が遅延しない。一時停止中も keepalive タイマーは処理し、keepalive 間隔ごとに未読 PINGRESP の有無に関わらず `PINGREQ` を送り続ける。PONG タイムアウト判定は一時停止中抑止し、resume 時に待機中 `PINGREQ` の基準時刻をリセットする
 - `client_id` 未指定時は接続ごとに一意な `vectum-src-*` を生成する。明示 `client_id` は正規化した同じ broker(scheme/host を小文字化、既定 port は mqtt 1883 / mqtts 8883 を補完、許容される末尾 `/` を無視、`mqtt` と `mqtts` は区別)上の他 MQTT source / destination と重複できない(client_id は大文字小文字区別、未指定同士は複数可)。MQTT プロトコルとしての
   persistent session (clean session=false) は使わないため、切断中のメッセージを broker が
   保持することは前提にしない
@@ -196,4 +195,7 @@ password_env = "MQTT_PASSWORD"
 MQTT Source の worker は `MqttManager` 配下で source ごとに起動され、live config の
 変更(追加・削除・broker/topic/qos/credentials 変更)に追従する。worker や接続が
 落ちても HTTP Ingress / Dispatcher / Storage / NATS Adapter には影響せず、manager が
-capped backoff で再起動する。shutdown 時は新規メッセージを受理せず接続を閉じる。
+capped backoff で再起動する。shutdown 時は新規メッセージを受理せず、manager が次の
+≤200ms reconcile tick で Stop を送り、worker は `with_accept_guard` 付きで未 flush pending を
+元順に `mqtt_message_dropped` として記録して接続を閉じ、終了する(panic は adapter error として
+抑止)。`wait_for_drain` は worker より先に起動する tracker が `active_tasks` を所有する worker の終了を待つ。

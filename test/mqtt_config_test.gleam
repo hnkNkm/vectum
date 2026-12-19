@@ -584,6 +584,15 @@ pub fn mqtt_keepalive_client_id_and_timeout_validation_test() {
   assert list.any(messages, fn(message) {
     string.contains(message, "timeout_ms must be >= 1")
   })
+
+  let timeout_max = mqtt_dest_toml("timeout_ms = 4294967295\n")
+  let assert Ok(_) = config.parse_with(timeout_max, no_env)
+  let timeout_over = mqtt_dest_toml("timeout_ms = 4294967296\n")
+  let assert Error(config.ConfigError(over_messages)) =
+    config.parse_with(timeout_over, no_env)
+  assert list.any(over_messages, fn(message) {
+    string.contains(message, "timeout_ms must be <= 4294967295")
+  })
 }
 
 pub fn mqtt_unknown_keys_are_warned_test() {
@@ -828,5 +837,132 @@ pub fn mqtt_explicit_client_id_must_be_unique_per_broker_test() {
   ]
   list.each(allowed, fn(toml) {
     let assert Ok(_) = config.parse_with(toml, no_env)
+  })
+}
+
+pub fn mqtt_empty_port_and_whitespace_validation_test() {
+  let dest_with_broker = fn(broker: String) {
+    mqtt_dest_toml("") |> string.replace("mqtt://127.0.0.1:1883", broker)
+  }
+  let invalid_ports = [
+    "mqtt://127.0.0.1:",
+    "mqtt://127.0.0.1:/",
+    "mqtt://127.0.0.1:?x=1",
+    "mqtt://127.0.0.1:#frag",
+    "mqtts://broker.internal:",
+    "mqtts://[::1]:",
+    "mqtt://[::1]:/x",
+  ]
+  list.each(invalid_ports, fn(broker) {
+    let assert Error(config.ConfigError(messages)) =
+      config.parse_with(dest_with_broker(broker), no_env)
+    assert list.any(messages, fn(message) {
+      string.contains(message, "broker URL") && string.contains(message, "port")
+    })
+  })
+  let valid_ports = [
+    "mqtt://127.0.0.1",
+    "mqtts://broker.internal",
+    "mqtt://127.0.0.1:1883",
+    "mqtts://broker.internal:8883",
+    "mqtt://[::1]",
+    "mqtt://[::1]:1883",
+    "mqtt://127.0.0.1:1883/",
+  ]
+  list.each(valid_ports, fn(broker) {
+    let assert Ok(_) = config.parse_with(dest_with_broker(broker), no_env)
+  })
+
+  let bad_chars = [
+    "\u{0001}",
+    "\u{000B}",
+    "\u{000C}",
+    "\u{0085}",
+    "\u{00A0}",
+    "\u{2003}",
+  ]
+  list.each(bad_chars, fn(bad) {
+    let broker_toml = dest_with_broker("mqtt://127.0.0.1:1883" <> bad)
+    let assert Error(config.ConfigError(broker_messages)) =
+      config.parse_with(broker_toml, no_env)
+    assert list.any(broker_messages, fn(message) {
+      string.contains(message, "broker URL")
+      && string.contains(message, "whitespace or control")
+    })
+
+    let topic_toml =
+      mqtt_source_toml("client_id = \"client" <> bad <> "\"\n")
+      |> string.replace("sensors/#", "sensors" <> bad <> "/x")
+    let assert Error(config.ConfigError(source_messages)) =
+      config.parse_with(topic_toml, no_env)
+    assert list.any(source_messages, fn(message) {
+      string.contains(message, "topic")
+      && string.contains(message, "whitespace or control")
+    })
+    assert list.any(source_messages, fn(message) {
+      string.contains(message, "client_id")
+      && string.contains(message, "whitespace or control")
+    })
+  })
+
+  // 通常の Unicode 名は保持される。
+  let unicode_toml =
+    mqtt_source_toml("client_id = \"クライアント\"\n")
+    |> string.replace("sensors/#", "センサー/値")
+  let assert Ok(parsed) = config.parse_with(unicode_toml, no_env)
+  let assert Ok(source) = config.find_source(parsed, "bus")
+  let assert config.MqttSource(topic:, client_id:, ..) = source.adapter
+  assert topic == "センサー/値"
+  assert client_id == Some("クライアント")
+}
+
+pub fn mqtt_credentials_utf8_length_bounds_test() {
+  let max_user = string.join(list.repeat("u", 65_535), "")
+  let max_pass = string.join(list.repeat("p", 65_535), "")
+  let ok =
+    mqtt_source_toml(
+      "username = \"" <> max_user <> "\"\npassword = \"" <> max_pass <> "\"\n",
+    )
+  let assert Ok(parsed) = config.parse_with(ok, no_env)
+  let assert Ok(source) = config.find_source(parsed, "bus")
+  let assert config.MqttSource(auth:, ..) = source.adapter
+  assert auth == config.MqttUserPassAuth(max_user, max_pass)
+
+  let long_user = "LEAKUSER" <> string.join(list.repeat("x", 65_528), "")
+  let long_user_toml =
+    mqtt_source_toml("username = \"" <> long_user <> "\"\npassword = \"ok\"\n")
+  let assert Error(config.ConfigError(user_messages)) =
+    config.parse_with(long_user_toml, no_env)
+  assert list.any(user_messages, fn(message) {
+    string.contains(message, "username must be at most 65535 bytes")
+  })
+  assert list.all(user_messages, fn(message) {
+    !string.contains(message, "LEAKUSER")
+  })
+
+  let long_pass = "LEAKPASS" <> string.join(list.repeat("x", 65_528), "")
+  let env_toml =
+    mqtt_source_toml("username = \"alice\"\npassword_env = \"BIG_PASSWORD\"\n")
+  let assert Error(config.ConfigError(env_messages)) =
+    config.parse_with(env_toml, fn(_) { Ok(long_pass) })
+  assert list.any(env_messages, fn(message) {
+    string.contains(message, "password must be at most 65535 bytes")
+  })
+  assert list.all(env_messages, fn(message) {
+    !string.contains(message, "LEAKPASS")
+  })
+
+  let dest_toml =
+    mqtt_dest_toml("username = \"bob\"\npassword = \"" <> long_pass <> "\"\n")
+  let assert Error(config.ConfigError(dest_messages)) =
+    config.parse_with(dest_toml, no_env)
+  assert list.any(dest_messages, fn(message) {
+    string.contains(
+      message,
+      "destination out password must be at most 65535 bytes",
+    )
+  })
+  assert list.all(dest_messages, fn(message) {
+    !string.contains(message, "LEAKPASS")
   })
 }

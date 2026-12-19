@@ -29,6 +29,12 @@ fn nats_start_max_payload(limit: Int) -> Int
 @external(erlang, "nats_ffi", "start_no_pong")
 fn nats_start_no_pong() -> Int
 
+@external(erlang, "nats_ffi", "start_no_read_active")
+fn nats_start_no_read_active() -> Int
+
+@external(erlang, "nats_ffi", "handshakes")
+fn nats_handshakes(port: Int) -> Int
+
 @external(erlang, "nats_ffi", "stop")
 fn nats_stop(port: Int) -> Nil
 
@@ -67,6 +73,15 @@ fn mqtt_start_no_puback() -> Int
 
 @external(erlang, "mqtt_ffi", "start_silent")
 fn mqtt_start_silent() -> Int
+
+@external(erlang, "mqtt_ffi", "start_no_read")
+fn mqtt_start_no_read() -> Int
+
+@external(erlang, "mqtt_ffi", "handshakes")
+fn mqtt_handshakes(port: Int) -> Int
+
+@external(erlang, "source_test_ffi", "bytes")
+fn raw_bytes(bytes: List(Int)) -> String
 
 @external(erlang, "mqtt_ffi", "stop")
 fn mqtt_stop(port: Int) -> Nil
@@ -1016,6 +1031,197 @@ pub fn mqtt_session_queue_bounds_at_256_test() {
     retryable_reason(result) == Some("connect: connection closed")
   })
   assert dead
+}
+
+fn run_nats_send_timeout_case() -> Nil {
+  let port = nats_start_no_read_active()
+  let assert Ok(session) =
+    nats_ffi.session_start(nats_broker(port), "", "", "", process.self())
+  assert wait_until(fn() { nats_handshakes(port) >= 1 }, 3000)
+  process.sleep(50)
+  let big = repeat_binary("x", 8_000_000)
+  // The first large PUB fills the socket send queue but its single
+  // gen_tcp:send returns ok; keep it pending so the next publish's send
+  // actually blocks and must honor its own deadline.
+  let pre_done = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      let result = nats_ffi.session_publish(session, "pre.fill", big, 5000)
+      process.send(pre_done, result)
+      Nil
+    })
+  assert wait_until(fn() { nats_ffi.session_pending(session) >= 1 }, 1000)
+  let blocked_done = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      let result = nats_ffi.session_publish(session, "blocked.fill", big, 300)
+      process.send(blocked_done, result)
+      Nil
+    })
+  process.sleep(100)
+  let concurrent =
+    nats_ffi.session_publish(session, "small.subject", "ok", 1000)
+  let assert Ok(blocked_result) = process.receive(blocked_done, 2000)
+  let assert Ok(pre_result) = process.receive(pre_done, 2000)
+  nats_ffi.session_stop(session)
+  nats_stop(port)
+  assert is_timeout(blocked_result)
+  assert retryable_reason(pre_result) == Some("connect: timeout")
+  assert retryable_reason(concurrent) != None
+  Nil
+}
+
+pub fn nats_session_send_is_bounded_by_request_deadline_test() {
+  run_nats_send_timeout_case()
+}
+
+fn run_mqtt_send_timeout_case(qos: Int) -> Nil {
+  let port = mqtt_start_no_read()
+  let assert Ok(session) =
+    mqtt_ffi.session_start(mqtt_broker(port), "", "", "", 60, process.self())
+  assert wait_until(fn() { mqtt_handshakes(port) >= 1 }, 3000)
+  process.sleep(50)
+  let big = repeat_binary("x", 8_000_000)
+  case qos {
+    0 -> {
+      // QoS 0 sends PUBLISH followed by PINGREQ; the 8 MiB PUBLISH fills the
+      // socket queue so the PINGREQ send blocks and must time out by the
+      // publish deadline rather than wedging the session.
+      let blocked_done = process.new_subject()
+      let _ =
+        process.spawn_unlinked(fn() {
+          let result =
+            mqtt_ffi.session_publish(
+              session,
+              "blocked/topic",
+              big,
+              0,
+              False,
+              300,
+            )
+          process.send(blocked_done, result)
+          Nil
+        })
+      process.sleep(100)
+      let concurrent =
+        mqtt_ffi.session_publish(session, "small/topic", "ok", 0, False, 1000)
+      let assert Ok(blocked_result) = process.receive(blocked_done, 2000)
+      mqtt_ffi.session_stop(session)
+      mqtt_stop(port)
+      assert is_timeout(blocked_result)
+      assert retryable_reason(concurrent) != None
+      Nil
+    }
+    _ -> {
+      // QoS 1 waits for PUBACK after the single PUBLISH send, so fill the
+      // socket queue with a first pending PUBLISH and then verify the next
+      // blocking PUBLISH send honors its deadline and aborts cleanly.
+      let pre_done = process.new_subject()
+      let _ =
+        process.spawn_unlinked(fn() {
+          let result =
+            mqtt_ffi.session_publish(session, "pre/topic", big, 1, False, 5000)
+          process.send(pre_done, result)
+          Nil
+        })
+      assert wait_until(fn() { mqtt_ffi.session_pending(session) >= 1 }, 1000)
+      let blocked_done = process.new_subject()
+      let _ =
+        process.spawn_unlinked(fn() {
+          let result =
+            mqtt_ffi.session_publish(
+              session,
+              "blocked/topic",
+              big,
+              1,
+              False,
+              300,
+            )
+          process.send(blocked_done, result)
+          Nil
+        })
+      process.sleep(100)
+      let concurrent =
+        mqtt_ffi.session_publish(session, "small/topic", "ok", 1, False, 1000)
+      let assert Ok(blocked_result) = process.receive(blocked_done, 2000)
+      let assert Ok(pre_result) = process.receive(pre_done, 2000)
+      mqtt_ffi.session_stop(session)
+      mqtt_stop(port)
+      assert is_timeout(blocked_result)
+      assert retryable_reason(pre_result) == Some("connect: timeout")
+      assert retryable_reason(concurrent) != None
+      Nil
+    }
+  }
+}
+
+pub fn mqtt_session_qos1_send_is_bounded_by_request_deadline_test() {
+  run_mqtt_send_timeout_case(1)
+}
+
+pub fn mqtt_session_qos0_send_is_bounded_by_request_deadline_test() {
+  run_mqtt_send_timeout_case(0)
+}
+
+pub fn nats_session_invalid_utf8_server_err_reconnects_without_crash_test() {
+  let port = nats_start()
+  let assert Ok(session) =
+    nats_ffi.session_start(nats_broker(port), "", "", "", process.self())
+  let assert Ok(Nil) = nats_ffi.session_publish(session, "pre.err", "0", 2000)
+  let bad = "-ERR 'bad " <> raw_bytes([0xff]) <> "'\r\n"
+  let _ = nats_send_raw(port, bad)
+  process.sleep(120)
+  assert nats_ffi.session_pending(session) >= 0
+  let recovered =
+    wait_until(
+      fn() {
+        case nats_ffi.session_publish(session, "after.err", "1", 1000) {
+          Ok(Nil) -> True
+          Error(_) -> False
+        }
+      },
+      5000,
+    )
+  let conns = nats_connections(port)
+  nats_ffi.session_stop(session)
+  nats_stop(port)
+  assert recovered
+  assert conns >= 2
+}
+
+pub fn session_huge_timeout_does_not_crash_test() {
+  let nats_port = nats_start()
+  let assert Ok(nats_session) =
+    nats_ffi.session_start(nats_broker(nats_port), "", "", "", process.self())
+  let nats_result =
+    nats_ffi.session_publish(nats_session, "huge.timeout", "ok", 9_000_000_000)
+  nats_ffi.session_stop(nats_session)
+  nats_stop(nats_port)
+
+  let mqtt_port = mqtt_start()
+  let assert Ok(mqtt_session) =
+    mqtt_ffi.session_start(
+      mqtt_broker(mqtt_port),
+      "",
+      "",
+      "",
+      60,
+      process.self(),
+    )
+  let mqtt_result =
+    mqtt_ffi.session_publish(
+      mqtt_session,
+      "huge/timeout",
+      "ok",
+      1,
+      False,
+      9_000_000_000,
+    )
+  mqtt_ffi.session_stop(mqtt_session)
+  mqtt_stop(mqtt_port)
+
+  assert is_ok(nats_result)
+  assert is_ok(mqtt_result)
 }
 
 pub fn timed_out_session_publish_leaves_no_stale_replies_in_mailbox_test() {

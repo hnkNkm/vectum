@@ -29,6 +29,23 @@ pub fn parse_run_and_validate_test() {
   let assert cli.Help = cli.parse(["--help"])
 }
 
+pub fn help_subcommand_validates_flags_test() {
+  let assert cli.Help = cli.parse(["help"])
+  let assert cli.Help = cli.parse(["-h"])
+  let assert cli.Help = cli.parse(["--help"])
+  // グローバルな --config は既存規約どおり受理する。
+  let assert cli.Help = cli.parse(["--config", "x.toml", "help"])
+  let assert cli.Help = cli.parse(["help", "--config=x.toml"])
+
+  // prune / list 専用フラグや未知の位置引数は Usage エラー。
+  let assert cli.Usage(_) = cli.parse(["help", "--json"])
+  let assert cli.Usage(_) = cli.parse(["--json", "--help"])
+  let assert cli.Usage(_) = cli.parse(["help", "--source", "x"])
+  let assert cli.Usage(_) = cli.parse(["-h", "--dry-run"])
+  let assert cli.Usage(_) = cli.parse(["--limit", "5", "help"])
+  let assert cli.Usage(_) = cli.parse(["help", "extra"])
+}
+
 pub fn parse_dead_letter_commands_test() {
   let assert cli.DeadList("db.toml") =
     cli.parse(["dead", "list", "--config", "db.toml"])

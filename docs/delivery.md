@@ -73,14 +73,14 @@ subject は設定された concrete subject。HMAC / Bearer / HTTP ヘッダは�
   資格情報が拒否され続ければ次の handshake で failed_permanent になる。server が接続を
   閉じた場合は通常の backoff 再接続・retry。publish body が server の `max_payload` を
   超える場合は再試行しても回復しない permanent error として即 dead-letter にする
+- broker URL の IPv6 literal host は `inet6` で接続する。server `-ERR` の不正 UTF-8 バイトは線形時間 sanitizer(valid run を slice、連続不正バイトをまとめて `?`、1 MiB line でも安全)で `?` に置換して分類しパーサを落とさない
 - プロトコルの control line は 1,048,576 bytes(`MAX_LINE_BYTES`、CRLF を除く)以下。CRLF が既にバッファ
   済みでも分割受信でも同じ上限を適用し、ちょうど MAX の行は `\r` と `\n` が別到着して `\r` が
   MAX+1 byte 目で一時待機していても受理する。MAX を超える行は `protocol: control line too long` として
   該当 publish を retryable 失敗にし再接続する(one-shot publish も retryable エラー)
-- timeout は Destination の `timeout_ms`、省略時は `[delivery].timeout_ms`。接続確立・
+- timeout は Destination の `timeout_ms`、省略時は `[delivery].timeout_ms`(設定可能範囲 1..4,294,967,295)。接続確立・
   ハンドシェイクは session が背景で行い、各 publish は deadline までに PONG が確認
-  できなければ `TimedOut` になる。late reply は呼び出し元の alias 解除で破棄される。
-  送信タイムアウトは型付き `Timeout` / `Retryable` として retry 対象になる。エラー
+  できなければ `TimedOut` になる。publish と barrier の `PING` 送信はこの deadline の残り予算を socket `send_timeout` として都度使い(固定 5000ms にしない)、送信タイムアウト時は該当 publish を `Timeout`、部分フレームの可能性があるため abortive close し、残りの pending を `connect: timeout` の retryable にして backoff 再接続する。成功した送信は通常の 5000ms `send_timeout` に戻す。late reply は呼び出し元の alias 解除で破棄される。受信タイムアウトは OTP の最大 4,294,967,295ms に clamp する。エラー
   終了時は abortive close で未送信バッファ待ちの close ハングを避ける
 - retry / `dead retry` は保存済み payload snapshot をそのまま再 publish する。
   PONG 未確認のまま切断・タイムアウトした publish は再送され得る(at-least-once)。
@@ -131,9 +131,10 @@ PUBLISH の retain フラグへ反映する。HMAC / Bearer / HTTP ヘッダは�
   (`[delivery]` の backoff / `max_attempts` に従う)。session は 500ms〜5000ms の
   capped backoff で再接続し、backoff 中の新規 request は即 retryable、ハンドシェイク
   中の request は deadline まで待機する
-- timeout は Destination の `timeout_ms`、省略時は `[delivery].timeout_ms`。各 publish は
+- timeout は Destination の `timeout_ms`、省略時は `[delivery].timeout_ms`(設定可能範囲 1..4,294,967,295)。各 publish は
   deadline までに PUBACK / PINGRESP が確認できなければ `TimedOut` になり、期限切れ後に
-  遅れて届いた確認を成功扱いにしない(接続を閉じて再接続し、他の未確認は retryable)
+  遅れて届いた確認を成功扱いにしない(接続を閉じて再接続し、他の未確認は retryable)。QoS 1 `PUBLISH` と QoS 0 の `PUBLISH` + `PINGREQ` 送信は per-request deadline の残り予算を socket `send_timeout` として都度使い(固定 5000ms にしない)、送信タイムアウト時は該当 publish を `Timeout`、abortive close で部分フレームを破棄し、残りの pending を `connect: timeout` の retryable にして backoff 再接続する。成功時は通常 5000ms `send_timeout` に戻す。受信タイムアウトは OTP 最大 4,294,967,295ms に clamp する
+- MQTT の topic / client_id / username / password は UTF-8 で 65535 bytes 以下。超過は設定検証または FFI 送信前チェックで拒否し、秘密値はエラーに含めない。broker URL の IPv6 literal host は `inet6` で接続する
 - retry / `dead retry` は保存済み payload snapshot をそのまま再 publish する。QoS 1 の
   timeout・接続断・再送は重複を起こし得る(at-least-once)。Consumer は Envelope の
   `id` で冪等処理することを推奨する
@@ -155,6 +156,10 @@ PUBLISH の retain フラグへ反映する。HMAC / Bearer / HTTP ヘッダは�
 - shutdown 開始時(`shutdown_started`)は session を閉じない。drain 完了後の post-drain hook から manager へ残り猶予を渡して active + retiring の全 session を stop し、猶予超過分は kill する。session map は即時クリアされる。
 - 観測用に `destination_session_started` / `destination_session_stopped` / `destination_session_exited` / `destination_session_restarting` / `destination_session_start_failed` ログを出す。フィールドは `protocol` / `broker` / `key` と理由・失敗回数・delay で、`key` は SHA-256 の不透明ハッシュ。credentials は含まれない。
 - `DestinationManager` の `session_pids` と shutdown hook RPC は使い捨てリレー(`rpc.gleam`)経由で待ち、タイムアウト時の遅延応答を呼び出し側メールボックスに残さない。shutdown hook は残り猶予を渡して停止を待ち、失敗時は `destination_connections.shutdown_sessions(0)` にフォールバックする。
+
+### MQTT Source の handshake / keepalive
+
+MQTT Source の handshake(CONNECT / CONNACK / SUBSCRIBE)では SUBACK 前に届いた有効な PUBLISH を per-frame 64 KiB(`HANDSHAKE_FRAME_LIMIT`)に加え aggregate で PUBLISH body 合計 64 KiB・最大 1024 frame に制限して順にバッファし、SUBACK 後に元の順序で active parser へ 1 回の iolist 結合で replay する(MQTT 3.1.1 が許す retained / queued 配信)。aggregate 上限超過は `protocol: pre-SUBACK buffer too large`、不正な pre-SUBACK frame や per-frame 64 KiB 超 frame は handshake error(`protocol: frame too large` 等)として切断・再接続する。active / paused の keepalive は絶対 deadline で管理し、連続受信や queued ACK で `PINGREQ` 送信・PONG timeout が遅延しない。pause 中も `PINGREQ` を送り、resume 時に待機中 `PINGREQ` の基準時刻を現在時刻へリセットする。NATS Source も pause からの resume で待機中 PING の基準時刻を更新する。詳細は [ingress.md](./ingress.md)。
 
 ## Event Transformation と配送 (#35)
 
@@ -214,7 +219,7 @@ retry 対象 (408 / 429 / 5xx) の応答に有効な `Retry-After` ヘッダが�
 - `Retry-After: <delta-seconds>` と HTTP-date の両形式に対応。HTTP-date は RFC 9110 の形式 (例: `Sun, 06 Nov 1994 08:49:37 GMT`) を inets でパースし、現在時刻からの待ち ms に換算する。過去の日時は 0 ms(即時)として扱う
 - obsolete な RFC 850 形式 (2 桁年、例: `Sunday, 06-Nov-94 08:49:37 GMT`) と asctime 形式も受け付ける。RFC 850 の 2 桁年が現在より 50 年を超えて未来に見える場合は、RFC 9110 5.6.7 に従い同じ下 2 桁の直近過去年として解釈する
 - 上限は `retry_after_max_ms` = 86_400_000 ms (24 時間)。これを超える有効値は 24h にクランプされ、クランプの事実は `last_error` の説明文に残る
-- ヘッダなし・空/空白のみ・不正・形式不明 (malformed) は従来どおり exponential backoff + equal jitter にフォールバックする (FFI はクラッシュせず `None` を返す)
+- ヘッダなし・空/空白のみ・不正・形式不明 (malformed) は従来どおり exponential backoff + equal jitter にフォールバックする (FFI はクラッシュせず `None` を返す)。HTTP レスポンスのヘッダ名照合は ASCII 大小文字非区別で、不正 UTF-8 / 不正名のヘッダは無視して `Retry-After` 走査を継続する
 - httpc の透過リトライ (autoretry) は無効のまま (F1)。Retry-After の再送判断はすべて vectum のポリシー層に一元化されている
 
 並列数は `concurrency`(既定 8)。dispatcher の空き枠は `concurrency - (active_workers + pending_spawns)` で計算し(負なら 0)、実行中ワーカーと spawn 予約を合わせて上限を超えないよう、空き枠分だけ SQLite から due Delivery を claim する(Destination 単位の Supervisor ではなく共有 worker pool)。

@@ -46,6 +46,10 @@ pub type State {
     max_bytes_sent: Int,
     socket_start_failures: Int,
     next_socket_start_ms: Int,
+    /// 異常終了した接続プロセスの連続回数。安定稼働後にリセットする。
+    socket_exit_failures: Int,
+    /// 現在の接続プロセスの起動時刻(ms)。未起動は 0。
+    socket_started_at_ms: Int,
   )
 }
 
@@ -111,6 +115,8 @@ pub fn run(
       max_bytes_sent: 0,
       socket_start_failures: 0,
       next_socket_start_ms: 0,
+      socket_exit_failures: 0,
+      socket_started_at_ms: 0,
     )
     |> start_socket(ops)
   loop(state, selector, ops, None)
@@ -158,12 +164,15 @@ fn loop(
       loop(state, selector, ops, pending)
     }
     Ok(WorkerCmd(source_event.Stop)) -> {
-      // pending batch は永続化も ACK もせず破棄する。
+      // pending batch は永続化も ACK もせず破棄する。shutdown 中の停止では
+      // flush 経路と同じ drop ログを元の受信順で残す。
+      drop_pending_on_shutdown(state, ops, pending)
       close_socket(state.socket, ops)
       Nil
     }
     Ok(WorkerCmd(source_event.Unknown)) -> loop(state, selector, ops, pending)
     Ok(ManagerDown) -> {
+      drop_pending_on_shutdown(state, ops, pending)
       close_socket(state.socket, ops)
       Nil
     }
@@ -330,6 +339,43 @@ fn flush_batch(
   }
 }
 
+fn drop_pending_on_shutdown(
+  state: State,
+  ops: Ops(event),
+  pending: Option(PendingBatch(event)),
+) -> Nil {
+  case pending {
+    None -> Nil
+    Some(PendingBatch(items:, ..)) -> {
+      let events = list.reverse(items)
+      // flush_batch と同じく guard 取得後に停止フラグを確認し、drop 中の panic も
+      // adapter error として閉じ込める。停止処理は drain 対象の guard 内で行う。
+      case
+        run_guarded_value(
+          fn() {
+            shutdown.with_accept_guard(fn() {
+              case shutdown.is_shutting_down() {
+                True -> ops.drop_batch(state, events)
+                False -> Nil
+              }
+            })
+          },
+          fn() { Nil },
+        )
+      {
+        Ok(_) -> Nil
+        Error(_) ->
+          log_adapter_error(
+            ops.kind,
+            state.source.name,
+            ops.broker_of(state.source),
+            "message processing panicked",
+          )
+      }
+    }
+  }
+}
+
 pub fn kind_prefix(kind: Kind) -> String {
   case kind {
     Nats -> "nats"
@@ -447,6 +493,15 @@ pub fn log_storage_unavailable(
   ])
 }
 
+/// Metrics actor が生存していれば Some、再起動中など不在なら None。
+/// source の永続化は Store だけで続行し、計測はベストエフォートにする。
+pub fn optional_metrics() -> Option(metrics.Metrics) {
+  case registry.get_metrics_alive() {
+    Ok(metrics) -> Some(metrics)
+    Error(_) -> None
+  }
+}
+
 pub fn reject_with_metrics(
   kind: Kind,
   source_name: String,
@@ -455,8 +510,27 @@ pub fn reject_with_metrics(
   status: Int,
   reason: String,
 ) -> Nil {
+  reject_with_optional_metrics(
+    kind,
+    source_name,
+    target,
+    Some(metrics),
+    status,
+    reason,
+  )
+}
+
+/// 拒否ログは常に出し、Metrics が不在なら計測だけ省略する。
+pub fn reject_with_optional_metrics(
+  kind: Kind,
+  source_name: String,
+  target: String,
+  metrics: Option(metrics.Metrics),
+  status: Int,
+  reason: String,
+) -> Nil {
   log_message_rejected(kind, source_name, target, status, reason)
-  let _ = ingest.reject(metrics, source_name, status, reason)
+  let _ = ingest.reject_optional(metrics, source_name, status, reason)
   Nil
 }
 
@@ -535,6 +609,29 @@ fn socket_start_retry_delay_loop(failures: Int, delay: Int) -> Int {
   }
 }
 
+/// 接続プロセスがこの時間以上生存していれば安定とみなし、異常終了の
+/// 連続回数をリセットする(source_manager の failure reset と同じ 10 秒)。
+pub const socket_healthy_lifetime_ms = 10_000
+
+/// 異常終了を観測した際の連続 failure 回数。安定稼働後は 1 に戻す。
+pub fn next_socket_exit_failures(previous_failures: Int, alive_ms: Int) -> Int {
+  case alive_ms >= socket_healthy_lifetime_ms {
+    True -> 1
+    False -> int.max(previous_failures, 0) + 1
+  }
+}
+
+/// 異常終了した接続プロセスの再起動 delay(250..5000ms)。
+pub fn socket_exit_retry_delay_ms(
+  previous_failures: Int,
+  alive_ms: Int,
+) -> Int {
+  socket_start_retry_delay_ms(next_socket_exit_failures(
+    previous_failures,
+    alive_ms,
+  ))
+}
+
 fn start_socket(state: State, ops: Ops(event)) -> State {
   let live_config = current_config(state.config)
   let max_bytes = live_config.server.max_body_bytes
@@ -552,6 +649,7 @@ fn start_socket(state: State, ops: Ops(event)) -> State {
         max_bytes_sent: max_bytes,
         socket_start_failures: 0,
         next_socket_start_ms: 0,
+        socket_started_at_ms: clock.now_ms(),
       )
     }
     SocketFailed(reason) -> {
@@ -568,6 +666,7 @@ fn start_socket(state: State, ops: Ops(event)) -> State {
         socket: None,
         socket_start_failures: failures,
         next_socket_start_ms: clock.now_ms() + delay,
+        socket_started_at_ms: 0,
       )
     }
     SocketSkipped -> state
@@ -580,7 +679,7 @@ fn tick(state: State, ops: Ops(event)) -> State {
   case shutdown.is_shutting_down() {
     True -> {
       close_socket(state.socket, ops)
-      State(..state, socket: None)
+      State(..state, socket: None, socket_started_at_ms: 0)
     }
     False ->
       case state.socket {
@@ -598,7 +697,21 @@ fn tick(state: State, ops: Ops(event)) -> State {
                 ops.broker_of(state.source),
                 "connection process exited",
               )
-              start_socket(State(..state, socket: None), ops)
+              let now = clock.now_ms()
+              let alive_ms = case state.socket_started_at_ms {
+                0 -> 0
+                started_at -> int.max(now - started_at, 0)
+              }
+              let failures =
+                next_socket_exit_failures(state.socket_exit_failures, alive_ms)
+              let delay = socket_start_retry_delay_ms(failures)
+              State(
+                ..state,
+                socket: None,
+                socket_exit_failures: failures,
+                next_socket_start_ms: now + delay,
+                socket_started_at_ms: 0,
+              )
             }
             True ->
               case max_bytes != state.max_bytes_sent {

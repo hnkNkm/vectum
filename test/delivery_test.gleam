@@ -408,6 +408,23 @@ pub fn send_http_retry_after_mixed_case_header_test() {
     delivery.decide(policy(), 0, result, 0, 0.0)
 }
 
+/// 不正な UTF-8 バイトを含むヘッダ名があっても Retry-After 走査が
+/// クラッシュせず、該当ヘッダなしとして backoff にフォールバックする。
+pub fn send_http_invalid_header_name_without_retry_after_test() {
+  let result = scenario_result("invalid_header_name")
+  let assert delivery.Status(429, None) = result
+  let assert delivery.RetryScheduled(1, 1000, "http 429") =
+    delivery.decide(policy(), 0, result, 0, 0.0)
+}
+
+/// 不正なヘッダ名の後にある有効な Retry-After は正しく読む。
+pub fn send_http_retry_after_after_invalid_header_name_test() {
+  let result = scenario_result("invalid_header_before_ra")
+  let assert delivery.Status(429, Some(2000)) = result
+  let assert delivery.RetryScheduled(1, 2000, "http 429") =
+    delivery.decide(policy(), 0, result, 0, 0.0)
+}
+
 /// #37: HTTP-date 形式の Retry-After が過去の日時 (固定の過去 GMT) なら
 /// delay 0ms に正規化され、即時 (now + 0) に次回試行が予約される。
 /// 固定文字列なので TZ=America/Los_Angeles でも成功する (#78)。

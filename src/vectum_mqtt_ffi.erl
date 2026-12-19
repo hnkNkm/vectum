@@ -60,6 +60,8 @@
 -define(RECONNECT_MIN_MS, 500).
 -define(RECONNECT_MAX_MS, 5000).
 -define(HANDSHAKE_FRAME_LIMIT, 65536).
+-define(HANDSHAKE_PRE_SUBACK_BYTES_LIMIT, ?HANDSHAKE_FRAME_LIMIT).
+-define(HANDSHAKE_PRE_SUBACK_FRAMES_LIMIT, 1024).
 -define(MQTT_MAX_TOPIC_BYTES, 65535).
 -define(KEEPALIVE_TICK_MS, 200).
 
@@ -71,7 +73,9 @@ source_start(Broker, Username, Password, ClientId, Topic, Qos, Keepalive,
              MaxBytes, Owner)
     when is_binary(Broker), is_binary(Username), is_binary(Password),
          is_binary(ClientId), is_binary(Topic), is_integer(Qos),
-         is_integer(Keepalive), is_integer(MaxBytes), is_pid(Owner) ->
+         is_integer(Keepalive), is_integer(MaxBytes), is_pid(Owner),
+         byte_size(Username) =< 65535, byte_size(Password) =< 65535,
+         byte_size(ClientId) =< 65535, byte_size(Topic) =< 65535 ->
     case vectum_transport_ffi:parse_broker(
              Broker,
              [{<<"mqtt">>, tcp, 1883}, {<<"mqtts">>, ssl, 8883}],
@@ -233,17 +237,9 @@ source_handshake(Cfg, Transport, Sock) ->
                             Sub = encode_subscribe(PacketId, Topic, Qos),
                             case vectum_transport_ffi:sock_send(Transport, Sock, Sub) of
                                 ok ->
-                                    case recv_frame(Transport, Sock, Rest,
-                                                    Deadline,
-                                                    ?HANDSHAKE_FRAME_LIMIT) of
-                                        {ok, 9, _SubFlags, SubBody, Rest2} ->
-                                            parse_suback(SubBody, PacketId, Qos,
-                                                         Rest2);
-                                        {ok, _, _, _, _} ->
-                                            {error, <<"protocol: expected SUBACK">>};
-                                        {error, Reason} ->
-                                            {error, Reason}
-                                    end;
+                                    recv_suback(Transport, Sock, Rest,
+                                                Deadline, PacketId, Qos,
+                                                [], 0, 0);
                                 {error, Reason} ->
                                     {error, iolist_to_binary(
                                         [<<"connect: ">>, vectum_transport_ffi:format_reason(Reason)])}
@@ -258,6 +254,48 @@ source_handshake(Cfg, Transport, Sock) ->
             end;
         {error, Reason} ->
             {error, iolist_to_binary([<<"connect: ">>, vectum_transport_ffi:format_reason(Reason)])}
+    end.
+
+%% Wait for the SUBACK while retaining any valid PUBLISH frames the broker
+%% sent before it (MQTT brokers may deliver matching messages concurrently
+%% with SUBACK). Buffered frames are replayed in order through the normal
+%% active parser after the handshake so QoS/ACK/oversize handling is shared.
+%% The aggregate pre-SUBACK buffer is bounded by total PUBLISH body bytes
+%% and frame count so a broken/malicious broker cannot pin unbounded memory
+%% during the handshake.
+recv_suback(Transport, Sock, Buf, Deadline, PacketId, Qos, Buffered,
+            BufferedBytes, BufferedCount) ->
+    case recv_frame(Transport, Sock, Buf, Deadline,
+                    ?HANDSHAKE_FRAME_LIMIT) of
+        {ok, 9, _SubFlags, SubBody, Rest2} ->
+            case parse_suback(SubBody, PacketId, Qos, Rest2) of
+                {ok, Rest3} ->
+                    Replay = case Buffered of
+                        [] -> Rest3;
+                        _ -> iolist_to_binary(
+                                 [lists:reverse(Buffered), Rest3])
+                    end,
+                    {ok, Replay};
+                {error, Reason} ->
+                    {error, Reason}
+            end;
+        {ok, 3, Flags, Body, Rest2} ->
+            NextBytes = BufferedBytes + byte_size(Body),
+            NextCount = BufferedCount + 1,
+            case NextBytes > ?HANDSHAKE_PRE_SUBACK_BYTES_LIMIT
+                orelse NextCount > ?HANDSHAKE_PRE_SUBACK_FRAMES_LIMIT of
+                true ->
+                    {error, <<"protocol: pre-SUBACK buffer too large">>};
+                false ->
+                    Publish = make_packet(3, Flags, Body),
+                    recv_suback(Transport, Sock, Rest2, Deadline, PacketId,
+                                Qos, [Publish | Buffered], NextBytes,
+                                NextCount)
+            end;
+        {ok, _, _, _, _} ->
+            {error, <<"protocol: expected SUBACK">>};
+        {error, Reason} ->
+            {error, Reason}
     end.
 
 parse_connack(Body) ->
@@ -372,40 +410,46 @@ arm_or_pause(St, Cfg) ->
     end.
 
 active_receive(St, Cfg) ->
-    Sock = maps:get(sock, St),
-    Transport = maps:get(transport, St),
-    Owner = maps:get(owner, Cfg),
-    OwnerMon = maps:get(owner_mon, Cfg),
-    receive
-        {tcp, Sock, Data} when Transport =:= tcp ->
-            active_data(St, Cfg, Data);
-        {ssl, Sock, Data} when Transport =:= ssl ->
-            active_data(St, Cfg, Data);
-        {tcp_closed, Sock} when Transport =:= tcp ->
-            {disconnected, <<"connection closed">>};
-        {ssl_closed, Sock} when Transport =:= ssl ->
-            {disconnected, <<"connection closed">>};
-        {tcp_error, Sock, Reason} when Transport =:= tcp ->
-            {disconnected, vectum_transport_ffi:format_reason(Reason)};
-        {ssl_error, Sock, Reason} when Transport =:= ssl ->
-            {disconnected, vectum_transport_ffi:format_reason(Reason)};
-        stop ->
-            {stop, stop};
-        {'DOWN', OwnerMon, process, Owner, _} ->
-            {stop, owner_down};
-        {set_max_bytes, NewMax} ->
-            active_receive(St#{max_bytes => NewMax}, Cfg);
-        {mqtt_ack, Gen, PacketId} ->
-            case handle_ack(St, Gen, PacketId) of
-                {ok, St2} ->
-                    active_receive(St2, Cfg);
-                {error, Reason} ->
-                    {disconnected, vectum_transport_ffi:format_reason(Reason)}
-            end;
-        _Other ->
-            active_receive(St, Cfg)
-    after ?KEEPALIVE_TICK_MS ->
-        keepalive(St, Cfg)
+    Now = vectum_transport_ffi:now_ms(),
+    case keepalive_due(St, Now) of
+        true ->
+            keepalive(St, Cfg);
+        false ->
+            Sock = maps:get(sock, St),
+            Transport = maps:get(transport, St),
+            Owner = maps:get(owner, Cfg),
+            OwnerMon = maps:get(owner_mon, Cfg),
+            receive
+                {tcp, Sock, Data} when Transport =:= tcp ->
+                    active_data(St, Cfg, Data);
+                {ssl, Sock, Data} when Transport =:= ssl ->
+                    active_data(St, Cfg, Data);
+                {tcp_closed, Sock} when Transport =:= tcp ->
+                    {disconnected, <<"connection closed">>};
+                {ssl_closed, Sock} when Transport =:= ssl ->
+                    {disconnected, <<"connection closed">>};
+                {tcp_error, Sock, Reason} when Transport =:= tcp ->
+                    {disconnected, vectum_transport_ffi:format_reason(Reason)};
+                {ssl_error, Sock, Reason} when Transport =:= ssl ->
+                    {disconnected, vectum_transport_ffi:format_reason(Reason)};
+                stop ->
+                    {stop, stop};
+                {'DOWN', OwnerMon, process, Owner, _} ->
+                    {stop, owner_down};
+                {set_max_bytes, NewMax} ->
+                    active_receive(St#{max_bytes => NewMax}, Cfg);
+                {mqtt_ack, Gen, PacketId} ->
+                    case handle_ack(St, Gen, PacketId) of
+                        {ok, St2} ->
+                            active_receive(St2, Cfg);
+                        {error, Reason} ->
+                            {disconnected, vectum_transport_ffi:format_reason(Reason)}
+                    end;
+                _Other ->
+                    active_receive(St, Cfg)
+            after keepalive_timeout(St, Now) ->
+                keepalive(St, Cfg)
+            end
     end.
 
 %% Paused loop: stop / owner death / max_bytes / MQTT PUBACKs and keepalive
@@ -415,52 +459,58 @@ active_receive(St, Cfg) ->
 %% already outstanding PINGREQ; keep sending PINGREQ when idle to remain
 %% alive from the broker's perspective.
 paused_receive(St, Cfg) ->
-    Sock = maps:get(sock, St),
-    Transport = maps:get(transport, St),
-    Owner = maps:get(owner, Cfg),
-    OwnerMon = maps:get(owner_mon, Cfg),
-    receive
-        resume ->
-            case vectum_transport_ffi:source_should_resume(Owner) of
-                true ->
-                    resume_from_pause(St, Cfg);
-                false ->
+    Now = vectum_transport_ffi:now_ms(),
+    case paused_ping_due(St, Now) of
+        true ->
+            paused_keepalive(St, Cfg);
+        false ->
+            Sock = maps:get(sock, St),
+            Transport = maps:get(transport, St),
+            Owner = maps:get(owner, Cfg),
+            OwnerMon = maps:get(owner_mon, Cfg),
+            receive
+                resume ->
+                    case vectum_transport_ffi:source_should_resume(Owner) of
+                        true ->
+                            resume_from_pause(St, Cfg);
+                        false ->
+                            paused_receive(St, Cfg)
+                    end;
+                {tcp, Sock, Data} when Transport =:= tcp ->
+                    active_data(St, Cfg, Data);
+                {ssl, Sock, Data} when Transport =:= ssl ->
+                    active_data(St, Cfg, Data);
+                {tcp_closed, Sock} when Transport =:= tcp ->
+                    {disconnected, <<"connection closed">>};
+                {ssl_closed, Sock} when Transport =:= ssl ->
+                    {disconnected, <<"connection closed">>};
+                {tcp_error, Sock, Reason} when Transport =:= tcp ->
+                    {disconnected, vectum_transport_ffi:format_reason(Reason)};
+                {ssl_error, Sock, Reason} when Transport =:= ssl ->
+                    {disconnected, vectum_transport_ffi:format_reason(Reason)};
+                stop ->
+                    {stop, stop};
+                {'DOWN', OwnerMon, process, Owner, _} ->
+                    {stop, owner_down};
+                {set_max_bytes, NewMax} ->
+                    paused_receive(St#{max_bytes => NewMax}, Cfg);
+                {mqtt_ack, Gen, PacketId} ->
+                    case handle_ack(St, Gen, PacketId) of
+                        {ok, St2} ->
+                            paused_receive(St2, Cfg);
+                        {error, Reason} ->
+                            {disconnected, vectum_transport_ffi:format_reason(Reason)}
+                    end;
+                _Other ->
                     paused_receive(St, Cfg)
-            end;
-        {tcp, Sock, Data} when Transport =:= tcp ->
-            active_data(St, Cfg, Data);
-        {ssl, Sock, Data} when Transport =:= ssl ->
-            active_data(St, Cfg, Data);
-        {tcp_closed, Sock} when Transport =:= tcp ->
-            {disconnected, <<"connection closed">>};
-        {ssl_closed, Sock} when Transport =:= ssl ->
-            {disconnected, <<"connection closed">>};
-        {tcp_error, Sock, Reason} when Transport =:= tcp ->
-            {disconnected, vectum_transport_ffi:format_reason(Reason)};
-        {ssl_error, Sock, Reason} when Transport =:= ssl ->
-            {disconnected, vectum_transport_ffi:format_reason(Reason)};
-        stop ->
-            {stop, stop};
-        {'DOWN', OwnerMon, process, Owner, _} ->
-            {stop, owner_down};
-        {set_max_bytes, NewMax} ->
-            paused_receive(St#{max_bytes => NewMax}, Cfg);
-        {mqtt_ack, Gen, PacketId} ->
-            case handle_ack(St, Gen, PacketId) of
-                {ok, St2} ->
-                    paused_receive(St2, Cfg);
-                {error, Reason} ->
-                    {disconnected, vectum_transport_ffi:format_reason(Reason)}
-            end;
-        _Other ->
-            paused_receive(St, Cfg)
-    after ?KEEPALIVE_TICK_MS ->
-        case vectum_transport_ffi:source_should_resume(Owner) of
-            true ->
-                resume_from_pause(St, Cfg);
-            false ->
-                paused_keepalive(St, Cfg)
-        end
+            after paused_timeout(St, Now) ->
+                case vectum_transport_ffi:source_should_resume(Owner) of
+                    true ->
+                        resume_from_pause(St, Cfg);
+                    false ->
+                        paused_keepalive(St, Cfg)
+                end
+            end
     end.
 
 active_data(St, Cfg, Data) ->
@@ -514,6 +564,51 @@ handle_ack(St, Gen, PacketId) ->
             end;
         false ->
             {ok, St}
+    end.
+
+keepalive_due(St, Now) ->
+    KeepAlive = maps:get(keepalive_ms, St),
+    case KeepAlive > 0 of
+        false ->
+            false;
+        true ->
+            case maps:get(awaiting_ping, St) of
+                true ->
+                    (Now - maps:get(ping_sent_at, St)) >= max(1000, KeepAlive);
+                false ->
+                    (Now - maps:get(last_sent, St)) >= KeepAlive
+            end
+    end.
+
+%% Absolute time until the next keepalive PINGREQ or outstanding PONG
+%% timeout; unlike a fixed relative `after 200`, continuous inbound traffic
+%% cannot postpone the deadline.
+keepalive_timeout(St, Now) ->
+    KeepAlive = maps:get(keepalive_ms, St),
+    case KeepAlive > 0 of
+        false ->
+            ?KEEPALIVE_TICK_MS;
+        true ->
+            Deadline = case maps:get(awaiting_ping, St) of
+                true -> maps:get(ping_sent_at, St) + max(1000, KeepAlive);
+                false -> maps:get(last_sent, St) + KeepAlive
+            end,
+            max(Deadline - Now, 0)
+    end.
+
+paused_ping_due(St, Now) ->
+    KeepAlive = maps:get(keepalive_ms, St),
+    KeepAlive > 0
+        andalso (Now - maps:get(last_sent, St)) >= KeepAlive.
+
+paused_timeout(St, Now) ->
+    KeepAlive = maps:get(keepalive_ms, St),
+    case KeepAlive > 0 of
+        false ->
+            ?KEEPALIVE_TICK_MS;
+        true ->
+            min(?KEEPALIVE_TICK_MS,
+                max(maps:get(last_sent, St) + KeepAlive - Now, 0))
     end.
 
 keepalive(St, Cfg) ->
@@ -845,7 +940,9 @@ publish(Broker, Username, Password, ClientId, Topic, Payload, Qos, Retain,
     when is_binary(Broker), is_binary(Username), is_binary(Password),
          is_binary(ClientId), is_binary(Topic), is_binary(Payload),
          is_integer(Qos), is_boolean(Retain), is_integer(Keepalive),
-         is_integer(TimeoutMs) ->
+         is_integer(TimeoutMs), byte_size(Username) =< 65535,
+         byte_size(Password) =< 65535, byte_size(ClientId) =< 65535,
+         byte_size(Topic) =< 65535 ->
     case Qos of
         0 -> publish_run(Broker, Username, Password, ClientId, Topic, Payload,
                          Qos, Retain, Keepalive, TimeoutMs);
@@ -1089,7 +1186,7 @@ make_packet(Type, Flags, Body) ->
         Body
     ]).
 
-encode_utf8(Bin) when is_binary(Bin) ->
+encode_utf8(Bin) when is_binary(Bin), byte_size(Bin) =< 65535 ->
     <<(byte_size(Bin)):16/big, Bin/binary>>.
 
 parse_utf8(<<Len:16/big, Rest/binary>>) when byte_size(Rest) >= Len ->
@@ -1146,7 +1243,9 @@ ensure_client_id(Prefix, <<>>) ->
 session_start(Broker, Username, Password, ClientId, Keepalive, Owner)
     when is_binary(Broker), is_binary(Username), is_binary(Password),
          is_binary(ClientId), is_integer(Keepalive), is_pid(Owner),
-         Keepalive >= 1, Keepalive =< 65535 ->
+         Keepalive >= 1, Keepalive =< 65535,
+         byte_size(Username) =< 65535, byte_size(Password) =< 65535,
+         byte_size(ClientId) =< 65535 ->
     case vectum_transport_ffi:parse_broker(
              Broker,
              [{<<"mqtt">>, tcp, 1883}, {<<"mqtts">>, ssl, 8883}],
@@ -1216,7 +1315,8 @@ session_pending(_) ->
 
 session_publish(Pid, Topic, Payload, Qos, Retain, TimeoutMs)
     when is_pid(Pid), is_binary(Topic), is_binary(Payload),
-         is_integer(Qos), is_boolean(Retain), is_integer(TimeoutMs) ->
+         is_integer(Qos), is_boolean(Retain), is_integer(TimeoutMs),
+         byte_size(Topic) =< 65535 ->
     case Qos of
         0 ->
             session_publish_call(
@@ -1669,10 +1769,11 @@ send_mqtt_publish_now(St, Ref) ->
 
 send_mqtt_qos1(St, Ref, Req, Now) ->
     {PacketId, St1} = alloc_packet_id(St),
+    Deadline = maps:get(deadline, Req),
     Frame = encode_publish(
         maps:get(topic, Req), maps:get(payload, Req),
         1, maps:get(retain, Req), PacketId, false),
-    case vectum_transport_ffi:sock_send_state(St1, Frame) of
+    case vectum_transport_ffi:sock_send_state_deadline(St1, Frame, Deadline) of
         ok ->
             Pending2 = maps:put(
                 Ref, Req#{sent => true, packet_id => PacketId},
@@ -1683,18 +1784,21 @@ send_mqtt_qos1(St, Ref, Req, Now) ->
                 qos1 => Qos1b,
                 last_outgoing_at => Now
             };
+        {error, timeout} ->
+            handle_publish_send_timeout(St1, Ref);
         {error, Reason} ->
-            handle_disconnect(St1, sock_reason_bin(Reason))
+            handle_disconnect_abortive(St1, sock_reason_bin(Reason))
     end.
 
 send_mqtt_qos0(St, Ref, Req, Now) ->
+    Deadline = maps:get(deadline, Req),
     Frame = encode_publish(
         maps:get(topic, Req), maps:get(payload, Req),
         0, maps:get(retain, Req), 0, false),
-    case vectum_transport_ffi:sock_send_state(St, Frame) of
+    case vectum_transport_ffi:sock_send_state_deadline(St, Frame, Deadline) of
         ok ->
-            case vectum_transport_ffi:sock_send_state(
-                     St, <<16#C0, 0>>) of
+            case vectum_transport_ffi:sock_send_state_deadline(
+                     St, <<16#C0, 0>>, Deadline) of
                 ok ->
                     Pending2 = maps:put(
                         Ref, Req#{sent => true},
@@ -1706,11 +1810,16 @@ send_mqtt_qos0(St, Ref, Req, Now) ->
                         ping_barriers => Barriers2,
                         last_outgoing_at => Now
                     };
+                {error, timeout} ->
+                    handle_publish_send_timeout(St, Ref);
                 {error, Reason} ->
-                    handle_disconnect(St, sock_reason_bin(Reason))
+                    handle_disconnect_abortive(
+                        St, sock_reason_bin(Reason))
             end;
+        {error, timeout} ->
+            handle_publish_send_timeout(St, Ref);
         {error, Reason} ->
-            handle_disconnect(St, sock_reason_bin(Reason))
+            handle_disconnect_abortive(St, sock_reason_bin(Reason))
     end.
 
 flush_sendq(St) ->
@@ -1921,6 +2030,35 @@ handle_disconnect(St, ReasonBin) ->
     St2 = fail_all_pending(St1, {error, {retryable, ReasonBin}}),
     enter_backoff(St2).
 
+%% A send timeout may have partially framed a PUBLISH/PINGREQ or left the
+%% kernel auto-closing the socket (send_timeout_close), so never reuse the
+%% stream: fail the timed-out publish with Timeout, abortively close, and let
+%% remaining pending requests retry after reconnect.
+handle_publish_send_timeout(St, Ref) ->
+    St1 = finish_pending(St, Ref, {error, timeout}),
+    St2 = close_and_clear_abortive(St1),
+    St3 = fail_all_pending(St2, {error, {retryable,
+        <<"connect: timeout">>}}),
+    enter_backoff(St3).
+
+handle_disconnect_abortive(St, ReasonBin) ->
+    St1 = close_and_clear_abortive(St),
+    St2 = fail_all_pending(St1, {error, {retryable, ReasonBin}}),
+    enter_backoff(St2).
+
+close_and_clear_abortive(St) ->
+    close_session_socket_abortive(St),
+    St#{sock => undefined, transport => undefined, buf => <<>>}.
+
+close_session_socket_abortive(St) ->
+    case maps:get(sock, St) of
+        undefined ->
+            ok;
+        Sock ->
+            vectum_transport_ffi:close_sock_abortive(
+                maps:get(transport, St), Sock)
+    end.
+
 enter_backoff(St) ->
     Delay = maps:get(backoff_ms, St),
     Next = now_ms() + Delay,
@@ -2043,6 +2181,7 @@ min_timeout(List, Default) ->
     min(Default, lists:min(List)).
 
 clamp_timeout(T) when T < 0 -> 0;
+clamp_timeout(T) when T > 4294967295 -> 4294967295;
 clamp_timeout(T) -> T.
 
 sock_reason_bin(Reason) ->

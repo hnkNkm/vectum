@@ -140,6 +140,19 @@ response(<<"mixed_case">>, _) ->
       "Content-Length: 0\r\n"
       "Connection: close\r\n"
       "\r\n">>;
+response(<<"invalid_header_name">>, _) ->
+    <<"HTTP/1.1 429 Too Many Requests\r\n"
+      "X-", 255, ": bad\r\n"
+      "Content-Length: 0\r\n"
+      "Connection: close\r\n"
+      "\r\n">>;
+response(<<"invalid_header_before_ra">>, _) ->
+    <<"HTTP/1.1 429 Too Many Requests\r\n"
+      "X-", 255, ": bad\r\n"
+      "Retry-After: 2\r\n"
+      "Content-Length: 0\r\n"
+      "Connection: close\r\n"
+      "\r\n">>;
 response(<<"rfc850_past">>, _) ->
     %% obsolete RFC 850 形式 (2 桁年)。RFC 9110 では 50 年超の未来は
     %% 直近の過去年 (1994) として解釈する。

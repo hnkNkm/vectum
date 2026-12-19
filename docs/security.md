@@ -49,15 +49,15 @@ Destination のサーバ証明書は**システム CA ストアに対して検�
 (autoretry = infinity) では 503 + `Retry-After` をタイムアウト内に 1 回透過再送し、
 vectum のリトライ勘定・backoff から隠れるため。503 はそのまま返り、次の試行タイミングは
 vectum のポリシー層が決める: 有効な `Retry-After` があればその指定時刻 (上限 24h)、
-無ければ exponential backoff(#37)。
+無ければ exponential backoff(#37)。`Retry-After` のヘッダ名照合は ASCII の大小文字非区別で行い、不正 UTF-8 や不正名の HTTP レスポンスヘッダは無視して走査を継続する(httpc プロセスを落とさない)。
 
 Ingress の TLS 終端は reverse proxy に委譲する。プロセス自体は HTTP で待つ。
 
 NATS `tls://` 接続は FFI (`vectum_nats_ffi`) で `ssl:connect` を使い、`verify_peer` +
 システム CA (`public_key:cacerts_get()`) + ホスト名検証 (HTTPS と同様の match_fun) を
-設定する(IP アドレス指定時は SNI/hostname check を省略)。自己署名 / 未知 CA は接続失敗
+設定する(IP アドレス指定時は SNI/hostname check を省略。IPv6 literal host は `inet6` を指定して接続する)。自己署名 / 未知 CA は接続失敗
 になる。MQTT `mqtts://` 接続も FFI (`vectum_mqtt_ffi`) で同じ `ssl:connect` の検証設定を
-使う(IP アドレス指定時は SNI/hostname check を省略)。
+使う(IP アドレス指定時は SNI/hostname check を省略。IPv6 literal host は `inet6` を指定して接続する)。
 
 NATS `tls://` / MQTT `mqtts://` の TLS 検証は自動テストでカバーしている。テストは
 TLS 終端プロキシ (`test/tls_proxy_ffi.erl`) 経由で既存の fake NATS / MQTT broker を再利用し、
@@ -69,10 +69,7 @@ secret がログ・エラーに漏れないこと)、テスト用 CA を `public
 `verify_peer` + `public_key:cacerts_get()` のままで、自己署名証明書は信頼しない)。
 
 NATS / MQTT の TCP / TLS 接続は `{send_timeout, ...}` と `{send_timeout_close, true}` を設定し、
-宛先 publish は呼び出し元の `timeout_ms` の残り予算で各送信を都度制限する(#103)。送信タイムアウトは
-既存の型付きエラー(`Timeout` / `Retryable`)へ分類される。エラー終了時は送信タイムアウト/エラー経路に
-限り、`linger {true, 0}` + 短い `send_timeout` で abortive close して未送信バッファ待ちによる
-close ハングを避ける(成功時の close は従来どおり graceful)。Source 接続の既定送信タイムアウトは 5000ms。
+宛先 publish / 永続 session の publish・PING/PUBLISH 送信は呼び出し元の `timeout_ms` の残り予算で各送信を都度制限する(#103)。固定 5000ms ではなく per-request の残り deadline を使うため、遅い session の 1 publish が他 request を head-of-line block し続けない。送信タイムアウトは既存の型付きエラー(`Timeout` / `Retryable`)へ分類され、該当 publish は `Timeout`、残りの pending は `connect: timeout` の retryable として abortive close 後に backoff 再接続する。送信成功時は通常の 5000ms `send_timeout` へ戻す(Source 接続の既定送信タイムアウトは 5000ms)。エラー終了時は送信タイムアウト/エラー経路に限り、`linger {true, 0}` + 短い `send_timeout` で abortive close して未送信バッファ待ちによる close ハングを避ける(成功時の close は従来どおり graceful)。
 
 NATS / MQTT Destination は production では接続 identity ごとの永続 session で配送する(#107)。
 identity key は `protocol + broker URL + credentials`(+ MQTT の client_id 指定有無/値と keepalive)を
@@ -108,19 +105,20 @@ publish permission `-ERR` は最古の未確認 publish だけを permanent 失�
 active のまま他 subject の publish を継続できる。active 接続中の接続レベル認証エラーなど
 その他の active `-ERR` は session を poison せず retryable として切断・backoff 再接続し、
 資格情報が依然拒否なら次の handshake で `failed_permanent` になる。server close 後は通常の
-backoff 再接続。server `max_payload` 超過は従来どおり permanent。
+backoff 再接続。server `max_payload` 超過は従来どおり permanent。server `-ERR` の不正 UTF-8 は不正バイトを `?` に置換して分類しパーサを落とさない。sanitizer は valid run を segment としてコピーし連続不正バイトをまとめて `?` を生成する線形時間・入力サイズ比例メモリで、1 MiB の `-ERR` line でも安全に処理する。session の receive timeout は OTP 最大 4,294,967,295ms に clamp する。
 
 ## MQTT 認証情報 (#33)
 
 MQTT Adapter の認証は `username` + `password` / `password_env` のみをサポートする。
 認証を設定する場合は username と password の両方が必須で(どちらも未設定なら認証なし)、
-inline と env 参照の併設、空値・空白のみ、`*_env` が指す変数の欠落は設定エラー。broker URL に `user:pass@` を埋め込む設定は拒否する(エラー
+inline と env 参照の併設、空値・空白のみ、`*_env` が指す変数の欠落は設定エラー。username / password はそれぞれ 65535 UTF-8 bytes 以下で、超過は秘密値を文言に含めない設定/FFI エラーになる。broker URL に `user:pass@` を埋め込む設定は拒否する(エラー
 文言に値を含めない)。秘密値は構造化ログ・エラー・metrics・`last_error` に出力せず、
 MQTT `CONNECT` の username/password にのみ載せる。Source 側で HTTP の HMAC / Bearer は
 使えない(設定エラー)。MQTT Destination にも HMAC / Bearer は付与しない。
 
 MQTT Source の受信 payload 上限は `[server].max_body_bytes`。接続プロセスは上限を超える
 PUBLISH フレームの payload をバッファせず読み捨てて拒否し(`413`)、接続は維持する。
+MQTT の topic / client_id も UTF-8 で 65535 bytes 以下に制限し、超過は設定検証・FFI で拒否する。MQTT Source handshake の pre-SUBACK 有効 PUBLISH 保持は per-frame 64 KiB に加え aggregate 64 KiB(PUBLISH body 合計)・最大 1024 frame に制限し、aggregate 超過は `protocol: pre-SUBACK buffer too large` で切断・再接続、受理 frame は 1 回の iolist 結合で順序 replay する。
 QoS 1 の PUBACK は永続化成功または恒久的な拒否の確定後にのみ返し、shutdown / storage
 障害 / panic 時は返さない。batch 永続化では正規化拒否は即時 ACK、commit 成功項目は
 commit 後に ACK、制約隔離された一部失敗は成功項目のみ ACK、外側障害・panic・shutdown は

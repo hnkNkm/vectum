@@ -1,9 +1,11 @@
 import gleam/dict.{type Dict}
 import gleam/dynamic
 import gleam/dynamic/decode
+import gleam/float
 import gleam/int
 import gleam/json
 import gleam/list
+import gleam/order
 import gleam/result
 import gleam/string
 
@@ -125,8 +127,8 @@ pub fn equal(left: EventValue, right: EventValue) -> Bool {
     String(a), String(b) -> a == b
     Int(a), Int(b) -> a == b
     Float(a), Float(b) -> a == b
-    Int(a), Float(b) -> int.to_float(a) == b
-    Float(a), Int(b) -> a == int.to_float(b)
+    Int(a), Float(b) -> compare_int_float(a, b) == order.Eq
+    Float(a), Int(b) -> compare_int_float(b, a) == order.Eq
     Array(a), Array(b) ->
       list.length(a) == list.length(b)
       && list.all(list.zip(a, b), fn(pair) { equal(pair.0, pair.1) })
@@ -139,5 +141,70 @@ pub fn equal(left: EventValue, right: EventValue) -> Bool {
         }
       })
     _, _ -> False
+  }
+}
+
+/// Numeric EventValue の exact な順序比較。Int 同士は整数比較、Float 同士は
+/// 通常の Float 比較、Int/Float 混在は int→float 変換せず正確に比較する。
+/// 数値以外の値(とくに String)は数値として解釈せず Error を返す。
+pub fn compare_numbers(
+  left: EventValue,
+  right: EventValue,
+) -> Result(order.Order, Nil) {
+  case left, right {
+    Int(a), Int(b) -> Ok(compare_int(a, b))
+    Float(a), Float(b) -> Ok(compare_float(a, b))
+    Int(a), Float(b) -> Ok(compare_int_float(a, b))
+    Float(a), Int(b) -> Ok(negate_order(compare_int_float(b, a)))
+    _, _ -> Error(Nil)
+  }
+}
+
+fn compare_int(a: Int, b: Int) -> order.Order {
+  case a < b {
+    True -> order.Lt
+    False ->
+      case a > b {
+        True -> order.Gt
+        False -> order.Eq
+      }
+  }
+}
+
+fn compare_float(a: Float, b: Float) -> order.Order {
+  case a == b {
+    True -> order.Eq
+    False ->
+      case a <. b {
+        True -> order.Lt
+        False -> order.Gt
+      }
+  }
+}
+
+/// Int `n` と Float `f` の exact 比較。`f` の整数部を `truncate` で正確な
+/// 整数として取り出し、整数部が同じなら小数部の符号で順序を決める。
+/// 負の小数(`-2.5` の truncate は `-2`)でも `f < 0` なら `n > f` になる。
+fn compare_int_float(n: Int, f: Float) -> order.Order {
+  let truncated = float.truncate(f)
+  case compare_int(n, truncated) {
+    order.Eq ->
+      case f == int.to_float(truncated) {
+        True -> order.Eq
+        False ->
+          case f >. 0.0 {
+            True -> order.Lt
+            False -> order.Gt
+          }
+      }
+    other -> other
+  }
+}
+
+fn negate_order(ordering: order.Order) -> order.Order {
+  case ordering {
+    order.Lt -> order.Gt
+    order.Eq -> order.Eq
+    order.Gt -> order.Lt
   }
 }

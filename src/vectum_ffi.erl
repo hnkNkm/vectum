@@ -188,9 +188,10 @@ unregister_prune_worker() ->
     _ = catch unregister(vectum_prune_worker),
     nil.
 
-%% 既定の erl_signal_handler(init:stop するだけ)を外し、
+%% 既定の erl_signal_handler を外し、
 %% SIGTERM / SIGINT は graceful shutdown シーケンスへ、SIGHUP は設定 reload へ
-%% 委譲するハンドラに差し替える。
+%% 委譲するハンドラに差し替える。SIGQUIT(halt) / SIGUSR1(crash dump 付き halt)の
+%% 標準挙動は vectum_signal_handler 側で erl_signal_handler と同等に実装する。
 %% sigint は handle にできない環境があるため失敗を無視する。
 install_signal_handlers(ShutdownFun, ReloadFun) ->
     _ = gen_event:delete_handler(erl_signal_server, erl_signal_handler, []),

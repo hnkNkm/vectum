@@ -7,6 +7,8 @@
     start_no_read/0,
     start_no_puback/0,
     start_connack_code/1,
+    start_publish_before_suback/3,
+    start_publish_before_suback_frames/1,
     stop/1,
     publish_qos/5,
     publish_fragmented/6,
@@ -15,6 +17,7 @@
     drop_connections/1,
     connections/1,
     active_connections/1,
+    handshakes/1,
     connects/1,
     subscribes/1,
     published/1,
@@ -60,6 +63,31 @@ start_no_puback() ->
 start_connack_code(Code) when is_integer(Code), Code >= 0, Code =< 255 ->
     start_with(0, {connack_code, Code}).
 
+start_publish_before_suback(Topic, Payload, Qos)
+  when is_binary(Topic), is_binary(Payload), is_integer(Qos) ->
+    start_publish_before_suback_frames([{Topic, Payload, Qos}]).
+
+start_publish_before_suback_frames(Frames) when is_list(Frames) ->
+    start_with(0, {pre_suback_publishes, Frames}).
+
+pre_suback_frames(Frames) ->
+    {_, Reversed} = lists:foldl(
+        fun({Topic, Payload, Qos}, {Id, Acc}) ->
+            PacketId = case Qos > 0 of
+                true -> Id;
+                false -> 0
+            end,
+            Frame = encode_publish(Topic, Payload, Qos, false, PacketId),
+            {next_pre_suback_id(Id), [Frame | Acc]}
+        end,
+        {1, []},
+        Frames
+    ),
+    lists:reverse(Reversed).
+
+next_pre_suback_id(65535) -> 1;
+next_pre_suback_id(Id) -> Id + 1.
+
 start_with(ListenPort, Mode) ->
     ensure_table(),
     Self = self(),
@@ -103,6 +131,9 @@ connections(Port) ->
 
 active_connections(Port) ->
     call(Port, active_connections).
+
+handshakes(Port) ->
+    call(Port, handshakes).
 
 connects(Port) ->
     call(Port, connects).
@@ -171,6 +202,7 @@ server_init(Starter, ListenPort, Mode) ->
         acceptor => Acceptor,
         conns => #{},
         accepted => 0,
+        handshakes => 0,
         connects => [],
         subscribes => [],
         published => [],
@@ -208,6 +240,10 @@ server_loop(State) ->
             server_loop(State#{
                 conns => Conns,
                 accepted => maps:get(accepted, State) + 1
+            });
+        {handshake_done, _ConnPid} ->
+            server_loop(State#{
+                handshakes => maps:get(handshakes, State) + 1
             });
         {connect, _ConnPid, Info} ->
             server_loop(State#{
@@ -252,6 +288,8 @@ handle_call(connections, State) ->
     {maps:get(accepted, State), State};
 handle_call(active_connections, State) ->
     {maps:size(maps:get(conns, State)), State};
+handle_call(handshakes, State) ->
+    {maps:get(handshakes, State), State};
 handle_call(connects, State) ->
     {lists:reverse(maps:get(connects, State)), State};
 handle_call(subscribes, State) ->
@@ -320,6 +358,7 @@ conn_no_read_connect(Sock, Main, Buf) ->
                             handle_connect(
                                 Body, First band 15, Sock, Main, normal, #{}
                             ),
+                            Main ! {handshake_done, self()},
                             conn_no_read_stall(Sock, Main);
                         _ ->
                             _ = inet:setopts(Sock, [{active, once}]),
@@ -466,6 +505,8 @@ handle_client_packet(First, Body, St) ->
             Main ! {pingreq, self()},
             case Mode of
                 normal -> _ = gen_tcp:send(Sock, <<16#D0, 0>>);
+                {pre_suback_publish, _, _, _} ->
+                    _ = gen_tcp:send(Sock, <<16#D0, 0>>);
                 _ -> ok
             end,
             St;
@@ -518,6 +559,12 @@ handle_connect(Body, _Flags, Sock, Main, Mode, St) ->
                                         Sock,
                                         <<16#20, 2, 0, ConnackCode:8>>
                                     );
+                                {pre_suback_publishes, PreFrames} ->
+                                    _ = gen_tcp:send(Sock, <<16#20, 2, 0, 0>>),
+                                    _ = gen_tcp:send(
+                                        Sock,
+                                        pre_suback_frames(PreFrames)
+                                    );
                                 silent ->
                                     ok
                             end;
@@ -544,6 +591,9 @@ handle_subscribe(Body, _Flags, Sock, Main, Mode, St) ->
                             _ = gen_tcp:send(Sock, <<16#90, 3, PacketId:16/big,
                                                     ReqQos:8>>);
                         no_puback ->
+                            _ = gen_tcp:send(Sock, <<16#90, 3, PacketId:16/big,
+                                                    ReqQos:8>>);
+                        {pre_suback_publishes, _} ->
                             _ = gen_tcp:send(Sock, <<16#90, 3, PacketId:16/big,
                                                     ReqQos:8>>);
                         _ ->
