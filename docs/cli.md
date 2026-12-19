@@ -22,7 +22,7 @@ vectum prune [--dry-run] [--json] [--progress] --config router.toml
 | コマンド | 説明 |
 | --- | --- |
 | `run` | HTTP Ingress、dispatcher、NATS / MQTT Source Adapter(設定時)を起動する |
-| `validate` | 設定を検証して終了する(NATS / MQTT の broker / subject / topic / credentials env も検証) |
+| `validate` | 設定を検証して終了する(filter path、明示的空 port、Unicode whitespace、MQTT 65535 bytes 長、timeout 上限を含む全設定と NATS / MQTT の broker / subject / topic / credentials env も検証) |
 | `status` | storage path・Delivery の status 別件数・未完了合計・最古の pending/retry を表示する(読み取り専用) |
 | `events list` | Event を受信の新しい順に一覧する(読み取り専用) |
 | `events show` | 指定 Event と、それに紐づく Delivery 一覧を表示する(読み取り専用) |
@@ -45,7 +45,7 @@ vectum prune [--dry-run] [--json] [--progress] --config router.toml
 
 ## MQTT Adapter と CLI (#33)
 
-- `validate` / `run` は `type = "mqtt"` の source / destination スキーマ、topic / qos / broker / keepalive / client_id、`password_env` の環境変数解決まで検証する。`examples/mqtt.toml` は秘密情報なしで validate できる
+- `validate` / `run` は `type = "mqtt"` の source / destination スキーマ、topic / qos / broker / keepalive / client_id、UTF-8 65535 bytes 長、timeout 上限、`password_env` の環境変数解決まで検証する。`examples/mqtt.toml` は秘密情報なしで validate できる
 - `run` は設定済み MQTT source を MqttManager 配下で起動する。SIGHUP reload で source を追加・削除・変更すると、CLI から見える挙動は `config_reloaded` / `mqtt_worker_*` / `mqtt_connected` ログで確認できる
 - `status` / `events` / `deliveries` / `dead` / `prune` / `events replay` は MQTT source / destination 名をそのまま扱う。`events replay` は MQTT source / destination を含む設定でも動作し、新しい pending Delivery を dispatcher が HTTP / NATS / MQTT Destination へ配送する
 - MQTT 接続の管理用 CLI サブコマンドは追加していない(状態は構造化ログと `/metrics` で観測)
@@ -304,6 +304,10 @@ $ vectum prune --json --progress --config router.toml
 
 - `--status` / `--destination` / `--source` / `--type` / `--limit` は
   list 系コマンド専用。許可されていないコマンドに付けるとエラーになる。
+- `help` / `-h` / `--help` もフラグ検証を行い、list / `prune` 専用フラグ
+  (`--status` / `--destination` / `--source` / `--type` / `--limit` / `--json` /
+  `--progress` / `--dry-run`)や未知の位置引数は Usage エラー (exit 2) になる。
+  グローバルな `--config` / `--config=...` はヘルプでも受理する。
 - `events replay` は書き込みコマンドで、`--dry-run` は受け付けない。
 - `--dry-run` / `--json` / `--progress` は `prune` 専用。他のコマンドに付けると
   Usage エラー (exit 2) になる。

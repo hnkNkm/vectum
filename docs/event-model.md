@@ -45,7 +45,9 @@ v0.1 の Payload は JSON Object または JSON Array を想定する。内部�
 - `Array`
 - `Object`
 
-フィルタは object の dotted path を辿る。配列要素への添字アクセスは v0.1 対象外。
+フィルタは object の dotted path を辿る。配列要素への添字アクセスは v0.1 対象外。Filter path(legacy filters / grouped condition leaf)は非空の dotted path で、`metadata.` プレフィックス時も remainder が同じ規則を満たす必要がある。
+
+数値の等価・順序比較は `Int` / `Float` を正確に扱う。`Int` と `Float` の混在比較では `Int` を `Float` へ変換せず整数部と小数部で比較するため、2^53 を超える整数でも精度を失わない(例: `Int 9007199254740993` と `Float 9007199254740992.0` は等しくない)。配列の `contains` は同じ exact な等価比較を使い、JSON 由来の `Float` は有限値(NaN / Infinity を除く)を前提とする。`gt` / `gte` / `lt` / `lte` は両辺が `Int` / `Float` の場合のみ比較し、Data の `String` 値や文字列のフィルタ値を数値へは変換しない(`eq` / `neq` の型をまたぐ挙動も不変)。Metadata の文字列値はフィルタ `value` が数値のときだけ Metadata 比較層で数値化される(詳細は [routing.md](./routing.md))。
 
 ## Event Transformation (#35)
 

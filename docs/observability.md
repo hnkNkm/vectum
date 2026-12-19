@@ -40,8 +40,7 @@
   超えて停止した場合、旧予約が残ったまま configure/同期書き出しが上限時間で進み、後から届く
   旧レコードが後続の同期レコードの後になる順序逆転があり得る(`flush` は予約が残る間 False を
   返し、予約解消後の後続 flush で書き出される)
-- `[log]` は hot reload 可能。成功時は publish 後に適用してから `config_reloaded` を記録し、
-  失敗・immutable 拒否時は旧設定を維持する
+- `[log]` は hot reload 可能。成功時は publish 後に旧 `[log]` 設定のまま `config_reloaded` を記録してから新しい `[log]` 設定を適用する(旧レベルが `warn` / `error` だと info の `config_reloaded` は旧フィルタで抑制され得るが、戻り時点で新設定は適用済み)。失敗・immutable 拒否時は旧設定を維持する
 - shutdown は drain 後に `shutdown_complete` を記録し、残り猶予の範囲
   (`min(remaining_ms, 2000)`)で `log.flush` してから halt する
 - CLI の標準出力(コマンド結果)はログ設定の影響を受けない
@@ -74,7 +73,7 @@
 - `destination_session_exited` — session 死亡の検知(`protocol`, `broker`, `key`, `failures`)
 - `destination_session_restarting` — session の capped backoff 再起動待ち(`protocol`, `broker`, `key`, `failures`, `delay_ms`)
 - `destination_session_start_failed` — session 起動失敗(`protocol`, `broker`, `key`, `reason`)。`key` は SHA-256 の不透明ハッシュで credentials を含まない(#107)
-- `config_reloaded` — 設定 hot reload 成功(`config`: 設定パス、`sources` / `destinations` / `routes` / `warnings` 件数)。secret 値は含まない(#40)
+- `config_reloaded` — 設定 hot reload 成功(`config`: 設定パス、`sources` / `destinations` / `routes` / `warnings` 件数)。secret 値は含まない(#40)。publish 後に旧 `[log]` 設定で記録してから新 `[log]` 設定を適用するため、旧レベルが `warn` / `error` ならこの info ログは旧フィルタで抑制され得る(戻り時点で新設定は適用済み)
 - `config_reload_failed` — 設定 hot reload 失敗(`config`: 設定パス、`reason`: `invalid_config` / `immutable_change`、`error`)。旧設定を維持し、secret 値は含まない(#40)。supervised reloader が未登録・死亡中、または生存確認後に ack 前に落ちた場合は 50ms 後に 1 回再試行し、再試行でも ack を得られない場合(および ack 待ち最大 1000ms タイムアウトの場合)は `config` を含まず `reason = "reloader_unavailable"` / `error` で記録する(#102)。失敗要求ごとに `config_reload_failures_total` を +1 する(Metrics actor が無い場合は no-op)#111
 - `nats_worker_started` / `nats_worker_stopped` — NatsManager による source worker の起動(`source`, `broker`)・停止(`source`, `reason`)
 - `nats_worker_exited` / `nats_worker_restarting` — source worker の異常終了検知(`source`)と backoff 再起動(`source`, `failures`, `delay_ms`)
@@ -82,9 +81,9 @@
 - `nats_connected` — NATS 接続 + SUB + PONG に成功(`source`, `broker`)
 - `nats_disconnected` — NATS 接続断・接続失敗(`source`, `broker`, `reason`)
 - `nats_reconnecting` — capped backoff で再接続待ち(`source`, `broker`, `reason`, `backoff_ms`)
-- `nats_error` — NATS 接続プロセスのエラー・処理 panic・`source_start` 失敗等(`source`, `broker`, `reason`)。`source_start` 失敗は型付き `source_error.SourceError` を `source_error.message` で既存文言に戻して記録し(#111)、連続失敗時は 250ms〜5000ms の capped backoff 後に再試行
+- `nats_error` — NATS 接続プロセスのエラー・処理 panic・`source_start` 失敗等(`source`, `broker`, `reason`)。`source_start` 失敗は型付き `source_error.SourceError` を `source_error.message` で既存文言に戻して記録し(#111)、連続失敗時は 250ms〜5000ms の capped backoff 後に再試行。確立済み接続プロセスの異常終了(`connection process exited`)も同じ 250ms〜5000ms の capped backoff で再起動し、10,000ms 以上の生存後は連続失敗を 1 に戻す。server `-ERR` の不正 UTF-8 は `?` に置換して分類する
 - `nats_message_rejected` — NATS 受信メッセージ拒否(`source`, `subject`, `status`, `reason`。oversize は `size` も)。通常の受理前拒否では `event_rejected` も出て `events_rejected_total` は 1 回だけ加算される。永続化失敗時は `persist_failed` とこのログ、storage 利用不可時はこのログのみが出る(後者は `events_rejected_total` を加算しない)
-- `nats_message_dropped` — shutdown 中などで NATS メッセージを受理せず破棄(`source`, `subject`, `reason`)。shutdown 時に未 flush の source batch を破棄した場合も項目ごとに記録する(#109)
+- `nats_message_dropped` — shutdown 中などで NATS メッセージを受理せず破棄(`source`, `subject`, `reason`)。shutdown 時に未 flush の source batch を破棄した場合と shutdown 中の Stop / ManagerDown で pending を破棄した場合に元の受信順で項目ごとに記録する(shutdown 外の hot reload / plain stop は記録しない、#109)
 - `nats_publish_failed` — NATS Destination の publish 失敗(`broker`, `subject`, `error`)。認証情報は含まない。接続確立後の subject-scoped publish permission `-ERR` は最古の未確認 publish のみを permanent 失敗にし、session は active のまま他 subject を継続する。active 接続中の接続レベル認証エラーなどその他の active `-ERR` は retryable として再接続する
 - `mqtt_worker_started` / `mqtt_worker_stopped` — MqttManager による source worker の起動(`source`, `broker`)・停止(`source`, `reason`)
 - `mqtt_worker_exited` / `mqtt_worker_restarting` — source worker の異常終了検知(`source`)と backoff 再起動(`source`, `failures`, `delay_ms`)
@@ -92,12 +91,14 @@
 - `mqtt_connected` — MQTT 接続 + SUBSCRIBE + SUBACK に成功(`source`, `broker`)
 - `mqtt_disconnected` — MQTT 接続断・接続失敗(`source`, `broker`, `reason`)
 - `mqtt_reconnecting` — capped backoff で再接続待ち(`source`, `broker`, `reason`, `backoff_ms`)。backoff は最大 5 秒のため障害中もログは約 5 秒間隔
-- `mqtt_error` — MQTT 接続プロセスのエラー・処理 panic・`source_start` 失敗等(`source`, `broker`, `reason`)。`source_start` 失敗は型付き `source_error.SourceError` を `source_error.message` で既存文言に戻して記録し(#111)、連続失敗時は 250ms〜5000ms の capped backoff 後に再試行
+- `mqtt_error` — MQTT 接続プロセスのエラー・処理 panic・`source_start` 失敗等(`source`, `broker`, `reason`)。`source_start` 失敗は型付き `source_error.SourceError` を `source_error.message` で既存文言に戻して記録し(#111)、連続失敗時は 250ms〜5000ms の capped backoff 後に再試行。確立済み接続プロセスの異常終了も同じ 250ms〜5000ms の capped backoff で再起動し、10,000ms 以上の生存後は連続失敗を 1 に戻す。active/paused keepalive は絶対 deadline で管理する
 - `mqtt_message_rejected` — MQTT 受信メッセージ拒否(`source`, `topic`, `status`, `reason`。oversize は `size` も)。通常の受理前拒否では `event_rejected` も出て `events_rejected_total` は 1 回だけ加算される。永続化失敗時は `persist_failed` とこのログ、storage 利用不可時はこのログのみが出る(後者は `events_rejected_total` を加算せず ack もしない)
-- `mqtt_message_dropped` — shutdown 中などで MQTT メッセージを受理せず破棄(`source`, `topic`, `reason`)。shutdown 時に未 flush の source batch を破棄した場合も項目ごとに記録する(#109)
+- `mqtt_message_dropped` — shutdown 中などで MQTT メッセージを受理せず破棄(`source`, `topic`, `reason`)。shutdown 時に未 flush の source batch を破棄した場合と shutdown 中の Stop / ManagerDown で pending を破棄した場合に元の受信順で項目ごとに記録する(shutdown 外の hot reload / plain stop は記録しない、#109)
 - `mqtt_publish_failed` — MQTT Destination の publish 失敗(`broker`, `topic`, `error`)。認証情報は含まない
 
-設定 reload の失敗回数は上記 `config_reload_failed` ログに加えて `config_reload_failures_total` でも観測できる(#111。Metrics actor が無い環境では no-op)。NATS / MQTT Adapter は専用メトリクスを追加せず、`events_received_total` / `events_rejected_total` / 配送系カウンタを HTTP と同様に更新する。NATS / MQTT の credentials の値はどのログにも出力しない。
+round-2 の transport / source 修正(session 送信 deadline、MQTT pre-SUBACK buffering、絶対 keepalive、不正 UTF-8 `-ERR` の `?` 置換、不正名 HTTP ヘッダの無視、IPv6 literal、source socket exit backoff、Metrics actor 不在時の計測省略)は新しいログメッセージ名を追加せず、既存のログ契機・フィールドを維持する。
+
+設定 reload の失敗回数は上記 `config_reload_failed` ログに加えて `config_reload_failures_total` でも観測できる(#111。Metrics actor が無い環境では no-op)。NATS / MQTT Adapter は専用メトリクスを追加せず、`events_received_total` / `events_rejected_total` / 配送系カウンタを HTTP と同様に更新する。NATS / MQTT の credentials の値はどのログにも出力しない。NATS / MQTT Source の永続化は Store のみ必須で、Metrics actor が不在・再起動中でも metrics 計測だけ省略して永続化と QoS 1 ACK を継続する(拒否ログは維持、Store 障害時は従来どおり storage unavailable / no-ACK)。
 
 ## メトリクス
 
@@ -128,7 +129,7 @@
 - `retention_prune_failures_total` は `PruneInterrupted`(shutdown によるバッチ境界中断)や `PruneSkipped` では増えない。`PruneSkipped` は既存 worker が生きているため gauge も変更しない。
 - 任意項目の `active_background_tasks` gauge は追加していない(shutdown drain 用の `active_tasks` は内部カウンタとログのみ)。
 - 仕様ドラフトの候補名は `delivery_latency_seconds` ヒストグラムと `events_accepted_total` だった。`delivery_latency_seconds` ヒストグラムを実装し(#42)、ミリ秒の sum/count は後方互換のため残している。
-- #106–#110 の prune バッチ化・宛先別 reaper・永続 destination session・Event Envelope snapshot・accept/source batching・`[log]` 設定/非同期ログでは専用の新規メトリクスを追加しておらず、#111 で上記の背景失敗カウンタと prune in-flight gauge を追加した。監査修正(HTTP framing、設定検証、prune dry-run の読み取り専用化、TSV エスケープ、reload ack、Storage RPC 期限、claim 期限、prune メトリクス保持、NATS/MQTT/log/TLS 修正)とフォローアップ修正でも新規メトリクス名は追加していない。
+- #106–#110 の prune バッチ化・宛先別 reaper・永続 destination session・Event Envelope snapshot・accept/source batching・`[log]` 設定/非同期ログでは専用の新規メトリクスを追加しておらず、#111 で上記の背景失敗カウンタと prune in-flight gauge を追加した。監査修正(HTTP framing、設定検証、prune dry-run の読み取り専用化、TSV エスケープ、reload ack、Storage RPC 期限、claim 期限、prune メトリクス保持、NATS/MQTT/log/TLS 修正)とフォローアップ修正でも新規メトリクス名は追加していない。round-2 修正(session send deadline、MQTT pre-SUBACK / 絶対 keepalive、invalid UTF-8 / Retry-After header、IPv6、source socket-exit backoff、metrics outage optional persistence、health/ready、signals、filter exact / path、config validation、CLI help、reload log order)でも新規メトリクス名は追加していない。
 
 p95 は `histogram_quantile` で出せる:
 
@@ -140,5 +141,6 @@ histogram_quantile(0.95, sum(rate(delivery_latency_seconds_bucket[5m])) by (le))
 
 | パス | 意味 |
 | --- | --- |
-| `GET /health` | プロセス生存 |
-| `GET /ready` | SQLite に到達でき、受付可能。shutdown 中または失敗時は `503` |
+| `GET /health` | プロセス生存のみ(config/store/metrics を解決せず常に 200) |
+| `GET /ready` | shutdown フラグと live Store への ping のみで判定(metrics/config snapshot 不在でも Store 生存なら 200)。shutdown 中・Store 不在/無応答は `503` |
+| `GET /metrics` | store/metrics が必要。失敗・不在時は `503` |

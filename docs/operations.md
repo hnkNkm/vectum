@@ -201,7 +201,7 @@ Consumer が Envelope ID で冪等処理する前提。
   commit する(異常系のみ fsync 回数が増える)。非制約エラーは batch 全体を rollback し、
   外側エラーとして全項目を拒否する(commit 0 件、接続は再利用可能)。
 - Stop / ManagerDown / shutdown では未 flush の pending batch を永続化も ACK もせず
-  破棄する(shutdown 時は項目ごとに `*_message_dropped` を記録)。**MQTT Source は
+  破棄する(shutdown 中の Stop / ManagerDown は元の受信順で `drop_batch` を呼び、項目ごとに `*_message_dropped` を記録する。shutdown 外の hot reload / plain stop は記録しない)。**MQTT Source は
   clean session のため broker 再配信は保証されず**、Stop / ManagerDown / hot reload /
   shutdown / storage 利用不可 / persist 失敗で ACK しなかった QoS 1 PUBLISH や pending
   batch は失われ得る(at-most-once 的な既知の制限。graceful shutdown は最大 2 ms の
@@ -249,8 +249,8 @@ queue_limit = 1024  # 1..65536(既定 1024)
   後から届く旧レコードの順序が逆転し得る既知の残存制約がある。
 - shutdown は drain 後に `shutdown_complete` を記録し、残り猶予の範囲
   (`min(remaining_ms, 2000)`)で非同期ログを flush してから halt する。
-- SIGHUP hot reload で `[log]` を変更できる。成功時は config publish 後に適用してから
-  `config_reloaded` を記録し、失敗・immutable 拒否時は旧設定を維持する。
+- SIGHUP hot reload で `[log]` を変更できる。成功時は config publish 後に旧 `[log]` 設定のまま
+  `config_reloaded` を記録してから新しい `[log]` 設定を適用し、失敗・immutable 拒否時は旧設定を維持する(旧レベルが warn/error なら `config_reloaded` は旧フィルタで抑制され得る)。
 
 ## Storage RPC の期限とキャンセル
 
@@ -282,8 +282,7 @@ docker kill --signal=HUP <container>
   `server.port` / `storage.path`)の変更では旧設定を維持して処理を継続し、
   `config_reload_failed` ログを出す。
 - 成功時は `config_reloaded` ログが出る。どちらも構造化 JSON の stdout ログで
-  確認できる。secret の値はログに出ない。`[log]` 設定は publish 後に適用されてから
-  `config_reloaded` が記録され、失敗時は旧 log 設定を維持する(#110)。
+  確認できる。secret の値はログに出ない。`config_reloaded` は publish 後に旧 `[log]` 設定のまま記録してから新しい `[log]` 設定を適用する(旧レベルが `warn` / `error` だと info の `config_reloaded` は旧フィルタで抑制され得る。戻り時点で新設定は適用済み)。失敗時は旧 log 設定を維持する(#110)。
 - 失敗してもプロセスは旧設定で動き続ける。設定ファイルを修正して再度 SIGHUP を
   送る。immutable 設定を変更する場合だけプロセスを再起動する。
 - reload 中も既存 Event / Delivery は維持される。削除した Destination を参照する
@@ -330,14 +329,16 @@ in-flight の `POST /events` は受付時に数えられ、猶予内なら `call
 
 listen socket の明示 close はせず 503 応答で drain し、`shutdown_complete` とログ flush 後に `halt(0)` で即終了する。SQLite 接続の明示 close はしない。
 
+SIGTERM / SIGINT の graceful shutdown と SIGHUP の reload に加え、OTP 標準の `SIGQUIT`(通常 `halt`、exit status 0、crash dump なし)と `SIGUSR1`(`Received SIGUSR1` を slogan とする crash dump を書いて `halt`、exit status 1)の挙動を維持する。
+
 ### ヘルスチェックの使い分け
 
-| Endpoint | 意味 | shutdown 中 |
+| Endpoint | 意味 | shutdown / 依存障害時 |
 | --- | --- | --- |
-| `GET /health` | liveness。プロセスが生きていることだけを見る | `200` のまま |
-| `GET /ready` | readiness。受付・DB 応答が可能なこと | `503`(受付停止フラグまたは DB 無応答) |
+| `GET /health` | liveness。プロセス生存のみで config/store/metrics を解決しない | 常に `200` |
+| `GET /ready` | readiness。shutdown フラグと live Store への ping のみ(metrics / config snapshot 非依存) | shutdown 中・Store 不在/無応答は `503`、Store 生存なら `200` |
 
-LB や orchestrator は `/ready` を drain・再起動判定に使い、`/health` の失敗だけを異常終了の合図にする。
+`/metrics` と `POST /events` は従来どおり config/store/metrics の生存が必要(準備中・不在は `503`)。LB や orchestrator は `/ready` を drain・再起動判定に使い、`/health` の失敗だけを異常終了の合図にする。
 
 ### 猶予時間とコンテナの stop timeout
 
@@ -355,22 +356,23 @@ LB や orchestrator は `/ready` を drain・再起動判定に使い、`/health
   同じ subject を再購読する。broker が起動する前から vectum を起動しておいても、
   broker 起動後に接続・処理を開始する
 - `source_start` (FFI 接続プロセスの起動) が連続失敗した場合は 250ms〜5000ms の capped
-  backoff で再試行し、成功で失敗状態をリセットする。失敗時は `nats_error` ログを出し、
-  確立済み接続プロセスの終了検知は即時再起動する(#99)。`source_start` の失敗理由は
-  型付き `source_error.SourceError` として扱い、ログの `reason` 文言と backoff は
-  従来どおり(#111)
+  backoff で再試行し、成功で失敗状態をリセットする。確立済み接続プロセスの異常終了も同じ
+  250ms〜5000ms の capped backoff で再起動し、接続プロセスが 10,000ms 以上生存していた場合は
+  連続失敗回数を 1 に戻す。失敗・異常終了時は `nats_error` ログ(`connection process exited` を含む)を出し、
+  `source_start` の失敗理由は型付き `source_error.SourceError` として扱い、ログの `reason` 文言と backoff は
+  従来どおり(#99,#111)
 - 送信側バックプレッシャー(#103): owner worker のメールボックス長が high=128 以上になると
   接続プロセスは `{active, once}` の再設定を止めてソケット読み取りを一時停止する。worker は
   各 Raw イベント処理後(デコード破棄を含む)に resume を送り、キューが low=64 以下になって
   から再開する。一時停止中もソケットバッファ/パーサ状態を保持して FIFO とメッセージ損失
   ゼロを維持し、stop / owner 死亡 / `max_bytes` 変更 / keepalive PING 送信は継続する。
-  broker からの切断通知や PING/PONG 応答の処理は低水位到達まで遅延し得る
+  broker からの切断通知や PING/PONG 応答の処理は低水位到達まで遅延し得る。pause からの resume では待機中 PING の基準時刻を現在時刻へ更新し、遅延して読んだ応答で誤タイムアウトしない
 - ソース接続の TCP/TLS には `send_timeout`(既定 5000ms)+ `send_timeout_close` を設定し、
   送信タイムアウト時は abortive close で接続を畳む(#103)
 - 受信メッセージは source worker が最大 32 件 / 4 MiB / 2 ms にまとめて 1 トランザクションで
   永続化する(#109)。Stop / ManagerDown / shutdown 時は未 flush の pending を永続化せず
-  破棄し、shutdown 時は `nats_message_dropped` を記録する。NATS には ACK/再配信がないため、
-  停止時に最大 2 ms 分の pending が失われ得る
+  破棄し、shutdown 中の Stop / ManagerDown(および shutdown drop)は元の受信順で項目ごとに `nats_message_dropped` を記録する(shutdown 外の reload / plain stop は記録しない)。NATS には ACK/再配信がないため、
+  停止時に最大 2 ms 分の pending が失われ得る。Metrics actor 不在時も Store が生きていれば永続化は継続し、metrics 計測のみ省略する(拒否ログは維持)
 - プロトコルの control line は 1 MiB(`MAX_LINE_BYTES`、CRLF を除く)以下。CRLF が
   バッファ済みでも分割到着でも同じ上限を適用し、ちょうど MAX の行は `\r`/`\n` が別到着して
   `\r` が MAX+1 byte 目で待機していても受理する。超過行は `protocol: control line too long` で
@@ -380,8 +382,8 @@ LB や orchestrator は `/ready` を drain・再起動判定に使い、`/health
   NatsManager が worker を再起動し、`/health`・`/ready`・`/metrics` と HTTP POST は
   通常どおり応答する。NATS 接続状態は `/ready` には含めない(readiness は受付・DB のみ)
 - NATS destination は接続 identity(`broker` / credentials のハッシュ key)ごとの永続
-  session で配送する(#107)。最大 256 pending を多重化し、500ms〜5000ms の capped
-  backoff で再接続する。handshake の認証失敗は `failed_permanent`、server `max_payload`
+  session で配送する(#107)。broker URL の IPv6 literal host は `inet6` で接続する。最大 256 pending を多重化し、publish/PING 送信は per-request deadline の残り予算を socket `send_timeout` に都度使い、送信 timeout は該当 publish を `Timeout`、abortive close 後の残り pending を `connect: timeout` retryable にして backoff 再接続する(成功時は通常 5000ms に戻す)。500ms〜5000ms の capped
+  backoff で再接続する。server `-ERR` の不正 UTF-8 は `?` に置換して分類する。handshake の認証失敗は `failed_permanent`、server `max_payload`
   超過は該当 publish を permanent 失敗にする。接続確立後の subject-scoped publish
   permission `-ERR` は最古の未確認 publish だけを permanent 失敗にし、session は active の
   まま他 subject の publish を継続できる。active 接続中の接続レベル認証エラーなどその他の active `-ERR` は
@@ -425,14 +427,17 @@ LB や orchestrator は `/ready` を drain・再起動判定に使い、`/health
 - 認証は `username` + `password` / `password_env` を環境変数から渡す。broker URL に
   credentials を埋め込む設定は拒否される。秘密値はログ・エラー・`last_error` に出力されない
 - MQTT source は broker 障害・切断時に capped backoff (500ms〜5000ms) で自動再接続し、
-  同じ topic filter を再購読する。keepalive 間隔 (既定 60 秒) で PINGREQ を送り、
-  PINGRESP が返らなければ再接続する。broker が起動する前から vectum を起動しておいても、
-  broker 起動後に接続・処理を開始する
+  同じ topic filter を再購読する。handshake 中に SUBACK 前に届いた有効な PUBLISH は 64 KiB
+  (`HANDSHAKE_FRAME_LIMIT`)上限で順にバッファし SUBACK 後に active parser へ replay する(不正/超過
+  frame は handshake error)。active の keepalive は絶対 deadline で管理し、連続受信や queued ACK で
+  PINGREQ 送信・PINGRESP timeout が遅延しない。PINGRESP が返らなければ再接続する。broker が
+  起動する前から vectum を起動しておいても、broker 起動後に接続・処理を開始する
 - `source_start` (FFI 接続プロセスの起動) が連続失敗した場合は 250ms〜5000ms の capped
-  backoff で再試行し、成功で失敗状態をリセットする。失敗時は `mqtt_error` ログを出し、
-  確立済み接続プロセスの終了検知は即時再起動する(#99)。`source_start` の失敗理由は
-  型付き `source_error.SourceError` として扱い、ログの `reason` 文言と backoff は
-  従来どおり(#111)
+  backoff で再試行し、成功で失敗状態をリセットする。確立済み接続プロセスの異常終了も同じ
+  250ms〜5000ms の capped backoff で再起動し、10,000ms 以上生存していた場合は連続失敗回数を
+  1 に戻す。失敗・異常終了時は `mqtt_error` ログ(`connection process exited` を含む)を出し、
+  `source_start` の失敗理由は型付き `source_error.SourceError` として扱い、ログの `reason` 文言と backoff は
+  従来どおり(#99,#111)
 - 送信側バックプレッシャー(#103): owner worker のメールボックス長が high=128 以上になると
   接続プロセスは `{active, once}` の再設定を止めてソケット読み取りを一時停止する。worker は
   各 Raw イベント処理後(デコード破棄を含む)に resume を送り、キューが low=64 以下になって
@@ -446,17 +451,17 @@ LB や orchestrator は `/ready` を drain・再起動判定に使い、`/health
   送信タイムアウト時は abortive close で接続を畳む(#103)
 - 受信メッセージは source worker が最大 32 件 / 4 MiB / 2 ms にまとめて 1 トランザクションで
   永続化する(#109)。Stop / ManagerDown / shutdown 時は未 flush の pending を永続化せず
-  破棄し、shutdown 時は `mqtt_message_dropped` を記録する。clean session では broker が
+  破棄し、shutdown 中の Stop / ManagerDown(および shutdown drop)は元の受信順で項目ごとに `mqtt_message_dropped` を記録する(shutdown 外の reload / plain stop は記録しない)。clean session では broker が
   再接続後に未 ACK メッセージを再配信する保証がないため、Stop / ManagerDown / hot reload /
   shutdown / storage 利用不可 / persist 失敗で ACK しなかった QoS 1 PUBLISH や pending
   batch は失われ得る(at-most-once 的な既知の制限、graceful shutdown では最大 2 ms の
-  wait window 分)。MQTT プロトコルとしての persistent session (clean session=false) は
+  wait window 分)。Metrics actor 不在時も Store が生きていれば永続化と QoS 1 ACK を継続し、metrics 計測のみ省略する(拒否ログは維持)。MQTT プロトコルとしての persistent session (clean session=false) は
   現行機能に含まれない
 - broker 障害や MQTT worker の kill は HTTP Ingress / Dispatcher / Storage / NATS Adapter を
   止めない。MqttManager が worker を再起動し、`/health`・`/ready`・`/metrics` と HTTP POST は
   通常どおり応答する。MQTT 接続状態は `/ready` には含めない(readiness は受付・DB のみ)
 - MQTT destination は接続 identity(`broker` / credentials / client_id / keepalive のハッシュ
-  key)ごとの永続 session で配送する(#107)。最大 256 pending を多重化し、500ms〜5000ms の
+  key)ごとの永続 session で配送する(#107)。broker URL の IPv6 literal host は `inet6` で接続する。topic / client_id / username / password は UTF-8 65535 bytes 以下。最大 256 pending を多重化し、publish/PUBLISH+PINGREQ 送信は per-request deadline の残り予算を socket `send_timeout` に都度使い、送信 timeout は該当 publish を `Timeout`、abortive close 後の残り pending を `connect: timeout` retryable にして backoff 再接続する(成功時は通常 5000ms に戻す)。500ms〜5000ms の
   capped backoff で再接続する。client_id 未指定時は session ごとに 1 回 `vectum-dst-*` を
   生成して再接続でも維持する。QoS 1 は PUBACK、QoS 0 は PINGREQ/PINGRESP を確認し、
   `CONNACK` の認証・権限エラー(4/5)は permanent、その他は retryable。session は
