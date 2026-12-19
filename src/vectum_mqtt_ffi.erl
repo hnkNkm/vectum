@@ -60,6 +60,8 @@
 -define(RECONNECT_MIN_MS, 500).
 -define(RECONNECT_MAX_MS, 5000).
 -define(HANDSHAKE_FRAME_LIMIT, 65536).
+-define(HANDSHAKE_PRE_SUBACK_BYTES_LIMIT, ?HANDSHAKE_FRAME_LIMIT).
+-define(HANDSHAKE_PRE_SUBACK_FRAMES_LIMIT, 1024).
 -define(MQTT_MAX_TOPIC_BYTES, 65535).
 -define(KEEPALIVE_TICK_MS, 200).
 
@@ -236,7 +238,8 @@ source_handshake(Cfg, Transport, Sock) ->
                             case vectum_transport_ffi:sock_send(Transport, Sock, Sub) of
                                 ok ->
                                     recv_suback(Transport, Sock, Rest,
-                                                Deadline, PacketId, Qos, []);
+                                                Deadline, PacketId, Qos,
+                                                [], 0, 0);
                                 {error, Reason} ->
                                     {error, iolist_to_binary(
                                         [<<"connect: ">>, vectum_transport_ffi:format_reason(Reason)])}
@@ -257,21 +260,38 @@ source_handshake(Cfg, Transport, Sock) ->
 %% sent before it (MQTT brokers may deliver matching messages concurrently
 %% with SUBACK). Buffered frames are replayed in order through the normal
 %% active parser after the handshake so QoS/ACK/oversize handling is shared.
-recv_suback(Transport, Sock, Buf, Deadline, PacketId, Qos, Buffered) ->
+%% The aggregate pre-SUBACK buffer is bounded by total PUBLISH body bytes
+%% and frame count so a broken/malicious broker cannot pin unbounded memory
+%% during the handshake.
+recv_suback(Transport, Sock, Buf, Deadline, PacketId, Qos, Buffered,
+            BufferedBytes, BufferedCount) ->
     case recv_frame(Transport, Sock, Buf, Deadline,
                     ?HANDSHAKE_FRAME_LIMIT) of
         {ok, 9, _SubFlags, SubBody, Rest2} ->
             case parse_suback(SubBody, PacketId, Qos, Rest2) of
                 {ok, Rest3} ->
-                    Pre = iolist_to_binary(lists:reverse(Buffered)),
-                    {ok, <<Pre/binary, Rest3/binary>>};
+                    Replay = case Buffered of
+                        [] -> Rest3;
+                        _ -> iolist_to_binary(
+                                 [lists:reverse(Buffered), Rest3])
+                    end,
+                    {ok, Replay};
                 {error, Reason} ->
                     {error, Reason}
             end;
         {ok, 3, Flags, Body, Rest2} ->
-            Publish = make_packet(3, Flags, Body),
-            recv_suback(Transport, Sock, Rest2, Deadline, PacketId, Qos,
-                        [Publish | Buffered]);
+            NextBytes = BufferedBytes + byte_size(Body),
+            NextCount = BufferedCount + 1,
+            case NextBytes > ?HANDSHAKE_PRE_SUBACK_BYTES_LIMIT
+                orelse NextCount > ?HANDSHAKE_PRE_SUBACK_FRAMES_LIMIT of
+                true ->
+                    {error, <<"protocol: pre-SUBACK buffer too large">>};
+                false ->
+                    Publish = make_packet(3, Flags, Body),
+                    recv_suback(Transport, Sock, Rest2, Deadline, PacketId,
+                                Qos, [Publish | Buffered], NextBytes,
+                                NextCount)
+            end;
         {ok, _, _, _, _} ->
             {error, <<"protocol: expected SUBACK">>};
         {error, Reason} ->
