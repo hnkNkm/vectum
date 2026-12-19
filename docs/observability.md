@@ -39,8 +39,11 @@
 - 残存制約: producer が最終 async 確認後 `try_reserve` して `process.send(Record)` 前に 200ms を
   超えて停止した場合、旧予約が残ったまま configure/同期書き出しが上限時間で進み、後から届く
   旧レコードが後続の同期レコードの後になる順序逆転があり得る(`flush` は予約が残る間 False を
-  返し、予約解消後の後続 flush で書き出される)
-- `[log]` は hot reload 可能。成功時は publish 後に旧 `[log]` 設定のまま `config_reloaded` を記録してから新しい `[log]` 設定を適用する(旧レベルが `warn` / `error` だと info の `config_reloaded` は旧フィルタで抑制され得るが、戻り時点で新設定は適用済み)。失敗・immutable 拒否時は旧設定を維持する
+  返し、予約解消後の後続 flush で書き出される)。さらに producer が `try_reserve` 後
+  `process.send(Record)` 前に死亡すると所有者情報が無く予約が解放されないため、`queue_count()` は
+  logger worker 再起動まで正のまま残り得る(sync/configure/flush は 200ms 上限でブロックせず、
+  この間 `flush` は False を返す)
+- `[log]` は hot reload 可能。成功時は publish → 新しい `[log]` 設定を `log.configure(next.log)` で適用 → `log.lifecycle_info` で `config_reloaded` (info) を記録する。`lifecycle_info` はレベルしきい値だけを迂回するため旧/新 level が `warn` / `error` でも出力され、新設定の sync/async・queue_limit・worker fallback・ドロップ会計・JSON 形式・FIFO を共有する(async queue 満杯時は通常ログ同様 drop-new 対象)。失敗・immutable 拒否時は旧設定を維持する
 - shutdown は配送ワーカー・spawn 予約・active_tasks(prune と live source worker の Stop / drop ログ / 終了を含む)の drain 後に `shutdown_complete` を記録し、残り猶予の範囲
   (`min(remaining_ms, 2000)`)で `log.flush` してから halt する
 - CLI の標準出力(コマンド結果)はログ設定の影響を受けない
@@ -73,7 +76,7 @@
 - `destination_session_exited` — session 死亡の検知(`protocol`, `broker`, `key`, `failures`)
 - `destination_session_restarting` — session の capped backoff 再起動待ち(`protocol`, `broker`, `key`, `failures`, `delay_ms`)
 - `destination_session_start_failed` — session 起動失敗(`protocol`, `broker`, `key`, `reason`)。`key` は SHA-256 の不透明ハッシュで credentials を含まない(#107)
-- `config_reloaded` — 設定 hot reload 成功(`config`: 設定パス、`sources` / `destinations` / `routes` / `warnings` 件数)。secret 値は含まない(#40)。publish 後に旧 `[log]` 設定で記録してから新 `[log]` 設定を適用するため、旧レベルが `warn` / `error` ならこの info ログは旧フィルタで抑制され得る(戻り時点で新設定は適用済み)
+- `config_reloaded` — 設定 hot reload 成功(`config`: 設定パス、`sources` / `destinations` / `routes` / `warnings` 件数)。secret 値は含まない(#40)。publish → 新 `[log]` 設定適用後に `log.lifecycle_info` で記録する(info 固定・レベルしきい値対象外なので旧/新レベルが `warn` / `error` でも出力される)。新設定の sync/async・queue_limit・worker fallback・ドロップ会計・JSON 形式・FIFO を共有し、async キュー満杯時は通常ログ同様 drop-new 対象
 - `config_reload_failed` — 設定 hot reload 失敗(`config`: 設定パス、`reason`: `invalid_config` / `immutable_change`、`error`)。旧設定を維持し、secret 値は含まない(#40)。supervised reloader が未登録・死亡中、または生存確認後に ack 前に落ちた場合は 50ms 後に 1 回再試行し、再試行でも ack を得られない場合(および ack 待ち最大 1000ms タイムアウトの場合)は `config` を含まず `reason = "reloader_unavailable"` / `error` で記録する(#102)。失敗要求ごとに `config_reload_failures_total` を +1 する(Metrics actor が無い場合は no-op)#111
 - `nats_worker_started` / `nats_worker_stopped` — NatsManager による source worker の起動(`source`, `broker`)・停止(`source`, `reason`)
 - `nats_worker_exited` / `nats_worker_restarting` — source worker の異常終了検知(`source`)と backoff 再起動(`source`, `failures`, `delay_ms`)

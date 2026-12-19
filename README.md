@@ -12,7 +12,7 @@ Amazon EventBridge の完全互換実装ではありません。Kafka / RabbitMQ
 
 ## 特徴 (v0.1)
 
-- HTTP Ingress (`POST /events/:source`、厳密な `Content-Length` フレーミング)
+- HTTP Ingress (`POST /events/:source`、厳密な `Content-Length` フレーミング、HTTP/1・HTTP/2 の重複 framing header 拒否)
 - HTTP Destination (POST)
 - NATS Source / Destination Adapter (Core NATS、subject 購読 / publish、再接続・再購読、#34)
 - MQTT Source / Destination Adapter (MQTT 3.1.1、QoS 0/1、topic 購読 / publish、retain、再接続・再購読、#33)
@@ -28,7 +28,7 @@ Amazon EventBridge の完全互換実装ではありません。Kafka / RabbitMQ
 - HMAC / Bearer Token 認証（Source の受信検証 / Destination への付与。併用時は AND）
 - 自動 retention / 手動 prune (`vectum prune`、#30。手動 prune も 500 行バッチ、`--dry-run` は読み取り専用ストアで migrate / WAL 設定 / 新規 DB 作成も行わず件数のみ確認、checkpoint 済み DB は immutable で sidecar を作成せず、#106。`--json` / `--progress` 出力に対応、#111)
 - SIGHUP による設定 Hot Reload(#40、RootSupervisor 配下の supervised reloader、ack 待ち・未登録/死亡/ack 前死亡時の 1 回再試行)
-- `[log]` によるログレベル設定と有界キュー非同期ロギング(#110、emit 時の async 再確認、async→sync 切替時の 200ms 排水・Flush/queue_count ポーリングと順序維持)
+- `[log]` によるログレベル設定と有界キュー非同期ロギング(#110、emit 時の async 再確認、async→sync 切替時の 200ms 排水・Flush/queue_count ポーリングと順序維持、`log.lifecycle_info` による level 非依存の `config_reloaded`)
 - 厳格な設定検証(RFC 7230 HTTP ヘッダ名、HTTP Destination URL の host/port(明示的な空 port 拒否)、フィルタ dotted path、正規化 broker 同一性に基づく MQTT 明示 client_id と 65535 bytes 上限、Unicode whitespace/制御文字拒否、timeout 上限、retention 上限)
 - Storage RPC の 10 秒期限・使い捨てリレーによる遅延応答破棄と、claim 期限ベースの reaper
 - CLI TSV 出力の可逆制御文字エスケープ
@@ -44,6 +44,7 @@ Amazon EventBridge の完全互換実装ではありません。Kafka / RabbitMQ
 - Gleam 1.18+
 - Erlang/OTP 27+
 - SQLite (開発時は Nix flake が提供)
+- `mist` 6.0.3 は `vendor/mist` に vendored された local path 依存です(Apache-2.0 `LICENSE`、出所・ローカルパッチは `vendor/mist/NOTICE`; Docker build は `vendor/` を同梱)。
 
 Nix を使う場合:
 
@@ -164,9 +165,9 @@ async = false       # true で有界キュー + supervised logger worker
 queue_limit = 1024  # 1..65536
 ```
 
-起動時に設定全体を検証し、不正があればプロセスを終了します。`[log]` は省略可能で、既定は従来どおり同期出力・`info` です。`async = true` ではキュー満杯時に drop-new とし、`log_dropped` でドロップ件数を通知します。`emit_async` は予約前後・送信前に async 設定を再確認し、`async` から同期への変更時は旧非同期キューを最大 200ms 排水(Flush barrier と `queue_count()==0` ポーリング)して順序を保ちます(producer が最終確認後 200ms 超停止する場合の順序逆転は既知の残差)。設定検証では `hmac_header` / `type_from_header` を RFC 7230 の HTTP ヘッダ名に限定し、HMAC と Bearer の両有効時に `hmac_header = Authorization` を Source / Destination とも拒否、HTTP Destination URL の非空 host と明示的空 port 拒否・port 1〜65535、正規化 broker(scheme/host 小文字化・既定 port 補完・末尾 `/` 無視、mqtt/mqtts 区別)上の MQTT 明示 `client_id` 一意性、source path / broker URL / NATS subject / queue_group / MQTT topic / client_id の Unicode whitespace・制御文字拒否、MQTT username/password の 65535 UTF-8 bytes 上限、filter path の非空 dotted path、`timeout_ms` の 1〜4,294,967,295 上限、`[retention]` の 0〜100,000,000 日を検査します。エラー文言に secret 値は含めません。詳細は [docs/configuration.md](./docs/configuration.md) / [docs/observability.md](./docs/observability.md) を参照してください。
+起動時に設定全体を検証し、不正があればプロセスを終了します。`[log]` は省略可能で、既定は従来どおり同期出力・`info` です。`async = true` ではキュー満杯時に drop-new とし、`log_dropped` でドロップ件数を通知します。`emit_async` は予約前後・送信前に async 設定を再確認し、`async` から同期への変更時は旧非同期キューを最大 200ms 排水(Flush barrier と `queue_count()==0` ポーリング)して順序を保ちます(producer が最終確認後 200ms 超停止する場合の順序逆転は既知の残差。さらに `try_reserve` 後 `process.send(Record)` 前に死亡すると所有者不明の予約が logger worker 再起動まで残り得るが、sync/configure/flush は 200ms 上限でブロックせず `flush` は False を返します)。設定検証では `hmac_header` / `type_from_header` を RFC 7230 の HTTP ヘッダ名に限定し、HMAC と Bearer の両有効時に `hmac_header = Authorization` を Source / Destination とも拒否、HTTP Destination URL の非空 host と明示的空 port 拒否・port 1〜65535、正規化 broker(scheme/host 小文字化・既定 port 補完・末尾 `/` 無視、mqtt/mqtts 区別)上の MQTT 明示 `client_id` 一意性、source path / broker URL / NATS subject / queue_group / MQTT topic / client_id の Unicode whitespace・制御文字拒否、MQTT username/password の 65535 UTF-8 bytes 上限、filter path の非空 dotted path、`timeout_ms` の 1〜4,294,967,295 上限、`[retention]` の 0〜100,000,000 日を検査します。エラー文言に secret 値は含めません。詳細は [docs/configuration.md](./docs/configuration.md) / [docs/observability.md](./docs/observability.md) を参照してください。
 
-サーバー稼働中は SIGHUP で起動時の設定ファイルを再読み込みできます(#40)。新しい設定を完全に検証してから atomic に切り替え、不正な設定や変更不可設定(`server.host` / `server.port` / `storage.path`)の変更では旧設定を維持します。SIGHUP の reload は最大 1000ms ack を待ち、reloader が未登録・死亡中か ack 前に落ちた場合は 50ms 後に 1 回だけ再試行します(ack タイムアウトは再試行しません)。`[log]` の変更も成功した reload から適用されます(#110)。`config_reloaded` は publish 後に旧 `[log]` 設定で記録してから新しい `[log]` 設定を適用するため、旧レベルが warn/error の場合は info の `config_reloaded` が旧フィルタで抑制され得ます(新しい設定は reload 完了までに適用済み)。詳細は [docs/configuration.md](./docs/configuration.md) / [docs/operations.md](./docs/operations.md) を参照してください。
+サーバー稼働中は SIGHUP で起動時の設定ファイルを再読み込みできます(#40)。新しい設定を完全に検証してから atomic に切り替え、不正な設定や変更不可設定(`server.host` / `server.port` / `storage.path`)の変更では旧設定を維持します。SIGHUP の reload は最大 1000ms ack を待ち、reloader が未登録・死亡中か ack 前に落ちた場合は 50ms 後に 1 回だけ再試行します(ack タイムアウトは再試行しません)。`[log]` の変更も成功した reload から適用されます(#110)。`config_reloaded` は publish → 新しい `[log]` 設定適用後に `log.lifecycle_info` で記録するため、レベルしきい値の影響を受けず旧/新レベルが warn/error でも info で出力されます(新設定の async/queue_limit/worker fallback/ドロップ会計/FIFO を共有し、async キュー満杯時は通常ログ同様 drop-new 対象)。詳細は [docs/configuration.md](./docs/configuration.md) / [docs/operations.md](./docs/operations.md) を参照してください。
 
 > Source の `path` で受信パスを指定できます(未指定時は `/events/<name>`)。
 
@@ -232,7 +233,7 @@ MQTT Source は切断時に自動再接続・再購読し、handshake 中は SUB
 - `415` Invalid Content-Type
 - `422` Event Transformation 失敗 / 同一 Destination への異なる変換結果の衝突
 
-HTTP POST は `Content-Length` が必須です。空・非数値・負数・0・カンマ区切りの複数値は `400 invalid content-length`、欠落は `411 length required`、上限超過や `chunked` を含む `Transfer-Encoding` は `413 payload size exceeded`、`chunked` を含まない `Transfer-Encoding` は `400 invalid transfer-encoding`、宣言長と実際の body の不一致(既にバッファ済みの余剰バイトを含む)や切り詰めは `400` で、500 にはなりません。重複 `Content-Length` ヘッダは Mist 6.0.3 の同名ヘッダ last-wins 畳み込みにより最後の値だけが検証されるため、同じ値の重複や最後の値が検証と body 長に一致する衝突重複は受理され得る既知の残差です。フレーミング段階のエラー応答は `connection: close` を付け、未読 body や遅延・pipelined な次リクエストを処理しません。
+HTTP POST は `Content-Length` が必須です。空・非数値・負数・0・カンマ区切りの複数値は `400 invalid content-length`、欠落は `411 length required`、上限超過や `chunked` を含む単一の `Transfer-Encoding` は `413 payload size exceeded`、`chunked` を含まない単一の `Transfer-Encoding` は `400 invalid transfer-encoding`、宣言長と実際の body の不一致(既にバッファ済みの余剰バイトを含む)や切り詰めは `400` で、500 にはなりません。重複した `Content-Length` / `Transfer-Encoding` ヘッダは vendored Mist 6.0.3 が解析段階で拒否します(大文字小文字非区別・等値/衝突を問わず、HTTP/1 は `400` + `connection: close` + `content-length: 0` で body/handler 未処理、HTTP/2 は `RST_STREAM PROTOCOL_ERROR` で stream 未作成・handler 未実行)。フレーミング段階のエラー応答は `connection: close` を付け、未読 body や遅延・pipelined な次リクエストを処理しません。
 
 Destination へは共通 Envelope(transform 設定時は変換後 Envelope)を POST し、次のヘッダを付与します。
 
@@ -250,11 +251,11 @@ User-Agent: vectum/0.1.0
 ```sh
 gleam test                 # 全テスト
 gleam test -- --target-logs  # (gleeunit)
-gleam format --check src test
+gleam format --check src test   # src/test only; vendor/mist excluded
 gleam build
 ```
 
-コア (Event / Filter / Route / Config / HMAC / Retry / Storage) は HTTP や OTP に依存しない純関数・永続化層としてテストします。Ingress / Dispatcher はスタブ HTTP クライアントで検証し、NATS Adapter は `test/nats_ffi.erl` のローカル fake NATS server (ephemeral port)、MQTT Adapter は `test/mqtt_ffi.erl` のローカル fake MQTT 3.1.1 broker (ephemeral port、auth/timeout/no-PUBACK/断片化フレーム制御つき) とローカル HTTP sink で reconnect / resubscribe / publish / QoS / retain / 障害隔離までテストします(外部 broker 不要)。NATS `tls://` / MQTT `mqtts://` は `test/tls_proxy_ffi.erl` のテスト用 TLS 終端プロキシとテスト CA の一時注入により、信頼できない証明書の拒否・trusted CA の正常系・ホスト名不一致の拒否までテストします(本番の CA 検証設定は変更しません)。
+コア (Event / Filter / Route / Config / HMAC / Retry / Storage) は HTTP や OTP に依存しない純関数・永続化層としてテストします。Ingress / Dispatcher はスタブ HTTP クライアントで検証し、NATS Adapter は `test/nats_ffi.erl` のローカル fake NATS server (ephemeral port)、MQTT Adapter は `test/mqtt_ffi.erl` のローカル fake MQTT 3.1.1 broker (ephemeral port、auth/timeout/no-PUBACK/断片化フレーム制御つき) とローカル HTTP sink で reconnect / resubscribe / publish / QoS / retain / 障害隔離までテストします(外部 broker 不要)。NATS `tls://` / MQTT `mqtts://` は `test/tls_proxy_ffi.erl` のテスト用 TLS 終端プロキシとテスト CA の一時注入により、信頼できない証明書の拒否・trusted CA の正常系・ホスト名不一致の拒否までテストします(本番の CA 検証設定は変更しません)。HTTP のフレーミングは HTTP/1 raw wire テストと HTTP/2 prior-knowledge raw wire テスト(`http_ffi:send_h2_request/3`)で重複 `Content-Length` / `Transfer-Encoding` の拒否を確認し、HTTP/2 Stream body reader は `ingress.read_stream_body` seam の単体テストで検証します(h2 DATA の E2E テストではありません)。
 
 ## コンテナ
 
