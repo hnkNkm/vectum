@@ -5,6 +5,8 @@
     send_raw_split/3,
     send_raw_late/4,
     send_h2_request/3,
+    send_h2_reset_then_valid_request/5,
+    send_h2_data_on_stream/3,
     h2_has_rst_stream/3
 ]).
 
@@ -60,17 +62,16 @@ send_raw_late(Port, First, Second, DelayMs) ->
     gen_tcp:close(Sock),
     {Resp, Closed}.
 
-%% Send an HTTP/2 prior-knowledge preface plus one POST request on stream 1
-%% using HPACK and optional DATA body. ExtraHeaders is a list of
-%% `{Name :: binary(), Value :: binary()}` produced from Gleam tuples.
-%% Returns `{ResponseBytes, Closed}`.
-send_h2_request(Port, ExtraHeaders, Body)
-        when is_integer(Port), is_list(ExtraHeaders), is_binary(Body) ->
-    {ok, Sock} = gen_tcp:connect(
-        {127, 0, 0, 1}, Port, [binary, {active, false}, {packet, raw}], 5000
-    ),
+%% Send the HTTP/2 prior-knowledge preface followed by the mandatory empty
+%% client SETTINGS frame.
+send_h2_handshake(Sock) ->
     ok = gen_tcp:send(Sock, <<"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n">>),
     timer:sleep(25),
+    ok = gen_tcp:send(Sock, <<0:24, 4:8, 0:8, 0:32>>),
+    timer:sleep(25),
+    ok.
+
+encode_h2_headers(Context, ExtraHeaders) ->
     Headers = [
         {<<":method">>, <<"POST">>},
         {<<":scheme">>, <<"http">>},
@@ -79,34 +80,119 @@ send_h2_request(Port, ExtraHeaders, Body)
         {<<"content-type">>, <<"application/json">>}
         | ExtraHeaders
     ],
-    {ok, {Block, _Context}} = hpack:encode(Headers, hpack:new_context(4096)),
-    HasBody = byte_size(Body) > 0,
-    HeaderFlags = case HasBody of
-        true -> 4;
-        false -> 5
+    {ok, {Block, NewContext}} = hpack:encode(Headers, Context),
+    {Block, NewContext}.
+
+h2_header_frame(StreamId, Block, EndStream) ->
+    Flags = case EndStream of
+        true -> 5;
+        false -> 4
     end,
-    HeaderFrame = <<
+    <<
         (byte_size(Block)):24,
         1:8,
-        HeaderFlags:8,
+        Flags:8,
         0:1,
-        1:31,
+        StreamId:31,
         Block/binary
-    >>,
-    DataFrame = case HasBody of
-        true ->
-            <<
-                (byte_size(Body)):24,
-                0:8,
-                1:8,
-                0:1,
-                1:31,
-                Body/binary
-            >>;
-        false ->
-            <<>>
+    >>.
+
+h2_data_frame(StreamId, Body, EndStream) ->
+    Flags = case EndStream of
+        true -> 1;
+        false -> 0
     end,
-    ok = gen_tcp:send(Sock, <<HeaderFrame/binary, DataFrame/binary>>),
+    <<
+        (byte_size(Body)):24,
+        0:8,
+        Flags:8,
+        0:1,
+        StreamId:31,
+        Body/binary
+    >>.
+
+h2_window_update_frame(StreamId, Increment) ->
+    <<
+        4:24,
+        8:8,
+        0:8,
+        0:1,
+        StreamId:31,
+        0:1,
+        Increment:31
+    >>.
+
+%% Send an HTTP/2 prior-knowledge handshake plus one POST request on stream 1
+%% using HPACK and optional DATA body. ExtraHeaders is a list of
+%% `{Name :: binary(), Value :: binary()}` produced from Gleam tuples.
+%% Returns `{ResponseBytes, Closed}`.
+send_h2_request(Port, ExtraHeaders, Body)
+        when is_integer(Port), is_list(ExtraHeaders), is_binary(Body) ->
+    {ok, Sock} = gen_tcp:connect(
+        {127, 0, 0, 1}, Port, [binary, {active, false}, {packet, raw}], 5000
+    ),
+    send_h2_handshake(Sock),
+    {Block, _Context} = encode_h2_headers(
+        hpack:new_context(4096), ExtraHeaders
+    ),
+    Frames = case byte_size(Body) of
+        0 ->
+            h2_header_frame(1, Block, true);
+        _ ->
+            <<
+                (h2_header_frame(1, Block, false))/binary,
+                (h2_data_frame(1, Body, true))/binary
+            >>
+    end,
+    ok = gen_tcp:send(Sock, Frames),
+    {Resp, Closed} = recv_until_closed(Sock, <<>>, 1000),
+    gen_tcp:close(Sock),
+    {Resp, Closed}.
+
+%% On one compliant HTTP/2 connection, send a duplicate-framing stream 1 with
+%% in-flight DATA plus a WINDOW_UPDATE for that reset stream, followed by a
+%% valid POST on stream 3. Returns `{ResponseBytes, Closed}`.
+send_h2_reset_then_valid_request(
+    Port,
+    DuplicateHeaders,
+    FirstBody,
+    ValidHeaders,
+    SecondBody
+) when
+    is_integer(Port),
+    is_list(DuplicateHeaders),
+    is_binary(FirstBody),
+    is_list(ValidHeaders),
+    is_binary(SecondBody)
+->
+    {ok, Sock} = gen_tcp:connect(
+        {127, 0, 0, 1}, Port, [binary, {active, false}, {packet, raw}], 5000
+    ),
+    send_h2_handshake(Sock),
+    Context0 = hpack:new_context(4096),
+    {Block1, Context1} = encode_h2_headers(Context0, DuplicateHeaders),
+    {Block2, _Context2} = encode_h2_headers(Context1, ValidHeaders),
+    Frames = <<
+        (h2_header_frame(1, Block1, false))/binary,
+        (h2_data_frame(1, FirstBody, true))/binary,
+        (h2_window_update_frame(1, 1))/binary,
+        (h2_header_frame(3, Block2, false))/binary,
+        (h2_data_frame(3, SecondBody, true))/binary
+    >>,
+    ok = gen_tcp:send(Sock, Frames),
+    {Resp, Closed} = recv_until_closed(Sock, <<>>, 1000),
+    gen_tcp:close(Sock),
+    {Resp, Closed}.
+
+%% Send an HTTP/2 handshake plus a DATA frame for a stream that was never
+%% opened (used to verify unknown streams are still protocol errors).
+send_h2_data_on_stream(Port, StreamId, Body)
+        when is_integer(Port), is_integer(StreamId), is_binary(Body) ->
+    {ok, Sock} = gen_tcp:connect(
+        {127, 0, 0, 1}, Port, [binary, {active, false}, {packet, raw}], 5000
+    ),
+    send_h2_handshake(Sock),
+    ok = gen_tcp:send(Sock, h2_data_frame(StreamId, Body, true)),
     {Resp, Closed} = recv_until_closed(Sock, <<>>, 1000),
     gen_tcp:close(Sock),
     {Resp, Closed}.

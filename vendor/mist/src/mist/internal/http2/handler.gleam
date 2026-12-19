@@ -35,7 +35,44 @@ pub type State {
     receive_window_size: Int,
     settings: Http2Settings,
     streams: Dict(StreamIdentifier(Frame), stream.State),
+    /// ローカルで RST_STREAM を送ったストリーム ID。後続の in-flight
+    /// DATA / WINDOW_UPDATE を無視するため保持する。連続した拒否で
+    /// 状態が無制限に増えないよう直近 max_reset_streams 件に制限する。
+    reset_streams: List(StreamIdentifier(Frame)),
   )
+}
+
+const max_reset_streams = 256
+
+fn is_reset_stream(state: State, identifier: StreamIdentifier(Frame)) -> Bool {
+  list.contains(state.reset_streams, identifier)
+}
+
+fn track_reset_stream(
+  reset_streams: List(StreamIdentifier(Frame)),
+  identifier: StreamIdentifier(Frame),
+) -> List(StreamIdentifier(Frame)) {
+  let without_identifier =
+    list.filter(reset_streams, fn(existing) { existing != identifier })
+  list.take([identifier, ..without_identifier], max_reset_streams)
+}
+
+fn send_connection_window_update(increment: Int, conn: Connection) -> Nil {
+  case increment > 0 {
+    True -> {
+      let _ =
+        http2.send_frame(
+          frame.WindowUpdate(
+            identifier: frame.stream_identifier(0),
+            amount: increment,
+          ),
+          conn.socket,
+          conn.transport,
+        )
+      Nil
+    }
+    False -> Nil
+  }
 }
 
 pub fn send_hpack_context(state: State, context: HpackContext) -> State {
@@ -78,6 +115,7 @@ pub fn upgrade(
     send_window_size: 65_535,
     settings: initial_settings,
     streams: dict.new(),
+    reset_streams: [],
   )
 }
 
@@ -169,26 +207,37 @@ fn handle_frame(
           )
         }
         _stream_id -> {
-          state.streams
-          |> dict.get(identifier)
-          |> result.replace_error("Window update for non-existent stream")
-          |> result.try(fn(stream) {
-            case
-              flow_control.update_send_window(stream.send_window_size, amount)
-            {
-              Ok(update) -> {
-                let new_stream =
-                  stream.State(..stream, send_window_size: update)
-                Ok(
-                  State(
-                    ..state,
-                    streams: dict.insert(state.streams, identifier, new_stream),
-                  ),
-                )
-              }
-              _err -> Error("Failed to update send window")
-            }
-          })
+          case is_reset_stream(state, identifier) {
+            True -> Ok(state)
+            False ->
+              state.streams
+              |> dict.get(identifier)
+              |> result.replace_error("Window update for non-existent stream")
+              |> result.try(fn(stream) {
+                case
+                  flow_control.update_send_window(
+                    stream.send_window_size,
+                    amount,
+                  )
+                {
+                  Ok(update) -> {
+                    let new_stream =
+                      stream.State(..stream, send_window_size: update)
+                    Ok(
+                      State(
+                        ..state,
+                        streams: dict.insert(
+                          state.streams,
+                          identifier,
+                          new_stream,
+                        ),
+                      ),
+                    )
+                  }
+                  _err -> Error("Failed to update send window")
+                }
+              })
+          }
         }
       }
     }
@@ -197,58 +246,76 @@ fn handle_frame(
       let assert Ok(#(headers, context)) =
         http2.hpack_decode(state.receive_hpack_context, data)
 
-      // Vectum local patch: stream.make_request folds headers with
-      // request.set_header (last wins), so reject duplicate framing headers
-      // before creating a stream or invoking the handler.
-      case has_duplicate_framing_headers(headers) {
-        True -> {
-          let msg = "Received duplicate HTTP/2 framing header"
-          logging.log(logging.Warning, msg)
-          case
-            http2.send_frame(
-              frame.Termination(
-                error: frame.ProtocolError,
-                identifier: identifier,
-              ),
-              conn.socket,
-              conn.transport,
-            )
-          {
-            Ok(_) -> Ok(State(..state, receive_hpack_context: context))
-            Error(_) -> Error(msg)
+      // HPACK 状態は更新済み。ローカルで RST_STREAM 済みのストリームに
+      // 対する後続ヘッダは無視し、新しいストリームを作らない。
+      case is_reset_stream(state, identifier) {
+        True -> Ok(State(..state, receive_hpack_context: context))
+        False ->
+          // Vectum local patch: stream.make_request folds headers with
+          // request.set_header (last wins), so reject duplicate framing headers
+          // before creating a stream or invoking the handler.
+          case has_duplicate_framing_headers(headers) {
+            True -> {
+              let msg = "Received duplicate HTTP/2 framing header"
+              logging.log(logging.Warning, msg)
+              case
+                http2.send_frame(
+                  frame.Termination(
+                    error: frame.ProtocolError,
+                    identifier: identifier,
+                  ),
+                  conn.socket,
+                  conn.transport,
+                )
+              {
+                Ok(_) ->
+                  Ok(
+                    State(
+                      ..state,
+                      receive_hpack_context: context,
+                      reset_streams: track_reset_stream(
+                        state.reset_streams,
+                        identifier,
+                      ),
+                    ),
+                  )
+                Error(_) -> Error(msg)
+              }
+            }
+            False -> {
+              let pending_content_length =
+                headers
+                |> list.key_find("content-length")
+                |> result.try(int.parse)
+                |> option.from_result
+
+              let assert Ok(new_stream) =
+                stream.new(
+                  identifier,
+                  handler,
+                  headers,
+                  conn,
+                  state.self,
+                  // fn(resp) { process.send(state.self, Send(identifier, resp)) },
+                  end_stream,
+                )
+              process.send(new_stream.data, Ready)
+
+              let stream_state =
+                stream.State(
+                  id: identifier,
+                  state: stream.Open,
+                  subject: new_stream.data,
+                  receive_window_size: state.settings.initial_window_size,
+                  send_window_size: state.settings.initial_window_size,
+                  pending_content_length: pending_content_length,
+                )
+              let streams = dict.insert(state.streams, identifier, stream_state)
+              Ok(
+                State(..state, receive_hpack_context: context, streams: streams),
+              )
+            }
           }
-        }
-        False -> {
-          let pending_content_length =
-            headers
-            |> list.key_find("content-length")
-            |> result.try(int.parse)
-            |> option.from_result
-
-          let assert Ok(new_stream) =
-            stream.new(
-              identifier,
-              handler,
-              headers,
-              conn,
-              state.self,
-              // fn(resp) { process.send(state.self, Send(identifier, resp)) },
-              end_stream,
-            )
-          process.send(new_stream.data, Ready)
-
-          let stream_state =
-            stream.State(
-              id: identifier,
-              state: stream.Open,
-              subject: new_stream.data,
-              receive_window_size: state.settings.initial_window_size,
-              send_window_size: state.settings.initial_window_size,
-              pending_content_length: pending_content_length,
-            )
-          let streams = dict.insert(state.streams, identifier, stream_state)
-          Ok(State(..state, receive_hpack_context: context, streams: streams))
-        }
       }
     }
     None, frame.Data(identifier: identifier, data: data, end_stream: end_stream)
@@ -260,48 +327,46 @@ fn handle_frame(
           data_size,
         )
 
-      state.streams
-      |> dict.get(identifier)
-      |> result.map(stream.receive_data(_, data_size))
-      // TODO:  this whole business should much more gracefully handle
-      // individual stream errors rather than just blowin up
-      |> result.replace_error("Stream failed to receive data")
-      // TODO:  handle end of stream?
-      |> result.map(fn(update) {
-        let #(new_stream, increment) = update
-        let _ = case conn_window_increment > 0 {
-          True -> {
-            http2.send_frame(
-              frame.WindowUpdate(
-                identifier: frame.stream_identifier(0),
-                amount: conn_window_increment,
-              ),
-              conn.socket,
-              conn.transport,
-            )
-          }
-          False -> Ok(Nil)
+      case is_reset_stream(state, identifier) {
+        True -> {
+          // RST_STREAM 送信済みストリームの in-flight DATA は破棄する。
+          // 接続レベルのフロー制御カウンタと WINDOW_UPDATE は通常どおり
+          // 処理し、健全な接続を維持する。
+          send_connection_window_update(conn_window_increment, conn)
+          Ok(State(..state, receive_window_size: conn_receive_window_size))
         }
-        let _ = case increment > 0 {
-          True -> {
-            http2.send_frame(
-              frame.WindowUpdate(identifier: identifier, amount: increment),
-              conn.socket,
-              conn.transport,
+        False ->
+          state.streams
+          |> dict.get(identifier)
+          |> result.map(stream.receive_data(_, data_size))
+          // TODO:  this whole business should much more gracefully handle
+          // individual stream errors rather than just blowin up
+          |> result.replace_error("Stream failed to receive data")
+          // TODO:  handle end of stream?
+          |> result.map(fn(update) {
+            let #(new_stream, increment) = update
+            send_connection_window_update(conn_window_increment, conn)
+            let _ = case increment > 0 {
+              True -> {
+                http2.send_frame(
+                  frame.WindowUpdate(identifier: identifier, amount: increment),
+                  conn.socket,
+                  conn.transport,
+                )
+              }
+              False -> Ok(Nil)
+            }
+            process.send(
+              new_stream.subject,
+              stream.Data(bits: data, end: end_stream),
             )
-          }
-          False -> Ok(Nil)
-        }
-        process.send(
-          new_stream.subject,
-          stream.Data(bits: data, end: end_stream),
-        )
-        State(
-          ..state,
-          streams: dict.insert(state.streams, identifier, new_stream),
-          receive_window_size: conn_receive_window_size,
-        )
-      })
+            State(
+              ..state,
+              streams: dict.insert(state.streams, identifier, new_stream),
+              receive_window_size: conn_receive_window_size,
+            )
+          })
+      }
     }
     None, frame.Priority(..) -> {
       Ok(state)
