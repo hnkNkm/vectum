@@ -8,7 +8,10 @@ import gleam/result
 import gleam/string
 import logging
 import mist/internal/buffer.{type Buffer}
-import mist/internal/http.{type Connection, type Handler, Connection, Initial}
+import mist/internal/http.{
+  type Connection, type Handler, Connection, Initial,
+  has_duplicate_framing_headers,
+}
 import mist/internal/http2.{type HpackContext, type Http2Settings, Http2Settings}
 import mist/internal/http2/flow_control
 import mist/internal/http2/frame.{
@@ -194,35 +197,59 @@ fn handle_frame(
       let assert Ok(#(headers, context)) =
         http2.hpack_decode(state.receive_hpack_context, data)
 
-      let pending_content_length =
-        headers
-        |> list.key_find("content-length")
-        |> result.try(int.parse)
-        |> option.from_result
+      // Vectum local patch: stream.make_request folds headers with
+      // request.set_header (last wins), so reject duplicate framing headers
+      // before creating a stream or invoking the handler.
+      case has_duplicate_framing_headers(headers) {
+        True -> {
+          let msg = "Received duplicate HTTP/2 framing header"
+          logging.log(logging.Warning, msg)
+          case
+            http2.send_frame(
+              frame.Termination(
+                error: frame.ProtocolError,
+                identifier: identifier,
+              ),
+              conn.socket,
+              conn.transport,
+            )
+          {
+            Ok(_) -> Ok(State(..state, receive_hpack_context: context))
+            Error(_) -> Error(msg)
+          }
+        }
+        False -> {
+          let pending_content_length =
+            headers
+            |> list.key_find("content-length")
+            |> result.try(int.parse)
+            |> option.from_result
 
-      let assert Ok(new_stream) =
-        stream.new(
-          identifier,
-          handler,
-          headers,
-          conn,
-          state.self,
-          // fn(resp) { process.send(state.self, Send(identifier, resp)) },
-          end_stream,
-        )
-      process.send(new_stream.data, Ready)
+          let assert Ok(new_stream) =
+            stream.new(
+              identifier,
+              handler,
+              headers,
+              conn,
+              state.self,
+              // fn(resp) { process.send(state.self, Send(identifier, resp)) },
+              end_stream,
+            )
+          process.send(new_stream.data, Ready)
 
-      let stream_state =
-        stream.State(
-          id: identifier,
-          state: stream.Open,
-          subject: new_stream.data,
-          receive_window_size: state.settings.initial_window_size,
-          send_window_size: state.settings.initial_window_size,
-          pending_content_length: pending_content_length,
-        )
-      let streams = dict.insert(state.streams, identifier, stream_state)
-      Ok(State(..state, receive_hpack_context: context, streams: streams))
+          let stream_state =
+            stream.State(
+              id: identifier,
+              state: stream.Open,
+              subject: new_stream.data,
+              receive_window_size: state.settings.initial_window_size,
+              send_window_size: state.settings.initial_window_size,
+              pending_content_length: pending_content_length,
+            )
+          let streams = dict.insert(state.streams, identifier, stream_state)
+          Ok(State(..state, receive_hpack_context: context, streams: streams))
+        }
+      }
     }
     None, frame.Data(identifier: identifier, data: data, end_stream: end_stream)
     -> {

@@ -12,6 +12,7 @@ import gleam/list
 import gleam/option.{None}
 import gleam/string
 import mist
+import mist/internal/http as mist_http
 import simplifile
 import sqlight
 import vectum/config
@@ -38,6 +39,20 @@ fn send_raw_late(
   second: BitArray,
   delay_ms: Int,
 ) -> #(BitArray, Bool)
+
+@external(erlang, "http_ffi", "send_h2_request")
+fn send_h2_request(
+  port: Int,
+  headers: List(#(String, String)),
+  body: BitArray,
+) -> #(BitArray, Bool)
+
+@external(erlang, "http_ffi", "h2_has_rst_stream")
+fn h2_has_rst_stream(
+  response: BitArray,
+  stream_id: Int,
+  expected_error: Int,
+) -> Bool
 
 const toml = "
 [server]
@@ -584,6 +599,45 @@ pub fn duplicate_transfer_encoding_headers_are_rejected_test() {
     "HTTP/1.1 400",
   )
   assert_connection_close_header(hidden_chunked_response)
+  assert event_count(store) == 0
+  stop_test_server(server, store, m)
+}
+
+pub fn has_duplicate_framing_headers_detects_case_insensitive_duplicates_test() {
+  assert !mist_http.has_duplicate_framing_headers([])
+  assert !mist_http.has_duplicate_framing_headers([#("content-length", "15")])
+  assert !mist_http.has_duplicate_framing_headers([
+    #("content-length", "15"),
+    #("transfer-encoding", "chunked"),
+  ])
+  assert mist_http.has_duplicate_framing_headers([
+    #("content-length", "15"),
+    #("Content-Length", "15"),
+  ])
+  assert mist_http.has_duplicate_framing_headers([
+    #("content-length", "5"),
+    #("content-length", "15"),
+  ])
+  assert mist_http.has_duplicate_framing_headers([
+    #("transfer-encoding", "chunked"),
+    #("Transfer-Encoding", "identity"),
+  ])
+}
+
+pub fn duplicate_framing_headers_are_rejected_over_http2_test() {
+  let #(port, store, m, server) = started_server_full(toml)
+  let body = bit_array.from_string(ping_body)
+  let cases: List(List(#(String, String))) = [
+    [#("content-length", "15"), #("content-length", "15")],
+    [#("content-length", "5"), #("content-length", "15")],
+    [#("transfer-encoding", "chunked"), #("transfer-encoding", "chunked")],
+    [#("transfer-encoding", "chunked"), #("transfer-encoding", "identity")],
+  ]
+  list.each(cases, fn(headers) {
+    let #(response, _closed) = send_h2_request(port, headers, body)
+    // RST_STREAM (type 3, length 4), stream 1, PROTOCOL_ERROR (1).
+    assert h2_has_rst_stream(response, 1, 1)
+  })
   assert event_count(store) == 0
   stop_test_server(server, store, m)
 }
