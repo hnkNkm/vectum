@@ -1,0 +1,16 @@
+Mist 6.0.3
+Copyright (c) the Mist contributors
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Vendored from the Hex package mist 6.0.3
+(https://hex.pm/packages/mist, https://github.com/rawhat/mist)
+as a local path dependency (gleam.toml: mist = { path = "vendor/mist" }).
+Only the Gleam/FFI sources required to build the dependency are included.
+
+Local Vectum modifications:
+- src/mist/internal/http.gleam: parse_headers rejects duplicate
+  Content-Length and duplicate Transfer-Encoding headers (case-insensitive)
+  with the DuplicateFramingHeader decode error before Dict insertion can
+  collapse them last-wins.
+- src/mist/internal/handler.gleam: maps DuplicateFramingHeader to HTTP 400
+  with Connection: close and Content-Length: 0 before reading any body.

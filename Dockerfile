@@ -5,6 +5,7 @@ WORKDIR /app
 RUN apk add --no-cache sqlite-dev gcc musl-dev
 
 COPY gleam.toml manifest.toml ./
+COPY vendor vendor
 COPY src src
 RUN gleam export erlang-shipment
 

@@ -12,7 +12,7 @@ gleam_http = ">= 4.3.0 and < 5.0.0"
 gleam_json = ">= 3.1.0 and < 4.0.0"
 gleam_crypto = ">= 1.6.0 and < 2.0.0"
 gleam_time = ">= 1.10.0 and < 2.0.0"
-mist = ">= 6.0.3 and < 7.0.0"
+mist = { path = "vendor/mist" }
 sqlight = ">= 1.2.0 and < 2.0.0"
 tom = ">= 2.1.0 and < 3.0.0"
 youid = ">= 1.6.0 and < 2.0.0"
