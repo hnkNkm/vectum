@@ -18,7 +18,6 @@ import vectum/config.{
 }
 import vectum/id
 import vectum/ingest
-import vectum/metrics
 import vectum/mqtt_ffi
 import vectum/registry
 import vectum/shutdown
@@ -148,7 +147,6 @@ fn ack_if(
 type PendingMqttAccept {
   PendingMqttAccept(
     store: storage.Store,
-    metrics: metrics.Metrics,
     topic: String,
     qos: Int,
     gen: Int,
@@ -180,6 +178,9 @@ fn handle_batch(
   events: List(source_event.MqttEvent),
 ) -> Nil {
   let source_name = state.source.name
+  // Metrics actor は再起動中でも永続化と QoS1 ACK を止めない。Store のみ必須で、
+  // 計測は生存していれば記録し、不在なら省略する。
+  let available_metrics = source_worker.optional_metrics()
   let accepted =
     list.fold(events, [], fn(acc, event) {
       case event {
@@ -208,18 +209,15 @@ fn handle_batch(
             Ok(source) ->
               case source.adapter {
                 MqttSource(..) ->
-                  case
-                    registry.get_store_alive(),
-                    registry.get_metrics_alive()
-                  {
-                    Ok(store), Ok(metrics) ->
+                  case registry.get_store_alive() {
+                    Ok(store) ->
                       case size > live_config.server.max_body_bytes {
                         True -> {
-                          source_worker.reject_with_metrics(
+                          source_worker.reject_with_optional_metrics(
                             source_worker.Mqtt,
                             source_name,
                             topic,
-                            metrics,
+                            available_metrics,
                             413,
                             "payload size exceeded",
                           )
@@ -240,11 +238,11 @@ fn handle_batch(
                             )
                           case normalized {
                             Error(accept.Reject(status, reason)) -> {
-                              source_worker.reject_with_metrics(
+                              source_worker.reject_with_optional_metrics(
                                 source_worker.Mqtt,
                                 source_name,
                                 topic,
-                                metrics,
+                                available_metrics,
                                 status,
                                 reason,
                               )
@@ -254,7 +252,6 @@ fn handle_batch(
                             Ok(accepted_event) -> [
                               PendingMqttAccept(
                                 store:,
-                                metrics:,
                                 topic:,
                                 qos:,
                                 gen:,
@@ -266,7 +263,7 @@ fn handle_batch(
                           }
                         }
                       }
-                    _, _ -> {
+                    Error(_) -> {
                       source_worker.log_storage_unavailable(
                         source_worker.Mqtt,
                         source_name,
@@ -296,9 +293,10 @@ fn handle_batch(
     |> list.reverse()
   case accepted {
     [] -> Nil
-    [PendingMqttAccept(store:, metrics:, ..), ..] -> {
+    [PendingMqttAccept(store:, ..), ..] -> {
       let items = list.map(accepted, fn(item) { item.accepted })
-      let results = ingest.persist_many(store, metrics, items)
+      let results =
+        ingest.persist_many_optional(store, available_metrics, items)
       log_batch_persist_results(state, source_name, accepted, results)
     }
   }

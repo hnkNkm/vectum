@@ -5,6 +5,7 @@ import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/string
+import vectum/clock
 import vectum/config
 import vectum/shutdown
 import vectum/source_worker
@@ -35,6 +36,85 @@ pub fn socket_start_retry_delay_sequence_is_capped_test() {
   assert delays == [250, 500, 1000, 2000, 4000, 5000, 5000, 5000]
   assert source_worker.socket_start_retry_delay_ms(0) == 250
   assert source_worker.socket_start_retry_delay_ms(-1) == 250
+}
+
+pub fn socket_exit_backoff_grows_and_resets_after_healthy_lifetime_test() {
+  assert source_worker.socket_healthy_lifetime_ms == 10_000
+  // 連続する異常終了は 1 回目 250ms から capped backoff で増える。
+  assert source_worker.next_socket_exit_failures(0, 0) == 1
+  assert source_worker.next_socket_exit_failures(1, 9999) == 2
+  assert source_worker.next_socket_exit_failures(5, 9999) == 6
+  assert source_worker.socket_exit_retry_delay_ms(0, 0) == 250
+  assert source_worker.socket_exit_retry_delay_ms(1, 1000) == 500
+  assert source_worker.socket_exit_retry_delay_ms(3, 1000) == 2000
+  assert source_worker.socket_exit_retry_delay_ms(4, 1000) == 4000
+  assert source_worker.socket_exit_retry_delay_ms(20, 1000) == 5000
+  // 健康寿命以上生存していれば連続失敗回数をリセットして 250ms に戻す。
+  assert source_worker.next_socket_exit_failures(5, 10_000) == 1
+  assert source_worker.socket_exit_retry_delay_ms(5, 10_000) == 250
+}
+
+fn socket_tracking_ops(
+  starts: process.Subject(#(Pid, Int)),
+) -> source_worker.Ops(String) {
+  source_worker.Ops(
+    kind: source_worker.Nats,
+    broker_of: fn(_source) { "nats://127.0.0.1:4222" },
+    connecting_fields: fn(_source) { [] },
+    socket_start: fn(_cfg, _source, _owner) {
+      let socket =
+        process.spawn_unlinked(fn() {
+          let never: process.Subject(Nil) = process.new_subject()
+          process.receive_forever(never)
+        })
+      process.send(starts, #(socket, clock.now_ms()))
+      source_worker.SocketStarted(socket)
+    },
+    socket_is_alive: process.is_alive,
+    socket_set_max_bytes: fn(_pid, _max_bytes) { Nil },
+    socket_close: fn(pid) { process.kill(pid) },
+    resume: fn(_pid) { Nil },
+    decode_event: decode_string,
+    handle_event: fn(_state, _event) { Nil },
+    batchable: fn(_event) { None },
+    handle_batch: fn(_state, _events) { Nil },
+    drop_batch: fn(_state, _events) { Nil },
+  )
+}
+
+fn start_socket_tracking_worker(starts: process.Subject(#(Pid, Int))) -> Pid {
+  let assert Ok(cfg) = config.parse_with(worker_toml, fn(_) { Error(Nil) })
+  let assert Ok(source) = config.find_source(cfg, "bus")
+  let manager = process.self()
+  process.spawn_unlinked(fn() {
+    source_worker.run(cfg, source, manager, socket_tracking_ops(starts))
+  })
+}
+
+/// 接続プロセスの異常終了は即時再起動されず、capped backoff の間待ってから
+/// 再起動される(旧実装は次の 200ms tick で即再起動していた)。
+pub fn socket_exit_delays_restart_with_backoff_test() {
+  let starts: process.Subject(#(Pid, Int)) = process.new_subject()
+  let worker = start_socket_tracking_worker(starts)
+  let assert Ok(#(socket1, _)) = process.receive(starts, 2000)
+  let killed1 = clock.now_ms()
+  process.kill(socket1)
+  let assert Ok(#(socket2, _)) = process.receive(starts, 2000)
+  let first_delay = clock.now_ms() - killed1
+  // 250ms backoff + 最大 200ms tick 量子化。旧実装の即時再起動(~200ms 以内)と区別する。
+  assert first_delay >= 300
+
+  let killed2 = clock.now_ms()
+  process.kill(socket2)
+  let assert Ok(#(socket3, _)) = process.receive(starts, 3000)
+  let second_delay = clock.now_ms() - killed2
+  // 2 回目の異常終了は 500ms backoff に増える。
+  assert second_delay >= 500
+
+  process.kill(worker)
+  assert wait_until(fn() { !process.is_alive(worker) }, 2000)
+  process.kill(socket3)
+  Nil
 }
 
 const worker_toml = "[storage]\npath = \":memory:\"\n\n"
@@ -287,6 +367,70 @@ pub fn pending_batch_dropped_on_stop_and_manager_down_test() {
   resume(worker2)
   assert wait_until(fn() { !process.is_alive(worker2) }, 2000)
   assert process.receive(observed2, 100) == Error(Nil)
+  Nil
+}
+
+/// shutdown フラグが立っている状態で Stop / ManagerDown が届いた場合、
+/// 未 flush の pending batch を元の受信順で drop してから終了する。
+pub fn pending_batch_dropped_on_shutdown_stop_and_manager_down_test() {
+  let saved_shutdown = shutdown.is_shutting_down()
+  shutdown.set_shutting_down(False)
+
+  // Stop + shutdown: pending batch を drop コールバックへ渡す。
+  let observed = process.new_subject()
+  let resumed = process.new_subject()
+  let worker = start_test_worker(observed, resumed)
+  suspend(worker)
+  send_raw_string(worker, "b:1")
+  send_raw_string(worker, "b:2")
+  shutdown.set_shutting_down(True)
+  send_worker_stop(worker)
+  resume(worker)
+  assert wait_until(fn() { !process.is_alive(worker) }, 2000)
+  let assert Ok(Dropped(stop_items)) = process.receive(observed, 1000)
+  assert stop_items == ["b:1", "b:2"]
+  assert process.receive(observed, 50) == Error(Nil)
+  list.each([1, 2], fn(_) {
+    assert process.receive(resumed, 1000) == Ok(Nil)
+  })
+
+  // ManagerDown + shutdown: 同じく元の順序で drop する。
+  let observed2 = process.new_subject()
+  let resumed2 = process.new_subject()
+  let assert Ok(cfg) = config.parse_with(worker_toml, fn(_) { Error(Nil) })
+  let assert Ok(source) = config.find_source(cfg, "bus")
+  let ready = process.new_subject()
+  let manager =
+    process.spawn_unlinked(fn() {
+      let cmd_subject = process.new_subject()
+      process.send(ready, cmd_subject)
+      case process.receive(cmd_subject, 2000) {
+        Ok(target) -> {
+          send_raw_string(target, "b:3")
+          send_raw_string(target, "b:4")
+          Nil
+        }
+        Error(_) -> Nil
+      }
+    })
+  let assert Ok(cmd_subject) = process.receive(ready, 1000)
+  let worker2 =
+    process.spawn_unlinked(fn() {
+      source_worker.run(cfg, source, manager, test_ops(observed2, resumed2))
+    })
+  suspend(worker2)
+  process.send(cmd_subject, worker2)
+  assert wait_until(fn() { !process.is_alive(manager) }, 2000)
+  resume(worker2)
+  assert wait_until(fn() { !process.is_alive(worker2) }, 2000)
+  let assert Ok(Dropped(down_items)) = process.receive(observed2, 1000)
+  assert down_items == ["b:3", "b:4"]
+  assert process.receive(observed2, 50) == Error(Nil)
+  list.each([1, 2], fn(_) {
+    assert process.receive(resumed2, 1000) == Ok(Nil)
+  })
+
+  shutdown.set_shutting_down(saved_shutdown)
   Nil
 }
 

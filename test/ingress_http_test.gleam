@@ -15,8 +15,10 @@ import mist
 import simplifile
 import sqlight
 import vectum/config
+import vectum/config_store
 import vectum/ingress
 import vectum/metrics
+import vectum/registry
 import vectum/shutdown
 import vectum/storage
 
@@ -845,5 +847,129 @@ pub fn shutdown_rejects_new_post_and_drains_inflight_accept_test() {
   process.kill(store_pid)
   kill_subject(m.subject)
   remove_db(path)
+  Nil
+}
+
+fn get_packet(path: String) -> BitArray {
+  bit_array.from_string(
+    "GET "
+    <> path
+    <> " HTTP/1.1\r\n"
+    <> "host: 127.0.0.1\r\n"
+    <> "connection: close\r\n\r\n",
+  )
+}
+
+type SavedGlobals {
+  SavedGlobals(
+    live: Result(config.Config, Nil),
+    store: Result(storage.Store, Nil),
+    metrics: Result(metrics.Metrics, Nil),
+    shutdown: Bool,
+  )
+}
+
+fn save_globals() -> SavedGlobals {
+  let saved_shutdown = shutdown.is_shutting_down()
+  shutdown.set_shutting_down(False)
+  SavedGlobals(
+    live: config_store.current(),
+    store: registry.get_store(),
+    metrics: registry.get_metrics(),
+    shutdown: saved_shutdown,
+  )
+}
+
+fn restore_globals(saved: SavedGlobals) -> Nil {
+  case saved.live {
+    Ok(live) -> config_store.publish(live)
+    Error(_) -> config_store.clear()
+  }
+  case saved.store {
+    Ok(store) -> registry.put_store(store)
+    Error(_) -> Nil
+  }
+  case saved.metrics {
+    Ok(m) -> registry.put_metrics(m)
+    Error(_) -> Nil
+  }
+  shutdown.set_shutting_down(saved.shutdown)
+  Nil
+}
+
+fn registry_store_alive() -> Bool {
+  case registry.get_store_alive() {
+    Ok(_) -> True
+    Error(_) -> False
+  }
+}
+
+fn registry_metrics_alive() -> Bool {
+  case registry.get_metrics_alive() {
+    Ok(_) -> True
+    Error(_) -> False
+  }
+}
+
+fn start_registry_mist() -> #(Int, process.Pid) {
+  let port_subject = process.new_subject()
+  let assert Ok(started) =
+    ingress.service_from_registry()
+    |> mist.new
+    |> mist.after_start(fn(port, _scheme, _address) {
+      process.send(port_subject, port)
+      Nil
+    })
+    |> mist.bind("127.0.0.1")
+    |> mist.port(0)
+    |> mist.start
+  let assert Ok(port) = process.receive(port_subject, 5000)
+  #(port, started.pid)
+}
+
+/// `/health` はプロセス生存のみ、`/ready` は shutdown と live Store のみで
+/// 判定する。Metrics 停止・config snapshot 不在・Store 障害でも health は 200、
+/// ready は Store と shutdown に応じて 200/503 になる。
+pub fn health_and_ready_ignore_metrics_and_config_test() {
+  let saved = save_globals()
+  let assert Ok(store) = storage.start(":memory:")
+  let assert Ok(m) = metrics.start()
+  registry.put_store(store)
+  registry.put_metrics(m)
+  // config snapshot が解決できない状態でも health/ready は動く。
+  config_store.clear()
+
+  let #(port, server) = start_registry_mist()
+
+  // Metrics actor だけ停止: health 200、ready は live Store のみで 200。
+  kill_subject(m.subject)
+  assert wait_until(fn() { !registry_metrics_alive() }, 2000)
+  let health_dead_metrics = send_raw_fast(port, get_packet("/health"))
+  assert string.starts_with(status_line(health_dead_metrics), "HTTP/1.1 200")
+  let ready_dead_metrics = send_raw_fast(port, get_packet("/ready"))
+  assert string.starts_with(status_line(ready_dead_metrics), "HTTP/1.1 200")
+
+  // Store も停止: health は 200 のまま、ready は 503。
+  kill_subject(store.subject)
+  assert wait_until(fn() { !registry_store_alive() }, 2000)
+  let health_dead_store = send_raw_fast(port, get_packet("/health"))
+  assert string.starts_with(status_line(health_dead_store), "HTTP/1.1 200")
+  let ready_dead_store = send_raw_fast(port, get_packet("/ready"))
+  assert string.starts_with(status_line(ready_dead_store), "HTTP/1.1 503")
+
+  // Store が復旧しても shutdown 中は ready 503。
+  let assert Ok(store2) = storage.start(":memory:")
+  registry.put_store(store2)
+  assert wait_until(fn() { registry_store_alive() }, 2000)
+  let ready_live = send_raw_fast(port, get_packet("/ready"))
+  assert string.starts_with(status_line(ready_live), "HTTP/1.1 200")
+  shutdown.set_shutting_down(True)
+  let ready_shutting_down = send_raw_fast(port, get_packet("/ready"))
+  assert string.starts_with(status_line(ready_shutting_down), "HTTP/1.1 503")
+
+  process.unlink(server)
+  process.kill(server)
+  kill_subject(store2.subject)
+  restore_globals(saved)
   Nil
 }
