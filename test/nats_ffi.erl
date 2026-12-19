@@ -4,6 +4,7 @@
     start_on/1,
     start_silent/0,
     start_no_read/0,
+    start_no_read_active/0,
     start_auth_error/0,
     start_max_payload/1,
     start_no_pong/0,
@@ -20,6 +21,7 @@
     drop_connections/1,
     connections/1,
     active_connections/1,
+    handshakes/1,
     connects/1,
     subscribes/1,
     published/1,
@@ -49,6 +51,9 @@ start_silent() ->
 
 start_no_read() ->
     start_with(0, no_read).
+
+start_no_read_active() ->
+    start_with(0, no_read_active).
 
 start_auth_error() ->
     start_with(0, auth_error).
@@ -123,6 +128,9 @@ connections(Port) ->
 active_connections(Port) ->
     call(Port, active_connections).
 
+handshakes(Port) ->
+    call(Port, handshakes).
+
 connects(Port) ->
     call(Port, connects).
 
@@ -187,6 +195,7 @@ server_init(Starter, ListenPort, Mode) ->
         acceptor => Acceptor,
         conns => #{},
         accepted => 0,
+        handshakes => 0,
         connects => [],
         subscribes => [],
         published => [],
@@ -220,6 +229,10 @@ conn_entry(silent, Sock, Main) ->
 conn_entry(no_read, Sock, Main) ->
     _ = gen_tcp:send(Sock, info_frame({max_payload, 104_857_600})),
     conn_no_read_loop(Sock, Main);
+conn_entry(no_read_active, Sock, Main) ->
+    _ = gen_tcp:send(Sock, info_frame({max_payload, 104_857_600})),
+    _ = inet:setopts(Sock, [{active, once}]),
+    conn_no_read_handshake(Sock, Main, <<>>);
 conn_entry(auth_error, Sock, Main) ->
     conn_auth_error(Sock, Main);
 conn_entry(Mode, Sock, Main) ->
@@ -233,6 +246,10 @@ server_loop(State) ->
             server_loop(State#{
                 conns => Conns,
                 accepted => maps:get(accepted, State) + 1
+            });
+        {handshake_done, _ConnPid} ->
+            server_loop(State#{
+                handshakes => maps:get(handshakes, State) + 1
             });
         {connect_json, _ConnPid, Json} ->
             server_loop(State#{
@@ -271,6 +288,8 @@ handle_call(connections, State) ->
     {maps:get(accepted, State), State};
 handle_call(active_connections, State) ->
     {maps:size(maps:get(conns, State)), State};
+handle_call(handshakes, State) ->
+    {maps:get(handshakes, State), State};
 handle_call(connects, State) ->
     {lists:reverse(maps:get(connects, State)), State};
 handle_call(subscribes, State) ->
@@ -342,6 +361,37 @@ conn_no_read_loop(Sock, Main) ->
         Main ! {conn_closed, self()},
         ok
     end.
+
+%% Complete the NATS CONNECT+PING handshake (reply PONG), then stop reading
+%% so a later large publish blocks the client's send path.
+conn_no_read_handshake(Sock, Main, Buf) ->
+    receive
+        {tcp, Sock, Data} ->
+            Buf2 = <<Buf/binary, Data/binary>>,
+            case binary:match(Buf2, <<"\r\nPING\r\n">>) of
+                nomatch ->
+                    case Buf2 of
+                        <<"PING\r\n", _/binary>> ->
+                            conn_no_read_active_ready(Sock, Main);
+                        _ ->
+                            _ = inet:setopts(Sock, [{active, once}]),
+                            conn_no_read_handshake(Sock, Main, Buf2)
+                    end;
+                _ ->
+                    conn_no_read_active_ready(Sock, Main)
+            end;
+        {tcp_closed, Sock} ->
+            Main ! {conn_closed, self()},
+            ok;
+        {tcp_error, Sock, _} ->
+            Main ! {conn_closed, self()},
+            ok
+    end.
+
+conn_no_read_active_ready(Sock, Main) ->
+    _ = gen_tcp:send(Sock, <<"PONG\r\n">>),
+    Main ! {handshake_done, self()},
+    conn_no_read_loop(Sock, Main).
 
 conn_silent(Sock, Main) ->
     receive

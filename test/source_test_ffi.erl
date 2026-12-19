@@ -8,6 +8,7 @@
     range/2,
     repeat_binary/2,
     wait_tcp_send_timeout/2,
+    ipv6_tcp_roundtrip/0,
     send_raw_string/2,
     send_raw_int/2,
     send_worker_stop/1,
@@ -55,7 +56,74 @@ repeat_binary(Chunk, Times) when is_binary(Chunk), is_integer(Times),
                                 Times >= 0 ->
     binary:copy(Chunk, Times).
 
-%% Start a TCP listener that accepts and never reads, then verify that
+%% Connect through vectum_transport_ffi to an IPv6 loopback listener using
+%% a bracketed IPv6 broker URL and verify a round-trip on the socket.
+ipv6_tcp_roundtrip() ->
+    case gen_tcp:listen(
+        0,
+        [binary, {active, false}, {reuseaddr, true},
+         {ip, {0, 0, 0, 0, 0, 0, 0, 1}}]
+    ) of
+        {ok, Listen} ->
+            {ok, Port} = inet:port(Listen),
+            Broker = iolist_to_binary(
+                io_lib:format("nats://[::1]:~B", [Port])
+            ),
+            Acceptor = spawn(fun() ->
+                case gen_tcp:accept(Listen) of
+                    {ok, Sock} ->
+                        case gen_tcp:recv(Sock, 4, 2000) of
+                            {ok, <<"ping">>} ->
+                                _ = gen_tcp:send(Sock, <<"pong">>),
+                                ok;
+                            _ ->
+                                ok
+                        end,
+                        _ = gen_tcp:close(Sock);
+                    _ ->
+                        ok
+                end
+            end),
+            Result = case vectum_transport_ffi:parse_broker(
+                Broker, [{<<"nats">>, tcp, 4222}], 4222
+            ) of
+                {ok, Transport, Host, P} ->
+                    Cfg = #{transport => Transport, host => Host, port => P},
+                    case vectum_transport_ffi:connect_broker(Cfg, 1000, 1000) of
+                        {ok, tcp, Sock} ->
+                            Send = gen_tcp:send(Sock, <<"ping">>),
+                            Recv = case Send of
+                                ok -> gen_tcp:recv(Sock, 4, 2000);
+                                SendErr -> SendErr
+                            end,
+                            _ = gen_tcp:close(Sock),
+                            case Recv of
+                                {ok, <<"pong">>} ->
+                                    {ok, nil};
+                                Other ->
+                                    {error, iolist_to_binary(
+                                        io_lib:format("~0p", [Other])
+                                    )}
+                            end;
+                        {ok, OtherTr, Sock} ->
+                            _ = vectum_transport_ffi:close_sock(OtherTr, Sock),
+                            {error, iolist_to_binary(
+                                io_lib:format("unexpected transport ~p", [OtherTr])
+                            )};
+                        {error, Reason} ->
+                            {error, iolist_to_binary(io_lib:format("~0p", [Reason]))}
+                    end;
+                {error, Reason} ->
+                    {error, Reason}
+            end,
+            _ = gen_tcp:close(Listen),
+            exit(Acceptor, kill),
+            Result;
+        {error, Reason} ->
+            {error, iolist_to_binary(io_lib:format("~0p", [Reason]))}
+    end.
+
+%% Start a TCP listener that accepts and never reads, then verify
 %% vectum_transport_ffi connects with an explicit send_timeout/send_timeout_close
 %% and that a blocked send returns {error, timeout} within a bounded time.
 wait_tcp_send_timeout(SendTimeoutMs, SendPayload) ->

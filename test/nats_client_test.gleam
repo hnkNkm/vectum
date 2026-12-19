@@ -24,6 +24,15 @@ fn server_start_no_pong() -> Int
 @external(erlang, "nats_ffi", "start_publish_error")
 fn server_start_publish_error() -> Int
 
+@external(erlang, "nats_ffi", "start_ping_reply")
+fn server_start_ping_reply(bin: String) -> Int
+
+@external(erlang, "source_test_ffi", "bytes")
+fn raw_bytes(bytes: List(Int)) -> String
+
+@external(erlang, "source_test_ffi", "ipv6_tcp_roundtrip")
+fn ipv6_tcp_roundtrip() -> Result(Nil, String)
+
 @external(erlang, "nats_ffi", "start_ping_reply_parts")
 fn server_start_ping_reply_parts(first: String, second: String) -> Int
 
@@ -682,6 +691,53 @@ pub fn publish_exact_max_control_line_with_split_crlf_is_accepted_test() {
     nats_ffi.publish(broker(port), "", "", "", "out.events", "{}", 3000)
   server_stop(port)
   assert result == Ok(Nil)
+}
+
+pub fn source_invalid_utf8_server_err_reconnects_without_crash_test() {
+  flush_nats_events()
+  let port = server_start()
+  let assert Ok(pid) =
+    nats_ffi.source_start(
+      broker(port),
+      "",
+      "",
+      "",
+      "events.>",
+      "",
+      1024,
+      process.self(),
+    )
+  assert wait_until(fn() { server_active_connections(port) == 1 }, 3000)
+  let assert #("connected", _broker, _, _, _) = receive_nats_event(3000)
+
+  let raw = "-ERR 'Authorization " <> raw_bytes([0xff]) <> " Violation'\r\n"
+  let _ = server_send_raw(port, raw)
+  let assert #("error", reason, _, _, _) = receive_nats_event(3000)
+  assert string.starts_with(reason, "permanent: ")
+  assert string.contains(reason, "Authorization ? Violation")
+  assert wait_until(
+    fn() { server_connections(port) >= 2 && nats_ffi.source_is_alive(pid) },
+    3000,
+  )
+
+  nats_ffi.source_close(pid)
+  assert wait_until(fn() { !nats_ffi.source_is_alive(pid) }, 2000)
+  server_stop(port)
+  flush_nats_events()
+}
+
+pub fn publish_invalid_utf8_server_err_returns_protocol_error_test() {
+  let raw = "-ERR 'bad " <> raw_bytes([0xff]) <> "'\r\n"
+  let port = server_start_ping_reply(raw)
+  let result =
+    nats_ffi.publish(broker(port), "", "", "", "out.events", "{}", 1000)
+  server_stop(port)
+  let assert Error(publish_error.Retryable(reason)) = result
+  assert string.contains(reason, "protocol: bad ?")
+}
+
+pub fn transport_ipv6_literal_connects_test() {
+  assert ipv6_tcp_roundtrip() == Ok(Nil)
 }
 
 fn wait_until(cond: fn() -> Bool, timeout_ms: Int) -> Bool {
