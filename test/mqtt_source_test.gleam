@@ -1766,3 +1766,63 @@ pub fn batch_worker_panic_releases_guard_and_never_acks_test() {
   assert string.contains(logs, "message processing panicked")
   Nil
 }
+
+/// Metrics actor の再起動中でも Store が生存していれば MQTT source は
+/// QoS1 メッセージを永続化して PUBACK を返し、拒否もログのみで継続する。
+pub fn source_persists_and_pubacks_when_metrics_actor_is_unavailable_test() {
+  let saved = save_globals()
+  let port = server_start()
+  let routes =
+    "[[routes]]\n"
+    <> "name = \"ok\"\n"
+    <> "source = \"bus\"\n"
+    <> "event = \"ok\"\n"
+    <> "destinations = [\"http-out\"]\n"
+  let toml = base_toml(port, "sensors/#", 1, 60, 1024, routes)
+  let logs =
+    capture_output(fn() {
+      let assert Ok(#(_cfg, store, m, manager)) =
+        source_setup(port, "sensors/#", toml)
+      // Metrics actor だけを停止し、registry には死んだ handle を残す。
+      kill_subject(m.subject)
+      assert wait_until(
+        fn() {
+          case registry.get_metrics_alive() {
+            Error(_) -> True
+            Ok(_) -> False
+          }
+        },
+        2000,
+      )
+
+      server_publish_qos(
+        port,
+        "sensors/ok",
+        "{\"type\":\"ok\",\"n\":1}",
+        1,
+        False,
+      )
+      assert wait_until(
+        fn() {
+          event_count(store) == 1 && list.length(server_pubacks(port)) == 1
+        },
+        4000,
+      )
+      let assert Ok([stored]) = storage.call_list_events(store, None, None, 10)
+      assert event.get_path(stored.data, "n") == Ok(event.Int(1))
+
+      // 恒久的な拒否も Metrics 不在で拒否ログを出し PUBACK して継続する。
+      server_publish_qos(port, "sensors/bad", "{\"type\":\"other\"}", 1, False)
+      assert await_log("mqtt_message_rejected", 3000)
+      assert wait_until(fn() { list.length(server_pubacks(port)) == 2 }, 3000)
+      assert event_count(store) == 1
+
+      source_teardown(manager, store, m, saved, port)
+      Nil
+    })
+  assert string.contains(logs, "event_accepted")
+  assert string.contains(logs, "event_rejected")
+  assert string.contains(logs, "mqtt_message_rejected")
+  assert !string.contains(logs, "storage unavailable")
+  Nil
+}

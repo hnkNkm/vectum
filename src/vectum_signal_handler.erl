@@ -14,6 +14,16 @@ init([ShutdownFun, ReloadFun]) ->
         shutting_down => false
     }}.
 
+%% OTP 既定の erl_signal_handler を外した後も SIGUSR1 / SIGQUIT の
+%% 標準挙動(それぞれ crash dump 付き halt / 通常 halt)を維持する。
+%% erl_signal_handler.erl と同じく erlang:halt("Received SIGUSR1") は
+%% "Received SIGUSR1" をスローガンに持つ crash dump を書き出す。
+handle_event(sigusr1, State) ->
+    erlang:halt("Received SIGUSR1"),
+    {ok, State};
+handle_event(sigquit, State) ->
+    erlang:halt(),
+    {ok, State};
 %% 二重配送でも shutdown シーケンスは一度だけ走らせる。
 %% 完了後は halt するため、生存中の重複は無視でよい。
 handle_event(Signal, State = #{shutting_down := false, shutdown := Fun})

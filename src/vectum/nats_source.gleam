@@ -18,7 +18,6 @@ import vectum/config.{
 }
 import vectum/id
 import vectum/ingest
-import vectum/metrics
 import vectum/nats_ffi
 import vectum/registry
 import vectum/source_event
@@ -119,7 +118,6 @@ fn handle_event(
 type PendingAccept {
   PendingAccept(
     store: storage.Store,
-    metrics: metrics.Metrics,
     subject: String,
     accepted: accept.Accepted,
   )
@@ -148,6 +146,9 @@ fn handle_batch(
   events: List(source_event.NatsEvent),
 ) -> Nil {
   let source_name = state.source.name
+  // Metrics actor は再起動中でも永続化を止めない。Store のみ必須で、
+  // 計測は生存していれば記録し、不在なら省略する。
+  let available_metrics = source_worker.optional_metrics()
   let accepted =
     list.fold(events, [], fn(acc, event) {
       case event {
@@ -167,19 +168,16 @@ fn handle_batch(
             Ok(source) ->
               case source.adapter {
                 NatsSource(queue_group:, ..) ->
-                  case
-                    registry.get_store_alive(),
-                    registry.get_metrics_alive()
-                  {
-                    Ok(store), Ok(metrics) -> {
+                  case registry.get_store_alive() {
+                    Ok(store) -> {
                       let planned = string.byte_size(payload)
                       case planned > live_config.server.max_body_bytes {
                         True -> {
-                          source_worker.reject_with_metrics(
+                          source_worker.reject_with_optional_metrics(
                             source_worker.Nats,
                             source_name,
                             subject,
-                            metrics,
+                            available_metrics,
                             413,
                             "payload size exceeded",
                           )
@@ -199,11 +197,11 @@ fn handle_batch(
                             )
                           case normalized {
                             Error(accept.Reject(status, reason)) -> {
-                              source_worker.reject_with_metrics(
+                              source_worker.reject_with_optional_metrics(
                                 source_worker.Nats,
                                 source_name,
                                 subject,
-                                metrics,
+                                available_metrics,
                                 status,
                                 reason,
                               )
@@ -212,7 +210,6 @@ fn handle_batch(
                             Ok(accepted_event) -> [
                               PendingAccept(
                                 store:,
-                                metrics:,
                                 subject:,
                                 accepted: accepted_event,
                               ),
@@ -222,7 +219,7 @@ fn handle_batch(
                         }
                       }
                     }
-                    _, _ -> {
+                    Error(_) -> {
                       source_worker.log_storage_unavailable(
                         source_worker.Nats,
                         source_name,
@@ -250,9 +247,10 @@ fn handle_batch(
     |> list.reverse()
   case accepted {
     [] -> Nil
-    [PendingAccept(store:, metrics:, ..), ..] -> {
+    [PendingAccept(store:, ..), ..] -> {
       let items = list.map(accepted, fn(item) { item.accepted })
-      let results = ingest.persist_many(store, metrics, items)
+      let results =
+        ingest.persist_many_optional(store, available_metrics, items)
       log_batch_persist_failures(source_name, accepted, results)
     }
   }

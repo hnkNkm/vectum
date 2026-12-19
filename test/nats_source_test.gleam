@@ -23,6 +23,9 @@ import vectum/storage
 @external(erlang, "log_capture_ffi", "capture")
 fn capture_output(body: fn() -> Nil) -> String
 
+@external(erlang, "log_capture_ffi", "await_log")
+fn await_log(pattern: String, timeout_ms: Int) -> Bool
+
 @external(erlang, "source_test_ffi", "bytes")
 fn raw_bytes(bytes: List(Int)) -> String
 
@@ -1182,5 +1185,52 @@ pub fn batch_mixed_persistence_and_rejections_preserve_metadata_test() {
   assert string.contains(logs, "invalid json")
   assert string.contains(logs, "no matching routes")
   assert string.contains(logs, "event_accepted")
+  Nil
+}
+
+/// Metrics actor の再起動中(死んだ handle が registry に残る状態)でも、
+/// Store が生存していれば NATS source は受理・永続化・拒否ログを継続する。
+pub fn source_persists_when_metrics_actor_is_unavailable_test() {
+  let saved = save_globals()
+  let port = server_start()
+  let routes =
+    "[[routes]]\n"
+    <> "name = \"ok\"\n"
+    <> "source = \"bus\"\n"
+    <> "event = \"ok\"\n"
+    <> "destinations = [\"http-out\"]\n"
+  let toml = base_toml(port, "events.>", "", 1024, routes)
+  let logs =
+    capture_output(fn() {
+      let assert Ok(#(_cfg, store, m, manager)) = source_setup(port, toml)
+      // Metrics actor だけを停止し、registry には死んだ handle を残す。
+      kill_subject(m.subject)
+      assert wait_until(
+        fn() {
+          case registry.get_metrics_alive() {
+            Error(_) -> True
+            Ok(_) -> False
+          }
+        },
+        2000,
+      )
+
+      let _ = server_publish(port, "events.ok", "{\"type\":\"ok\",\"n\":1}")
+      assert wait_until(fn() { event_count(store) == 1 }, 4000)
+      let assert Ok([stored]) = storage.call_list_events(store, None, None, 10)
+      assert event.get_path(stored.data, "n") == Ok(event.Int(1))
+
+      // 拒否経路も Metrics 不在でログを出して継続する。
+      let _ = server_publish(port, "events.no-route", "{\"type\":\"other\"}")
+      assert await_log("nats_message_rejected", 3000)
+      assert event_count(store) == 1
+
+      source_teardown(manager, store, m, saved, port)
+      Nil
+    })
+  assert string.contains(logs, "event_accepted")
+  assert string.contains(logs, "event_rejected")
+  assert string.contains(logs, "nats_message_rejected")
+  assert !string.contains(logs, "storage unavailable")
   Nil
 }

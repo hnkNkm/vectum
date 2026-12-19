@@ -32,21 +32,35 @@ pub fn service(
   fn(req) { handle_connection(config, store, metrics, req) }
 }
 
-/// Supervisor 配下で使うサービス。config は live snapshot、store / metrics は
-/// registry から毎リクエスト冒頭で 1 回ずつ読み出す。actor の再起動や設定
-/// hot reload が起きても、1 リクエスト内では同じスナップショットを使う。
+/// Supervisor 配下で使うサービス。
+/// `/health` はプロセス生存のみ(liveness)なので config/store/metrics を解決せず
+/// 常に 200 を返す。`/ready` は shutdown フラグと live Store のみで判定し、
+/// Metrics や config snapshot の再起動・再読込に依存しない。その他のパスは
+/// 従来どおり config / store / metrics を毎リクエスト冒頭で 1 回ずつ読み出す。
 pub fn service_from_registry() -> fn(Request(Connection)) ->
   Response(ResponseData) {
-  fn(req) {
-    case
-      config_store.current(),
-      registry.get_store_alive(),
-      registry.get_metrics_alive()
-    {
-      Ok(config), Ok(store), Ok(metrics) ->
-        handle_connection(config, store, metrics, req)
-      _, _, _ -> starting()
+  fn(req: Request(Connection)) {
+    case req.method, req.path {
+      http.Get, "/health" -> text(200, "ok\n")
+      http.Get, "/ready" -> ready_from_registry()
+      _, _ ->
+        case
+          config_store.current(),
+          registry.get_store_alive(),
+          registry.get_metrics_alive()
+        {
+          Ok(config), Ok(store), Ok(metrics) ->
+            handle_connection(config, store, metrics, req)
+          _, _, _ -> starting()
+        }
     }
+  }
+}
+
+fn ready_from_registry() -> Response(ResponseData) {
+  case registry.get_store_alive() {
+    Ok(store) -> ready(store)
+    Error(_) -> text(503, "not ready\n")
   }
 }
 
