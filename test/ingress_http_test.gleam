@@ -12,6 +12,7 @@ import gleam/list
 import gleam/option.{None}
 import gleam/string
 import mist
+import mist/internal/http as mist_http
 import simplifile
 import sqlight
 import vectum/config
@@ -37,6 +38,36 @@ fn send_raw_late(
   first: BitArray,
   second: BitArray,
   delay_ms: Int,
+) -> #(BitArray, Bool)
+
+@external(erlang, "http_ffi", "send_h2_request")
+fn send_h2_request(
+  port: Int,
+  headers: List(#(String, String)),
+  body: BitArray,
+) -> #(BitArray, Bool)
+
+@external(erlang, "http_ffi", "h2_has_rst_stream")
+fn h2_has_rst_stream(
+  response: BitArray,
+  stream_id: Int,
+  expected_error: Int,
+) -> Bool
+
+@external(erlang, "http_ffi", "send_h2_reset_then_valid_request")
+fn send_h2_reset_then_valid_request(
+  port: Int,
+  duplicate_headers: List(#(String, String)),
+  first_body: BitArray,
+  valid_headers: List(#(String, String)),
+  second_body: BitArray,
+) -> #(BitArray, Bool)
+
+@external(erlang, "http_ffi", "send_h2_data_on_stream")
+fn send_h2_data_on_stream(
+  port: Int,
+  stream_id: Int,
+  body: BitArray,
 ) -> #(BitArray, Bool)
 
 const toml = "
@@ -313,6 +344,54 @@ pub fn validate_content_length_headers_test() {
     == Error(ingress.InvalidContentLength)
 }
 
+pub fn stream_body_reader_is_bounded_and_handles_chunks_test() {
+  let body = "{\"type\":\"ping\"}"
+  let first_chunk = "{\"type\":"
+  let second_chunk = "\"ping\"}"
+
+  // HTTP/2 Stream 経路: 複数チャンクを宣言長ちょうどまで結合する。
+  let chunks = process.new_subject()
+  let selector = process.new_selector() |> process.select(chunks)
+  process.send(chunks, bit_array.from_string(first_chunk))
+  process.send(chunks, bit_array.from_string(second_chunk))
+  assert ingress.read_stream_body(selector, <<>>, string.byte_size(body))
+    == Ok(bit_array.from_string(body))
+
+  // 既受信データと残りチャンクを連結する。
+  let chunks2 = process.new_subject()
+  let selector2 = process.new_selector() |> process.select(chunks2)
+  process.send(chunks2, bit_array.from_string(second_chunk))
+  assert ingress.read_stream_body(
+      selector2,
+      bit_array.from_string(first_chunk),
+      string.byte_size(body),
+    )
+    == Ok(bit_array.from_string(body))
+
+  // 宣言長を超えるチャンクは拒否する。
+  let chunks3 = process.new_subject()
+  let selector3 = process.new_selector() |> process.select(chunks3)
+  process.send(chunks3, bit_array.from_string(body <> "x"))
+  assert ingress.read_stream_body(selector3, <<>>, string.byte_size(body))
+    == Error(ingress.InvalidContentLength)
+
+  // 既受信データが宣言長を超える場合は selector を読まずに拒否する。
+  assert ingress.read_stream_body(
+      process.new_selector(),
+      bit_array.from_string(body <> "x"),
+      string.byte_size(body),
+    )
+    == Error(ingress.InvalidContentLength)
+
+  // 既受信データが宣言長ちょうどならそのまま返す。
+  assert ingress.read_stream_body(
+      process.new_selector(),
+      bit_array.from_string(body),
+      string.byte_size(body),
+    )
+    == Ok(bit_array.from_string(body))
+}
+
 pub fn missing_content_length_is_rejected_without_persist_test() {
   let #(port, store, m, server) = started_server_full(toml)
   let response = send_raw_fast(port, raw_post_packet([], ping_body))
@@ -452,9 +531,8 @@ pub fn multiple_content_length_values_in_one_header_are_rejected_test() {
 }
 
 pub fn duplicate_content_length_headers_do_not_500_test() {
-  // mist は parse 時に同名ヘッダを Dict で潰すため、ハンドラからは最後の
-  // 値だけが見える。ここでは後の値が不正なケースで 400 を確認する
-  // (複数値リスト自体の拒否は validate_content_length_headers_test で検証)。
+  // vendor した Mist の parse_headers が重複 Content-Length を解析段階で
+  // 拒否する(不正値・等値・衝突値すべて 400 + connection: close、ボディ未読)。
   let #(port, store, m, server) = started_server_full(toml)
   let response =
     send_raw_fast(
@@ -471,12 +549,9 @@ pub fn duplicate_content_length_headers_do_not_500_test() {
   stop_test_server(server, store, m)
 }
 
-pub fn equal_duplicate_content_length_headers_residual_test() {
-  // Mist 6.0.3 の mist/internal/http.gleam:94-106 は parse_headers で同名
-  // ヘッダを Dict に insert し、:340-343 で dict.to_list して
-  // Request.headers を作る(last wins)。そのため ingress には最後の 1 値
-  // しか届かず、等しい重複 Content-Length は単一の有効ヘッダと区別できない。
-  // このテストは現状の振る舞い (202 で受理) を残存制約として記録する。
+pub fn equal_duplicate_content_length_headers_are_rejected_test() {
+  // vendor した Mist の parse_headers が、等しい重複 Content-Length も
+  // Dict で潰す前に解析段階で拒否する。ingress は呼ばれず 400 + close。
   let #(port, store, m, server) = started_server_full(toml)
   let response =
     send_raw_fast(
@@ -486,15 +561,16 @@ pub fn equal_duplicate_content_length_headers_residual_test() {
         ping_body,
       ),
     )
-  assert string.starts_with(status_line(response), "HTTP/1.1 202")
-  assert event_count(store) == 1
+  assert string.starts_with(status_line(response), "HTTP/1.1 400")
+  assert_connection_close_header(response)
+  assert !string.contains(response_text(response), "202 Accepted")
+  assert event_count(store) == 0
   stop_test_server(server, store, m)
 }
 
-pub fn conflicting_duplicate_content_length_headers_residual_test() {
-  // 同じく last-wins で潰れるため、最後の値がボディ長と一致する衝突重複
-  // Content-Length は ingress から検出できない。ここでは最後の 15 が採用され
-  // 202 で受理される現状を残存制約として記録する。
+pub fn conflicting_duplicate_content_length_headers_are_rejected_test() {
+  // 最後の値がボディ長と一致する衝突重複 Content-Length も、Mist の
+  // parse_headers が解析段階で拒否し 400 + close とする。
   let #(port, store, m, server) = started_server_full(toml)
   let response =
     send_raw_fast(
@@ -504,15 +580,16 @@ pub fn conflicting_duplicate_content_length_headers_residual_test() {
         ping_body,
       ),
     )
-  assert string.starts_with(status_line(response), "HTTP/1.1 202")
-  assert event_count(store) == 1
+  assert string.starts_with(status_line(response), "HTTP/1.1 400")
+  assert_connection_close_header(response)
+  assert !string.contains(response_text(response), "202 Accepted")
+  assert event_count(store) == 0
   stop_test_server(server, store, m)
 }
 
 pub fn duplicate_transfer_encoding_headers_are_rejected_test() {
-  // Mist は重複 Transfer-Encoding も Dict で last-wins に潰すが、任意の
-  // Transfer-Encoding ヘッダを拒否するため、後に identity が残っても
-  // chunked を隠して受理される経路はない(chunked 値は従来どおり 413)。
+  // vendor した Mist の parse_headers は重複 Transfer-Encoding を
+  // 解析段階で拒否する(同一値も異なる値も 400 + connection: close)。
   let #(port, store, m, server) = started_server_full(toml)
   let chunked_response =
     send_raw_fast(
@@ -522,7 +599,7 @@ pub fn duplicate_transfer_encoding_headers_are_rejected_test() {
         ping_body,
       ),
     )
-  assert string.starts_with(status_line(chunked_response), "HTTP/1.1 413")
+  assert string.starts_with(status_line(chunked_response), "HTTP/1.1 400")
   assert_connection_close_header(chunked_response)
 
   let hidden_chunked_response =
@@ -542,6 +619,76 @@ pub fn duplicate_transfer_encoding_headers_are_rejected_test() {
   stop_test_server(server, store, m)
 }
 
+pub fn has_duplicate_framing_headers_detects_case_insensitive_duplicates_test() {
+  assert !mist_http.has_duplicate_framing_headers([])
+  assert !mist_http.has_duplicate_framing_headers([#("content-length", "15")])
+  assert !mist_http.has_duplicate_framing_headers([
+    #("content-length", "15"),
+    #("transfer-encoding", "chunked"),
+  ])
+  assert mist_http.has_duplicate_framing_headers([
+    #("content-length", "15"),
+    #("Content-Length", "15"),
+  ])
+  assert mist_http.has_duplicate_framing_headers([
+    #("content-length", "5"),
+    #("content-length", "15"),
+  ])
+  assert mist_http.has_duplicate_framing_headers([
+    #("transfer-encoding", "chunked"),
+    #("Transfer-Encoding", "identity"),
+  ])
+}
+
+pub fn duplicate_framing_headers_are_rejected_over_http2_test() {
+  let #(port, store, m, server) = started_server_full(toml)
+  let body = bit_array.from_string(ping_body)
+  let cases: List(List(#(String, String))) = [
+    [#("content-length", "15"), #("content-length", "15")],
+    [#("content-length", "5"), #("content-length", "15")],
+    [#("transfer-encoding", "chunked"), #("transfer-encoding", "chunked")],
+    [#("transfer-encoding", "chunked"), #("transfer-encoding", "identity")],
+  ]
+  list.each(cases, fn(headers) {
+    let #(response, _closed) = send_h2_request(port, headers, body)
+    // RST_STREAM (type 3, length 4), stream 1, PROTOCOL_ERROR (1).
+    assert h2_has_rst_stream(response, 1, 1)
+  })
+  assert event_count(store) == 0
+  stop_test_server(server, store, m)
+}
+
+pub fn reset_stream_ignores_late_frames_and_keeps_connection_usable_test() {
+  let #(port, store, m, server) = started_server_full(toml)
+  let body = bit_array.from_string(ping_body)
+  let #(response, closed) =
+    send_h2_reset_then_valid_request(
+      port,
+      [#("content-length", "15"), #("content-length", "15")],
+      body,
+      [#("content-length", int.to_string(string.byte_size(ping_body)))],
+      body,
+    )
+  // stream 1 の重複ヘッダは RST_STREAM で拒否され、その後続 DATA と
+  // WINDOW_UPDATE は接続を壊さず無視される。同じ接続の stream 3 は
+  // 正常に受理・永続化され、接続も開いたままになる。
+  assert h2_has_rst_stream(response, 1, 1)
+  assert !closed
+  assert wait_until(fn() { event_count(store) == 1 }, 3000)
+  stop_test_server(server, store, m)
+}
+
+pub fn unknown_http2_stream_data_still_errors_connection_test() {
+  let #(port, store, m, server) = started_server_full(toml)
+  let #(_response, closed) =
+    send_h2_data_on_stream(port, 7, bit_array.from_string(ping_body))
+  // ローカルで RST_STREAM していない未知ストリームへの DATA は従来どおり
+  // プロトコルエラーとして接続を閉じる。
+  assert closed
+  assert event_count(store) == 0
+  stop_test_server(server, store, m)
+}
+
 pub fn framing_errors_close_connection_and_ignore_delayed_pipelined_request_test() {
   // フレーミングエラーのヘッダだけを先に送り、後から body を装った有効な
   // 次リクエストを送る。connection: close で切断されるため、次リクエストは
@@ -556,6 +703,16 @@ pub fn framing_errors_close_connection_and_ignore_delayed_pipelined_request_test
     #([#("content-length", big_len)], "HTTP/1.1 413"),
     #([#("transfer-encoding", "chunked")], "HTTP/1.1 413"),
     #([#("transfer-encoding", "gzip")], "HTTP/1.1 400"),
+    #([#("content-length", "15"), #("Content-Length", "15")], "HTTP/1.1 400"),
+    #([#("content-length", "5"), #("content-length", "15")], "HTTP/1.1 400"),
+    #(
+      [#("transfer-encoding", "chunked"), #("transfer-encoding", "chunked")],
+      "HTTP/1.1 400",
+    ),
+    #(
+      [#("transfer-encoding", "chunked"), #("transfer-encoding", "identity")],
+      "HTTP/1.1 400",
+    ),
   ]
   list.each(cases, fn(test_case) {
     let #(headers, expected_status) = test_case

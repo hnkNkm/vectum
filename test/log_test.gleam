@@ -188,6 +188,33 @@ pub fn sync_log_level_filter_and_level_names_test() {
   reset_log()
 }
 
+pub fn lifecycle_info_bypasses_level_filter_sync_test() {
+  reset_log()
+  log.configure(config.LogConfig(config.Error, False, 1024))
+  let logs =
+    capture_output(fn() {
+      log.debug([#("msg", "filtered_debug")])
+      log.info([#("msg", "filtered_info")])
+      log.warn([#("msg", "filtered_warn")])
+      log.lifecycle_info([#("msg", "config_reloaded"), #("count", "2")])
+      log.error([#("msg", "normal_error")])
+    })
+  assert !string.contains(logs, "filtered_debug")
+  assert !string.contains(logs, "filtered_info")
+  assert !string.contains(logs, "filtered_warn")
+  assert count_occurrences(logs, "\"msg\":\"config_reloaded\"") == 1
+  assert count_occurrences(logs, "\n") == 2
+  // lifecycle_info も通常の info と同じ JSON 形式・level 名で出力する。
+  assert string.contains(logs, "{\"level\":\"info\",\"time\":\"")
+  assert string.contains(
+    logs,
+    "\",\"msg\":\"config_reloaded\",\"count\":\"2\"}\n{\"level\":\"error\"",
+  )
+  // 通常ログのレベルは変わらず error のまま。
+  assert string.contains(logs, "\"msg\":\"normal_error\"")
+  reset_log()
+}
+
 pub fn sync_flush_is_noop_true_test() {
   reset_log()
   log.configure(config.LogConfig(config.Info, False, 1024))
@@ -380,6 +407,87 @@ pub fn async_fallback_sync_when_logger_unavailable_or_dead_test() {
   assert string.contains(dead_logs, "\"msg\":\"fallback_dead_worker\"")
   assert count_occurrences(dead_logs, "\n") == 1
   log.clear_worker()
+  reset_log()
+}
+
+pub fn lifecycle_info_async_honors_queue_worker_fallback_and_drops_test() {
+  reset_log()
+  let logs =
+    capture_output(fn() {
+      // error 閾値でも lifecycle info は async 経路で出力される。
+      log.configure(config.LogConfig(config.Error, True, 2))
+      // worker 未登録時は同期フォールバックし、失わない。
+      log.lifecycle_info([#("msg", "lifecycle_no_worker")])
+      assert queue_count() == 0
+      assert dropped_count() == 0
+
+      let assert Ok(actor.Started(pid:, ..)) = log_worker.start_supervised()
+      suspend(pid)
+      log.lifecycle_info([#("msg", "lifecycle_queued_1")])
+      log.lifecycle_info([#("msg", "lifecycle_queued_2")])
+      assert queue_count() == 2
+      // queue_limit=2 を超える 3 件目は drop-new。
+      log.lifecycle_info([#("msg", "lifecycle_dropped")])
+      assert queue_count() == 2
+      assert dropped_count() == 1
+      // 通常の info/warn は error 閾値で引き続き抑制される。
+      log.info([#("msg", "filtered_info")])
+      log.warn([#("msg", "filtered_warn")])
+      assert queue_count() == 2
+
+      resume(pid)
+      assert log.flush(2000) == True
+      assert queue_count() == 0
+      assert dropped_count() == 0
+      stop_logger(pid)
+    })
+  assert count_occurrences(logs, "\n") == 4
+  assert string.contains(logs, "\"msg\":\"lifecycle_no_worker\"")
+  assert string.contains(logs, "\"msg\":\"lifecycle_queued_1\"")
+  assert string.contains(logs, "\"msg\":\"lifecycle_queued_2\"")
+  assert !string.contains(logs, "lifecycle_dropped")
+  assert !string.contains(logs, "filtered_info")
+  assert !string.contains(logs, "filtered_warn")
+  assert count_occurrences(logs, "\"level\":\"info\",\"time\":\"") == 3
+  assert string.contains(logs, "{\"level\":\"warn\",\"time\":\"")
+  assert string.contains(logs, "\",\"msg\":\"log_dropped\",\"count\":\"1\"}")
+  let assert Ok(#(_before_no_worker, after_no_worker)) =
+    string.split_once(logs, "\"msg\":\"lifecycle_no_worker\"")
+  let assert Ok(#(_before_queued1, after_queued1)) =
+    string.split_once(after_no_worker, "\"msg\":\"lifecycle_queued_1\"")
+  let assert Ok(#(between_queue, after_queue2)) =
+    string.split_once(after_queued1, "\"msg\":\"lifecycle_queued_2\"")
+  assert !string.contains(between_queue, "log_dropped")
+  assert string.contains(after_queued1, "\"msg\":\"lifecycle_queued_2\"")
+  assert string.contains(after_queue2, "\"msg\":\"log_dropped\"")
+  reset_log()
+}
+
+pub fn lifecycle_info_async_keeps_fifo_order_with_normal_records_test() {
+  reset_log()
+  let logs =
+    capture_output(fn() {
+      log.configure(config.LogConfig(config.Warn, True, 8))
+      let assert Ok(actor.Started(pid:, ..)) = log_worker.start_supervised()
+      log.lifecycle_info([#("msg", "lifecycle_before")])
+      log.info([#("msg", "normal_info_filtered")])
+      log.warn([#("msg", "normal_warn_between")])
+      log.lifecycle_info([#("msg", "lifecycle_after")])
+      assert log.flush(2000) == True
+      stop_logger(pid)
+    })
+  assert count_occurrences(logs, "\n") == 3
+  assert !string.contains(logs, "normal_info_filtered")
+  assert string.contains(logs, "\"msg\":\"lifecycle_before\"")
+  assert string.contains(logs, "\"msg\":\"normal_warn_between\"")
+  assert string.contains(logs, "\"msg\":\"lifecycle_after\"")
+  let assert Ok(#(_before_lifecycle, after_lifecycle)) =
+    string.split_once(logs, "\"msg\":\"lifecycle_before\"")
+  let assert Ok(#(between_warn, after_warn)) =
+    string.split_once(after_lifecycle, "\"msg\":\"normal_warn_between\"")
+  assert !string.contains(between_warn, "lifecycle_after")
+  assert string.contains(after_warn, "\"msg\":\"lifecycle_after\"")
+  assert count_occurrences(logs, "\"level\":\"info\",\"time\":\"") == 2
   reset_log()
 }
 

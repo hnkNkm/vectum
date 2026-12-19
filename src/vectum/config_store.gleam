@@ -222,18 +222,20 @@ pub fn reload_with(
   }
 }
 
-/// live snapshot を差し替えた後、旧 `[log]` 設定のまま成功を記録してから
-/// 新しい `[log]` 設定を適用する。新しい level が warn/error でも
-/// `config_reloaded` (info) が消えず、戻り時点では新設定が適用済みになる。
+/// live snapshot を差し替え、新しい `[log]` 設定を適用してから
+/// レベル非依存の lifecycle info 経路で `config_reloaded` を記録する。
+/// これにより旧/新の level が warn/error でも成功ログが必ず 1 回出て、
+/// 戻り時点で新 `[log]` 設定が適用済みになる。sync/async・queue_limit・
+/// worker fallback・ドロップ会計は新設定に従う。
 fn complete_reload(path: String, next: Config) -> Result(Config, ReloadError) {
   publish(next)
-  log_reloaded(path, next)
   log.configure(next.log)
+  log_reloaded(path, next)
   Ok(next)
 }
 
 fn log_reloaded(path: String, config: Config) -> Nil {
-  log.info([
+  log.lifecycle_info([
     #("msg", "config_reloaded"),
     #("config", path),
     #("sources", int.to_string(list.length(config.sources))),

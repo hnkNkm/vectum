@@ -223,9 +223,10 @@ fn is_chunked(headers: List(#(String, String))) -> Bool {
   })
 }
 
-/// 任意の Transfer-Encoding ヘッダを検出する。Mist は同名ヘッダを Dict で
-/// 潰すため、重複した Transfer-Encoding の最後の値が非 chunked でも
-/// ヘッダ自体は残り、ここで保守的に拒否できる(400)。
+/// 任意の Transfer-Encoding ヘッダを検出する。重複した Transfer-Encoding は
+/// vendor した Mist が HTTP/1 は parse_headers で 400、HTTP/2 は RST_STREAM
+/// で拒否するが、単一の非 chunked Transfer-Encoding も未対応としてここで
+/// 400 にする。
 fn has_transfer_encoding(headers: List(#(String, String))) -> Bool {
   list.any(headers, fn(header) {
     string.lowercase(header.0) == "transfer-encoding"
@@ -330,7 +331,9 @@ fn read_initial_body(
   }
 }
 
-fn read_stream_body(
+/// HTTP/2 Stream ボディの有界読み取り (`read_body_exact` の Stream 分岐)。
+/// Selector ベースの単体テスト境界として公開する。
+pub fn read_stream_body(
   selector: process.Selector(BitArray),
   initial: BitArray,
   content_length: Int,

@@ -468,10 +468,9 @@ pub fn migrate(conn: sqlight.Connection) -> Result(Nil, sqlight.Error) {
   )
 }
 
-/// table に text 列が無ければ `alter_sql` で追加する。複数プロセスが同時に
-/// migrate して pragma 確認後に競合 ALTER した場合、SQLite の
-/// "duplicate column name" を冪等成功として扱う。それ以外のエラーはそのまま返す。
-/// `table` / `column` は内部の固定識別子のみを渡す(SQL 断片を外部入力から作らない)。
+/// table に text 列が無ければ `alter_sql` で追加する。`ensure_column` の
+/// text 列向け wrapper。`table` / `column` は内部の固定識別子のみを渡す
+/// (SQL 断片を外部入力から作らない)。
 pub fn ensure_text_column(
   conn: sqlight.Connection,
   table: String,
@@ -482,43 +481,60 @@ pub fn ensure_text_column(
 }
 
 /// table に任意の列が無ければ `alter_sql` で追加する。複数プロセスが同時に
-/// migrate して pragma 確認後に競合 ALTER した場合、SQLite の
-/// "duplicate column name" を冪等成功として扱う。それ以外のエラーはそのまま返す。
+/// migrate して pragma 確認後に競合 ALTER した場合は、ALTER エラー時に
+/// `pragma table_info(table)` を再確認し、対象列が存在すれば冪等成功とみなす。
+/// 対象列が無い場合や再確認クエリ自体が失敗した場合は元の ALTER エラーを返す。
+/// エラーメッセージの文字列・ロケールには依存しない。
 pub fn ensure_column(
   conn: sqlight.Connection,
   table: String,
   column: String,
   alter_sql: String,
 ) -> Result(Nil, sqlight.Error) {
-  use columns <- result.try(
-    sqlight.query(
-      "pragma table_info(" <> table <> ")",
-      on: conn,
-      with: [],
-      expecting: {
-        use name <- decode.field(1, decode.string)
-        decode.success(name)
-      },
-    ),
-  )
+  use columns <- result.try(table_columns(conn, table))
   case list.contains(columns, column) {
     True -> Ok(Nil)
     False ->
       case sqlight.exec(alter_sql, conn) {
         Ok(_) -> Ok(Nil)
         Error(error) ->
-          case is_duplicate_column_error(error) {
-            True -> Ok(Nil)
-            False -> Error(error)
-          }
+          ensure_column_after_alter_error(column, error, fn() {
+            table_columns(conn, table)
+          })
       }
   }
 }
 
-fn is_duplicate_column_error(error: sqlight.Error) -> Bool {
-  case error {
-    sqlight.SqlightError(message: message, ..) ->
-      string.contains(string.lowercase(message), "duplicate column name")
+fn table_columns(
+  conn: sqlight.Connection,
+  table: String,
+) -> Result(List(String), sqlight.Error) {
+  sqlight.query(
+    "pragma table_info(" <> table <> ")",
+    on: conn,
+    with: [],
+    expecting: {
+      use name <- decode.field(1, decode.string)
+      decode.success(name)
+    },
+  )
+}
+
+/// ALTER 失敗後に再取得した列一覧から結果を判定する。対象列が追加済みなら
+/// 競合追加として冪等成功、無ければ再取得自体が失敗した場合も含めて元の
+/// ALTER エラーをそのまま返す。
+pub fn ensure_column_after_alter_error(
+  column: String,
+  alter_error: sqlight.Error,
+  recheck: fn() -> Result(List(String), sqlight.Error),
+) -> Result(Nil, sqlight.Error) {
+  case recheck() {
+    Ok(columns) ->
+      case list.contains(columns, column) {
+        True -> Ok(Nil)
+        False -> Error(alter_error)
+      }
+    Error(_) -> Error(alter_error)
   }
 }
 

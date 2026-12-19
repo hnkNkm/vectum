@@ -1,0 +1,29 @@
+Mist 6.0.3
+Copyright (c) the Mist contributors
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Vendored from the Hex package mist 6.0.3
+(https://hex.pm/packages/mist, https://github.com/rawhat/mist)
+as a local path dependency (gleam.toml: mist = { path = "vendor/mist" }).
+Only the Gleam/FFI sources required to build the dependency are included.
+
+Local Vectum modifications:
+- src/mist/internal/http.gleam: parse_headers rejects duplicate
+  Content-Length and duplicate Transfer-Encoding headers (case-insensitive)
+  with the DuplicateFramingHeader decode error before Dict insertion can
+  collapse them last-wins. has_duplicate_framing_headers provides the same
+  case-insensitive check for raw header lists (HTTP/2).
+- src/mist/internal/handler.gleam: maps DuplicateFramingHeader to HTTP 400
+  with Connection: close and Content-Length: 0 before reading any body.
+- src/mist/internal/http2/handler.gleam: after HPACK decoding, rejects
+  duplicate Content-Length / Transfer-Encoding headers before
+  stream.make_request can fold them last-wins; sends RST_STREAM
+  PROTOCOL_ERROR on that stream and keeps the HPACK context updated without
+  creating a stream or invoking the application handler. Locally reset stream
+  IDs are tracked (bounded to the most recent 256) so late/in-flight DATA,
+  WINDOW_UPDATE, and HEADERS on those streams are ignored instead of tearing
+  down the connection; ignored DATA still updates connection-level receive
+  window/flow control and emits connection WINDOW_UPDATE as usual.
+- src/mist/internal/http2/stream.gleam: accepts standard leading-colon HTTP/2
+  pseudo-headers (:method, :scheme, :path, :authority) in addition to the
+  bare names Mist previously matched.

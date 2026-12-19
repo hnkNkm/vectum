@@ -19,7 +19,7 @@
   read 失敗・TOML 構文エラー・設定検証エラー・secret 環境変数の欠落・
   immutable 設定の変更はすべて失敗として扱い、旧設定を完全に維持したまま
   処理を継続する。
-- 成功時は `config_reloaded`、失敗時は `config_reload_failed`
+- 成功時は `config_reloaded`(新 `[log]` 適用後の `log.lifecycle_info` で level しきい値に関係なく info 出力)、失敗時は `config_reload_failed`
   (`reason` は `invalid_config` / `immutable_change` / `reloader_unavailable`)
   の構造化 JSON ログを出す。secret の値はログに出さない。失敗要求は
   `config_reload_failures_total` にも計上する(Metrics actor が無い場合は no-op、#111)。
@@ -60,7 +60,7 @@
 - `[delivery]` 全体(`max_attempts` / backoff / `timeout_ms` / `jitter` /
   `concurrency`)。
 - `[retention]` 全体。
-- `[log]` 全体(`level` / `async` / `queue_limit`)。成功時は publish 後に旧 `[log]` 設定のまま `config_reloaded` を記録してから新しい `[log]` 設定を適用する。旧レベルが `warn` / `error` の場合、info の `config_reloaded` は旧フィルタで抑制され得る。戻り時点で新 `[log]` は適用済み。失敗・immutable 拒否時は旧 log 設定を維持する(#110)。
+- `[log]` 全体(`level` / `async` / `queue_limit`)。成功時は publish → 新しい `[log]` 設定を `log.configure(next.log)` で適用 → `log.lifecycle_info` で `config_reloaded` (info) を記録する。`lifecycle_info` はレベルしきい値だけを迂回するため旧/新 level が `warn` / `error` でも出力され、新設定の sync/async・queue_limit・worker fallback・ドロップ会計・JSON 形式・FIFO を共有する(async queue 満杯時は通常ログ同様 drop-new 対象)。戻り時点で新 `[log]` は適用済み。失敗・immutable 拒否時は旧 log 設定を維持する(#110)。
 - `[server].max_body_bytes`。
 - 未知キーの warning(再計算される)。
 
@@ -237,7 +237,7 @@ queue_limit = 1024  # 1..65536(既定 1024)
 同期へ切り替え、worker が停止・suspend 中で 200ms 内に排水できない場合は、後続の同期書き出しが
 同じ worker のキュー末尾へ同期レコードを積んで順序を保つ(worker 不在時は直接同期出力)。同期モードの
 書き出しも旧予約が残る場合は最大 200ms 待ち、`flush` は worker を排水したうえで timeout まで
-`queue_count()==0` をポーリングし、保留が無くなったときだけ True を返す。shutdown は `shutdown_complete`
+`queue_count()==0` をポーリングし、保留が無くなったときだけ True を返す。producer が `try_reserve` 後 `process.send(Record)` 前に死亡すると所有者不明の予約が logger worker 再起動まで残り得るが、sync/configure/flush は 200ms 上限でブロックせず `flush` は False を返す。shutdown は `shutdown_complete`
 の後、残り猶予の範囲(`min(remaining_ms, 2000)`)で flush する。`[log]` は hot reload
 可能で、部分ローダー(`load_replay` / `load_retention` / `load_storage_path`)は解釈しない。
 詳細は [observability.md](./observability.md)。

@@ -246,11 +246,13 @@ queue_limit = 1024  # 1..65536(既定 1024)
   live worker を排水して timeout まで `queue_count()==0` をポーリングし、保留が無くなった
   ときだけ True を返す。producer が最終 async 確認後 `process.send(Record)` 前に 200ms 超
   停止する場合は、旧予約が残る間 `flush` は False を返し、上限時間を超えて進んだ同期書き出しと
-  後から届く旧レコードの順序が逆転し得る既知の残存制約がある。
+  後から届く旧レコードの順序が逆転し得る既知の残存制約がある。また producer が `try_reserve` 後
+  `process.send(Record)` 前に死亡すると所有者不明の予約が logger worker 再起動まで残り得るが、
+  sync/configure/flush は 200ms 上限でブロックせず `flush` は False を返す。
 - shutdown は drain 後に `shutdown_complete` を記録し、残り猶予の範囲
   (`min(remaining_ms, 2000)`)で非同期ログを flush してから halt する。
-- SIGHUP hot reload で `[log]` を変更できる。成功時は config publish 後に旧 `[log]` 設定のまま
-  `config_reloaded` を記録してから新しい `[log]` 設定を適用し、失敗・immutable 拒否時は旧設定を維持する(旧レベルが warn/error なら `config_reloaded` は旧フィルタで抑制され得る)。
+- SIGHUP hot reload で `[log]` を変更できる。成功時は config publish → 新 `[log]` 設定を適用 →
+  `log.lifecycle_info` で `config_reloaded` (info) を記録する(level しきい値対象外で旧/新 level が warn/error でも出力され、新設定の sync/async・queue_limit・worker fallback・ドロップ会計・FIFO を共有)。失敗・immutable 拒否時は旧設定を維持する。
 
 ## Storage RPC の期限とキャンセル
 
@@ -282,7 +284,7 @@ docker kill --signal=HUP <container>
   `server.port` / `storage.path`)の変更では旧設定を維持して処理を継続し、
   `config_reload_failed` ログを出す。
 - 成功時は `config_reloaded` ログが出る。どちらも構造化 JSON の stdout ログで
-  確認できる。secret の値はログに出ない。`config_reloaded` は publish 後に旧 `[log]` 設定のまま記録してから新しい `[log]` 設定を適用する(旧レベルが `warn` / `error` だと info の `config_reloaded` は旧フィルタで抑制され得る。戻り時点で新設定は適用済み)。失敗時は旧 log 設定を維持する(#110)。
+  確認できる。secret の値はログに出ない。`config_reloaded` は publish → 新 `[log]` 設定適用後に `log.lifecycle_info` で記録する(info 固定・レベルしきい値対象外なので旧/新レベルが `warn` / `error` でも出力される)。新設定の sync/async・queue_limit・worker fallback・ドロップ会計・FIFO を共有し、async キュー満杯時は通常ログ同様 drop-new 対象。失敗時は旧 log 設定を維持する(#110)。
 - 失敗してもプロセスは旧設定で動き続ける。設定ファイルを修正して再度 SIGHUP を
   送る。immutable 設定を変更する場合だけプロセスを再起動する。
 - reload 中も既存 Event / Delivery は維持される。削除した Destination を参照する
