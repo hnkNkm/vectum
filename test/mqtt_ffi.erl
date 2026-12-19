@@ -8,6 +8,7 @@
     start_no_puback/0,
     start_connack_code/1,
     start_publish_before_suback/3,
+    start_publish_before_suback_frames/1,
     stop/1,
     publish_qos/5,
     publish_fragmented/6,
@@ -64,7 +65,28 @@ start_connack_code(Code) when is_integer(Code), Code >= 0, Code =< 255 ->
 
 start_publish_before_suback(Topic, Payload, Qos)
   when is_binary(Topic), is_binary(Payload), is_integer(Qos) ->
-    start_with(0, {pre_suback_publish, Topic, Payload, Qos}).
+    start_publish_before_suback_frames([{Topic, Payload, Qos}]).
+
+start_publish_before_suback_frames(Frames) when is_list(Frames) ->
+    start_with(0, {pre_suback_publishes, Frames}).
+
+pre_suback_frames(Frames) ->
+    {_, Reversed} = lists:foldl(
+        fun({Topic, Payload, Qos}, {Id, Acc}) ->
+            PacketId = case Qos > 0 of
+                true -> Id;
+                false -> 0
+            end,
+            Frame = encode_publish(Topic, Payload, Qos, false, PacketId),
+            {next_pre_suback_id(Id), [Frame | Acc]}
+        end,
+        {1, []},
+        Frames
+    ),
+    lists:reverse(Reversed).
+
+next_pre_suback_id(65535) -> 1;
+next_pre_suback_id(Id) -> Id + 1.
 
 start_with(ListenPort, Mode) ->
     ensure_table(),
@@ -537,18 +559,12 @@ handle_connect(Body, _Flags, Sock, Main, Mode, St) ->
                                         Sock,
                                         <<16#20, 2, 0, ConnackCode:8>>
                                     );
-                                {pre_suback_publish, PreTopic, PrePayload,
-                                 PreQos} ->
+                                {pre_suback_publishes, PreFrames} ->
                                     _ = gen_tcp:send(Sock, <<16#20, 2, 0, 0>>),
-                                    PreId = case PreQos > 0 of
-                                        true -> 1;
-                                        false -> 0
-                                    end,
-                                    PreFrame = encode_publish(
-                                        PreTopic, PrePayload, PreQos, false,
-                                        PreId
-                                    ),
-                                    _ = gen_tcp:send(Sock, PreFrame);
+                                    _ = gen_tcp:send(
+                                        Sock,
+                                        pre_suback_frames(PreFrames)
+                                    );
                                 silent ->
                                     ok
                             end;
@@ -577,7 +593,7 @@ handle_subscribe(Body, _Flags, Sock, Main, Mode, St) ->
                         no_puback ->
                             _ = gen_tcp:send(Sock, <<16#90, 3, PacketId:16/big,
                                                     ReqQos:8>>);
-                        {pre_suback_publish, _, _, _} ->
+                        {pre_suback_publishes, _} ->
                             _ = gen_tcp:send(Sock, <<16#90, 3, PacketId:16/big,
                                                     ReqQos:8>>);
                         _ ->

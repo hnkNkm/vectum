@@ -31,6 +31,11 @@ fn server_start_publish_before_suback(
   qos: Int,
 ) -> Int
 
+@external(erlang, "mqtt_ffi", "start_publish_before_suback_frames")
+fn server_start_publish_before_suback_frames(
+  frames: List(#(String, String, Int)),
+) -> Int
+
 @external(erlang, "mqtt_ffi", "stop")
 fn server_stop(port: Int) -> Nil
 
@@ -176,6 +181,110 @@ pub fn source_accepts_publish_before_suback_and_acks_qos1_test() {
   assert server_connections(port) == 1
   mqtt_ffi.source_close(pid)
   assert wait_until(fn() { server_active_connections(port) == 0 }, 2000)
+  server_stop(port)
+  flush_events()
+}
+
+pub fn source_accepts_multiple_publishes_before_suback_test() {
+  flush_events()
+  let port =
+    server_start_publish_before_suback_frames([
+      #("sensors/pre", "m-1", 0),
+      #("sensors/pre", "m-2", 0),
+      #("sensors/pre", "m-3", 0),
+    ])
+  let assert Ok(pid) =
+    mqtt_ffi.source_start(
+      broker(port),
+      "",
+      "",
+      "",
+      "sensors/#",
+      0,
+      60,
+      1024,
+      process.self(),
+    )
+  let assert #("connected", _broker, _, _, _, _, _, _) =
+    receive_event_erlang("connected", 3000)
+  list.each(["m-1", "m-2", "m-3"], fn(expected) {
+    let assert #("message", topic, payload, qos, retain, packet_id, size, gen) =
+      receive_event_erlang("message", 3000)
+    assert topic == "sensors/pre"
+    assert payload == expected
+    assert qos == 0
+    assert retain == 0
+    assert packet_id == 0
+    assert size == string.byte_size(expected)
+    assert gen > 0
+  })
+  assert server_connections(port) == 1
+  assert server_active_connections(port) == 1
+  assert server_pubacks(port) == []
+
+  mqtt_ffi.source_close(pid)
+  assert wait_until(fn() { server_active_connections(port) == 0 }, 2000)
+  server_stop(port)
+  flush_events()
+}
+
+pub fn source_rejects_pre_suback_publish_buffer_over_byte_cap_test() {
+  flush_events()
+  let large = repeat_binary("x", 40_000)
+  let port =
+    server_start_publish_before_suback_frames([
+      #("sensors/pre", large, 0),
+      #("sensors/pre", large, 0),
+    ])
+  let assert Ok(pid) =
+    mqtt_ffi.source_start(
+      broker(port),
+      "",
+      "",
+      "",
+      "sensors/#",
+      0,
+      60,
+      1024,
+      process.self(),
+    )
+  let assert #("error", reason, _, _, _, _, _, _) =
+    receive_event_erlang("error", 3000)
+  assert string.starts_with(reason, "protocol: ")
+  assert string.contains(reason, "pre-SUBACK")
+
+  mqtt_ffi.source_close(pid)
+  assert wait_until(fn() { !mqtt_ffi.source_is_alive(pid) }, 2000)
+  server_stop(port)
+  flush_events()
+}
+
+pub fn source_rejects_too_many_pre_suback_publishes_test() {
+  flush_events()
+  let frames =
+    list.map(int_range(1, 1025), fn(n) {
+      #("sensors/pre", "m-" <> int.to_string(n), 0)
+    })
+  let port = server_start_publish_before_suback_frames(frames)
+  let assert Ok(pid) =
+    mqtt_ffi.source_start(
+      broker(port),
+      "",
+      "",
+      "",
+      "sensors/#",
+      0,
+      60,
+      1024,
+      process.self(),
+    )
+  let assert #("error", reason, _, _, _, _, _, _) =
+    receive_event_erlang("error", 3000)
+  assert string.starts_with(reason, "protocol: ")
+  assert string.contains(reason, "pre-SUBACK")
+
+  mqtt_ffi.source_close(pid)
+  assert wait_until(fn() { !mqtt_ffi.source_is_alive(pid) }, 2000)
   server_stop(port)
   flush_events()
 }

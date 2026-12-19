@@ -726,6 +726,72 @@ pub fn source_invalid_utf8_server_err_reconnects_without_crash_test() {
   flush_nats_events()
 }
 
+pub fn source_large_valid_utf8_server_err_is_handled_linearly_test() {
+  flush_nats_events()
+  let port = server_start()
+  let assert Ok(pid) =
+    nats_ffi.source_start(
+      broker(port),
+      "",
+      "",
+      "",
+      "events.>",
+      "",
+      1024,
+      process.self(),
+    )
+  assert wait_until(fn() { server_active_connections(port) == 1 }, 3000)
+  let assert #("connected", _broker, _, _, _) = receive_nats_event(3000)
+
+  let length = 1_048_576 - 5
+  let payload = repeat_binary("x", length)
+  let raw = "-ERR " <> payload <> "\r\n"
+  let started = now_ms()
+  let _ = server_send_raw(port, raw)
+  let assert #("error", reason, _, _, _) = receive_nats_event(5000)
+  let elapsed = now_ms() - started
+  assert reason == "protocol: " <> payload
+  assert elapsed < 3000
+
+  nats_ffi.source_close(pid)
+  assert wait_until(fn() { !nats_ffi.source_is_alive(pid) }, 2000)
+  server_stop(port)
+  flush_nats_events()
+}
+
+pub fn source_large_invalid_utf8_server_err_is_handled_linearly_test() {
+  flush_nats_events()
+  let port = server_start()
+  let assert Ok(pid) =
+    nats_ffi.source_start(
+      broker(port),
+      "",
+      "",
+      "",
+      "events.>",
+      "",
+      1024,
+      process.self(),
+    )
+  assert wait_until(fn() { server_active_connections(port) == 1 }, 3000)
+  let assert #("connected", _broker, _, _, _) = receive_nats_event(3000)
+
+  let length = 1_048_576 - 5
+  let payload = repeat_binary(raw_bytes([0xff]), length)
+  let raw = "-ERR " <> payload <> "\r\n"
+  let started = now_ms()
+  let _ = server_send_raw(port, raw)
+  let assert #("error", reason, _, _, _) = receive_nats_event(5000)
+  let elapsed = now_ms() - started
+  assert reason == "protocol: " <> repeat_binary("?", length)
+  assert elapsed < 3000
+
+  nats_ffi.source_close(pid)
+  assert wait_until(fn() { !nats_ffi.source_is_alive(pid) }, 2000)
+  server_stop(port)
+  flush_nats_events()
+}
+
 pub fn publish_invalid_utf8_server_err_returns_protocol_error_test() {
   let raw = "-ERR 'bad " <> raw_bytes([0xff]) <> "'\r\n"
   let port = server_start_ping_reply(raw)

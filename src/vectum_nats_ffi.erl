@@ -787,15 +787,52 @@ clean_text(_) ->
 
 %% Replace invalid UTF-8 bytes with ASCII '?' so malformed server -ERR
 %% lines map to normal protocol/auth errors instead of crashing the parser.
-sanitize_utf8(Bin) ->
-    sanitize_utf8(Bin, <<>>).
+%% Scan valid runs with binary matching and emit slices; batch consecutive
+%% invalid bytes into one count before building the replacement binary.
+%% Total work and retained memory are linear in the input size.
+sanitize_utf8(Bin) when is_binary(Bin) ->
+    case sanitize_utf8_scan(Bin, Bin, 0, 0, 0, []) of
+        [Only] -> Only;
+        Chunks -> iolist_to_binary(Chunks)
+    end.
 
-sanitize_utf8(<<>>, Acc) ->
-    Acc;
-sanitize_utf8(<<C/utf8, Rest/binary>>, Acc) ->
-    sanitize_utf8(Rest, <<Acc/binary, C/utf8>>);
-sanitize_utf8(<<_Bad, Rest/binary>>, Acc) ->
-    sanitize_utf8(Rest, <<Acc/binary, $?>>).
+%% Rest is the unread suffix of Original at byte offset Pos.
+%% Start is the offset of the current un-emitted valid run; QCount is the
+%% number of consecutive invalid bytes seen after that run (or before the
+%% next valid run). Acc holds completed chunks in reverse output order.
+sanitize_utf8_scan(<<>>, Original, Pos, Start, QCount, Acc) ->
+    Acc1 = case Pos > Start of
+        true -> [binary:part(Original, Start, Pos - Start) | Acc];
+        false -> Acc
+    end,
+    Acc2 = case QCount > 0 of
+        true -> [question_bytes(QCount) | Acc1];
+        false -> Acc1
+    end,
+    lists:reverse(Acc2);
+sanitize_utf8_scan(<<C/utf8, Rest/binary>>, Original, Pos, Start, QCount, Acc) ->
+    {Start1, Acc1} = case QCount > 0 of
+        true -> {Pos, [question_bytes(QCount) | Acc]};
+        false -> {Start, Acc}
+    end,
+    NextPos = Pos + utf8_byte_size(C),
+    sanitize_utf8_scan(Rest, Original, NextPos, Start1, 0, Acc1);
+sanitize_utf8_scan(<<_Bad, Rest/binary>>, Original, Pos, Start, QCount, Acc) ->
+    {Start1, Acc1, QCount1} = case Pos > Start of
+        true ->
+            {Pos + 1, [binary:part(Original, Start, Pos - Start) | Acc], 1};
+        false ->
+            {Pos + 1, Acc, QCount + 1}
+    end,
+    sanitize_utf8_scan(Rest, Original, Pos + 1, Start1, QCount1, Acc1).
+
+utf8_byte_size(C) when C =< 16#7F -> 1;
+utf8_byte_size(C) when C =< 16#7FF -> 2;
+utf8_byte_size(C) when C =< 16#FFFF -> 3;
+utf8_byte_size(_) -> 4.
+
+question_bytes(1) -> <<"?">>;
+question_bytes(Count) -> binary:copy(<<"?">>, Count).
 
 parse_non_negative_int(Bin) ->
     try binary_to_integer(Bin) of
