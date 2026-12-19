@@ -147,13 +147,68 @@ fn start_manager(
   dropped: process.Subject(List(String)),
   panic_on_drop: Bool,
 ) -> source_manager.Manager {
+  start_manager_with_adapter(test_adapter(blocked, dropped, panic_on_drop))
+}
+
+fn manager_config() -> config.Config {
   let assert Ok(cfg) = config.parse_with(manager_toml, fn(_) { Error(Nil) })
+  cfg
+}
+
+fn start_manager_with_adapter(
+  adapter: source_manager.Adapter,
+) -> source_manager.Manager {
   let assert Ok(started) =
-    source_manager.start_supervised(
-      cfg,
-      test_adapter(blocked, dropped, panic_on_drop),
+    source_manager.start_supervised(manager_config(), adapter)
+  started.data
+}
+
+fn start_manager_with_tracker(
+  adapter: source_manager.Adapter,
+  spawn_tracker: source_manager.TrackerSpawner,
+) -> source_manager.Manager {
+  let assert Ok(started) =
+    source_manager.start_supervised_with_tracker(
+      manager_config(),
+      adapter,
+      spawn_tracker,
     )
   started.data
+}
+
+fn recording_adapter(
+  blocked: process.Subject(process.Subject(Nil)),
+  dropped: process.Subject(List(String)),
+  spawned: process.Subject(process.Pid),
+) -> source_manager.Adapter {
+  source_manager.Adapter(
+    kind: source_worker.Nats,
+    sources: fn(cfg) { config.nats_sources(cfg) },
+    broker_of: fn(source) {
+      source_worker.broker_of(source_worker.Nats, source)
+    },
+    spawn_worker: fn(run_config, source, manager_pid) {
+      let pid =
+        process.spawn_unlinked(fn() {
+          source_worker.run(
+            run_config,
+            source,
+            manager_pid,
+            test_ops(blocked, dropped, False),
+          )
+        })
+      process.send(spawned, pid)
+      pid
+    },
+    stop_worker: fn(pid) { send_worker_stop(pid) },
+  )
+}
+
+fn drain(subject: process.Subject(a)) -> Nil {
+  case process.receive(subject, 0) {
+    Ok(_) -> drain(subject)
+    Error(_) -> Nil
+  }
 }
 
 fn wait_until(cond: fn() -> Bool, timeout_ms: Int) -> Bool {
@@ -335,6 +390,234 @@ pub fn source_worker_exit_releases_and_restart_retracks_task_test() {
 
   stop_and_wait(manager)
   assert wait_until(fn() { shutdown.active_tasks() == baseline }, 2000)
+  shutdown.set_shutting_down(saved_shutdown)
+  Nil
+}
+
+fn blocking_sources_adapter(
+  blocked: process.Subject(process.Subject(Nil)),
+  sources_returned: process.Subject(Nil),
+  spawned: process.Subject(process.Pid),
+) -> source_manager.Adapter {
+  source_manager.Adapter(
+    kind: source_worker.Nats,
+    sources: fn(cfg) {
+      let release = process.new_subject()
+      process.send(blocked, release)
+      let _ = process.receive(release, 2000)
+      process.send(sources_returned, Nil)
+      config.nats_sources(cfg)
+    },
+    broker_of: fn(source) {
+      source_worker.broker_of(source_worker.Nats, source)
+    },
+    spawn_worker: fn(_run_config, _source, _manager_pid) {
+      let pid =
+        process.spawn_unlinked(fn() {
+          process.sleep(100)
+          Nil
+        })
+      process.send(spawned, pid)
+      pid
+    },
+    stop_worker: fn(pid) { send_worker_stop(pid) },
+  )
+}
+
+/// reconcile 冒頭の shutdown 確認後に sources がブロックしている間に shutdown が
+/// 完了しても、start_worker の guard 内再確認で worker を起動・計上しない。
+pub fn shutdown_before_worker_start_skips_spawn_test() {
+  let saved_shutdown = shutdown.is_shutting_down()
+  shutdown.set_shutting_down(False)
+  let baseline = shutdown.active_tasks()
+  let base_accepts = shutdown.active_accepts()
+  let blocked = process.new_subject()
+  let sources_returned = process.new_subject()
+  let spawned = process.new_subject()
+  let manager =
+    start_manager_with_adapter(blocking_sources_adapter(
+      blocked,
+      sources_returned,
+      spawned,
+    ))
+  let assert Ok(release) = process.receive(blocked, 1000)
+  assert shutdown.active_tasks() == baseline
+  assert shutdown.active_accepts() == base_accepts
+
+  shutdown.set_shutting_down(True)
+  assert shutdown.draining_complete()
+  shutdown.wait_for_drain(monotonic_ms() + 200)
+
+  process.send(release, Nil)
+  let assert Ok(Nil) = process.receive(sources_returned, 1000)
+  // GetWorkers RPC は進行中 reconcile の完了後に応答する。
+  assert source_manager.worker_pids(manager) == []
+  assert process.receive(spawned, 50) == Error(Nil)
+  assert shutdown.active_tasks() == baseline
+  assert shutdown.active_accepts() == base_accepts
+  assert shutdown.draining_complete()
+
+  stop_and_wait(manager)
+  shutdown.set_shutting_down(saved_shutdown)
+  Nil
+}
+
+/// tracker 起動前(accept guard 保持中)に shutdown が始まっても drain は guard を
+/// 待ち、開始済み worker の停止・tracker の枠解放まで完了しない。
+pub fn shutdown_waits_for_admitted_start_and_tracker_guard_test() {
+  let saved_shutdown = shutdown.is_shutting_down()
+  shutdown.set_shutting_down(False)
+  let baseline = shutdown.active_tasks()
+  let base_accepts = shutdown.active_accepts()
+  let blocked = process.new_subject()
+  let dropped = process.new_subject()
+  let spawned = process.new_subject()
+  let tracker_blocked = process.new_subject()
+  let spawner: source_manager.TrackerSpawner = fn(body) {
+    let release = process.new_subject()
+    process.send(tracker_blocked, release)
+    let _ = process.receive(release, 2000)
+    Ok(process.spawn_unlinked(body))
+  }
+  let manager =
+    start_manager_with_tracker(
+      recording_adapter(blocked, dropped, spawned),
+      spawner,
+    )
+  let assert Ok(release) = process.receive(tracker_blocked, 1000)
+  // tracker 未起動でも manager が accept guard を保持している。
+  assert shutdown.active_tasks() == baseline
+  assert shutdown.active_accepts() == base_accepts + 1
+  assert !shutdown.draining_complete()
+
+  shutdown.set_shutting_down(True)
+  assert shutdown.active_tasks() == baseline
+  assert shutdown.active_accepts() == base_accepts + 1
+  assert !shutdown.draining_complete()
+
+  let drain_started = process.new_subject()
+  let drain_done = process.new_subject()
+  let _ =
+    process.spawn_unlinked(fn() {
+      process.send(drain_started, Nil)
+      shutdown.wait_for_drain(monotonic_ms() + 2000)
+      process.send(drain_done, Nil)
+      Nil
+    })
+  let assert Ok(Nil) = process.receive(drain_started, 1000)
+  assert process.receive(drain_done, 100) == Error(Nil)
+
+  process.send(release, Nil)
+  let assert Ok(worker) = process.receive(spawned, 1000)
+  assert wait_until(fn() { shutdown.active_tasks() == baseline + 1 }, 1000)
+  assert !shutdown.draining_complete()
+
+  // manager の次 tick が Stop を送り、worker 終了と tracker 解放まで待つ。
+  let assert Ok(Nil) = process.receive(drain_done, 3000)
+  assert shutdown.draining_complete()
+  assert wait_until(fn() { !process.is_alive(worker) }, 1000)
+  assert shutdown.active_tasks() == baseline
+  assert shutdown.active_accepts() == base_accepts
+
+  stop_and_wait(manager)
+  shutdown.set_shutting_down(saved_shutdown)
+  Nil
+}
+
+/// tracker 起動関数の失敗では task 枠も worker も作られず、manager は生存する。
+pub fn tracker_spawn_failure_keeps_no_task_or_worker_test() {
+  let saved_shutdown = shutdown.is_shutting_down()
+  shutdown.set_shutting_down(False)
+  let baseline = shutdown.active_tasks()
+  let base_accepts = shutdown.active_accepts()
+  let sources_checked = process.new_subject()
+  let spawned = process.new_subject()
+  let adapter =
+    source_manager.Adapter(
+      kind: source_worker.Nats,
+      sources: fn(cfg) {
+        process.send(sources_checked, Nil)
+        config.nats_sources(cfg)
+      },
+      broker_of: fn(source) {
+        source_worker.broker_of(source_worker.Nats, source)
+      },
+      spawn_worker: fn(_run_config, _source, _manager_pid) {
+        let pid = process.spawn_unlinked(fn() { Nil })
+        process.send(spawned, pid)
+        pid
+      },
+      stop_worker: fn(pid) { send_worker_stop(pid) },
+    )
+  let manager = start_manager_with_tracker(adapter, fn(_body) { Error(Nil) })
+  let assert Ok(Nil) = process.receive(sources_checked, 1000)
+  stop_and_wait(manager)
+  drain(sources_checked)
+  assert process.receive(spawned, 50) == Error(Nil)
+  assert shutdown.active_tasks() == baseline
+  assert shutdown.active_accepts() == base_accepts
+  assert shutdown.draining_complete()
+  shutdown.set_shutting_down(saved_shutdown)
+  Nil
+}
+
+/// worker spawn が panic しても tracker が枠を解放し、manager は再試行可能なまま。
+pub fn worker_spawn_failure_releases_tracker_slot_test() {
+  let saved_shutdown = shutdown.is_shutting_down()
+  shutdown.set_shutting_down(False)
+  let baseline = shutdown.active_tasks()
+  let base_accepts = shutdown.active_accepts()
+  let attempted = process.new_subject()
+  let adapter =
+    source_manager.Adapter(
+      kind: source_worker.Nats,
+      sources: fn(cfg) { config.nats_sources(cfg) },
+      broker_of: fn(source) {
+        source_worker.broker_of(source_worker.Nats, source)
+      },
+      spawn_worker: fn(_run_config, _source, _manager_pid) {
+        process.send(attempted, Nil)
+        panic as "worker spawn boom"
+      },
+      stop_worker: fn(_pid) { Nil },
+    )
+  let manager = start_manager_with_adapter(adapter)
+  let assert Ok(Nil) = process.receive(attempted, 1000)
+  stop_and_wait(manager)
+  drain(attempted)
+  assert wait_until(fn() { shutdown.active_tasks() == baseline }, 1000)
+  assert shutdown.active_accepts() == base_accepts
+  assert shutdown.draining_complete()
+  shutdown.set_shutting_down(saved_shutdown)
+  Nil
+}
+
+/// manager が死亡しても tracker が枠を解放し、管理下 worker も停止する。
+pub fn manager_death_releases_tracker_slot_and_stops_worker_test() {
+  let saved_shutdown = shutdown.is_shutting_down()
+  shutdown.set_shutting_down(False)
+  let baseline = shutdown.active_tasks()
+  let base_accepts = shutdown.active_accepts()
+  let blocked = process.new_subject()
+  let dropped = process.new_subject()
+  let spawned = process.new_subject()
+  let manager =
+    start_manager_with_adapter(recording_adapter(blocked, dropped, spawned))
+  let assert Ok(worker) = process.receive(spawned, 1000)
+  assert wait_until(fn() { shutdown.active_tasks() == baseline + 1 }, 1000)
+  // GetWorkers RPC で start 時の accept guard 解放後であることを確認する。
+  assert wait_until(
+    fn() { list.length(source_manager.worker_pids(manager)) == 1 },
+    1000,
+  )
+  assert shutdown.active_accepts() == base_accepts
+  let assert Ok(manager_pid) = source_manager.manager_pid(manager)
+  process.unlink(manager_pid)
+  process.kill(manager_pid)
+
+  assert wait_until(fn() { shutdown.active_tasks() == baseline }, 2000)
+  assert wait_until(fn() { !process.is_alive(worker) }, 1000)
+  assert shutdown.active_accepts() == base_accepts
   shutdown.set_shutting_down(saved_shutdown)
   Nil
 }
