@@ -31,6 +31,7 @@ import vectum/event
 import vectum/hmac
 import vectum/ingress
 import vectum/log
+import vectum/log_worker
 import vectum/metrics
 import vectum/registry
 import vectum/shutdown
@@ -42,6 +43,18 @@ fn capture_output(body: fn() -> Nil) -> String
 
 @external(erlang, "vectum_log_ffi", "config_get")
 fn log_config_ffi() -> #(Int, Bool, Int)
+
+@external(erlang, "vectum_log_ffi", "queue_count")
+fn queue_count() -> Int
+
+@external(erlang, "vectum_log_ffi", "dropped_count")
+fn dropped_count() -> Int
+
+@external(erlang, "process_ffi", "suspend")
+fn suspend(pid: process.Pid) -> Nil
+
+@external(erlang, "process_ffi", "resume")
+fn resume(pid: process.Pid) -> Nil
 
 @external(erlang, "process_ffi", "links")
 fn process_links(pid: process.Pid) -> List(process.Pid)
@@ -200,6 +213,10 @@ fn prepare_path(name: String) -> String {
 fn write_file(path: String, text: String) -> Nil {
   let assert Ok(_) = simplifile.write(path, text)
   Nil
+}
+
+fn count_occurrences(haystack: String, needle: String) -> Int {
+  string.split(haystack, needle) |> list.length |> fn(n) { n - 1 }
 }
 
 fn remove_db(path: String) -> Nil {
@@ -542,49 +559,143 @@ pub fn reload_applies_log_config_and_failed_reloads_preserve_old_test() {
   Nil
 }
 
-pub fn reload_logs_config_reloaded_when_new_level_suppresses_info_test() {
+pub fn reload_logs_config_reloaded_regardless_of_old_and_new_level_test() {
   let saved_live = config_store.current()
   log.clear_worker()
   log.configure(config.default_log_config())
   let path = prepare_path("log-level-reload.toml")
-  let old_toml = basic_old_toml()
-  let assert Ok(old_cfg) = config.parse_with(old_toml, no_env)
+  let base_toml = basic_old_toml()
+  let levels = ["debug", "info", "warn", "error"]
 
-  list.each(["warn", "error"], fn(level) {
-    // 各ケースを旧設定 info / 同期から開始する。
-    log.clear_worker()
-    log.configure(config.default_log_config())
-    config_store.publish(old_cfg)
+  list.each(levels, fn(old_level) {
+    let #(old_rank, _) = case old_level {
+      "debug" -> #(0, config.Debug)
+      "info" -> #(1, config.Info)
+      "warn" -> #(2, config.Warn)
+      _ -> #(3, config.Error)
+    }
+    let old_toml = base_toml <> "\n[log]\nlevel = \"" <> old_level <> "\"\n"
+    let assert Ok(old_cfg) = config.parse_with(old_toml, no_env)
 
-    let new_toml = old_toml <> "\n[log]\nlevel = \"" <> level <> "\"\n"
-    write_file(path, new_toml)
-    let expected_rank = case level {
-      "warn" -> 2
-      _ -> 3
-    }
-    let expected_level = case level {
-      "warn" -> config.Warn
-      _ -> config.Error
-    }
-    let marker = "post_reload_" <> level
-    let logs =
-      capture_output(fn() {
-        let assert Ok(refreshed) = config_store.reload_with(path, no_env)
-        assert refreshed.log == config.LogConfig(expected_level, False, 1024)
-        // config_reloaded を旧 level で記録した後に新 [log] 設定が適用済み。
-        assert log_config_ffi() == #(expected_rank, False, 1024)
-        log.info([#("msg", "post_reload_info_suppressed")])
-        case level {
-          "warn" -> log.warn([#("msg", marker)])
-          _ -> log.error([#("msg", marker)])
-        }
-        Nil
-      })
-    assert string.contains(logs, "\"msg\":\"config_reloaded\"")
-    assert string.contains(logs, path)
-    assert string.contains(logs, marker)
-    assert !string.contains(logs, "post_reload_info_suppressed")
+    list.each(levels, fn(new_level) {
+      let #(new_rank, new_log_level) = case new_level {
+        "debug" -> #(0, config.Debug)
+        "info" -> #(1, config.Info)
+        "warn" -> #(2, config.Warn)
+        _ -> #(3, config.Error)
+      }
+      log.clear_worker()
+      config_store.publish(old_cfg)
+      log.configure(old_cfg.log)
+      assert log_config_ffi() == #(old_rank, False, 1024)
+
+      let new_toml = base_toml <> "\n[log]\nlevel = \"" <> new_level <> "\"\n"
+      write_file(path, new_toml)
+      let logs =
+        capture_output(fn() {
+          log.info([#("msg", "pre_reload_info")])
+          let assert Ok(refreshed) = config_store.reload_with(path, no_env)
+          assert refreshed.log == config.LogConfig(new_log_level, False, 1024)
+          // reload 成功時点で新しい [log] 設定が適用済み。
+          assert log_config_ffi() == #(new_rank, False, 1024)
+          log.info([#("msg", "post_reload_info")])
+          log.warn([#("msg", "post_reload_warn")])
+          log.error([#("msg", "post_reload_error")])
+          Nil
+        })
+      // config_reloaded は旧/新どちらのレベルにも左右されず info で 1 回だけ出る。
+      assert count_occurrences(logs, "\"msg\":\"config_reloaded\"") == 1
+      let lines = string.split(logs, "\n")
+      let assert Ok(reload_line) =
+        list.find(lines, fn(line) {
+          string.contains(line, "\"msg\":\"config_reloaded\"")
+        })
+      assert string.starts_with(reload_line, "{\"level\":\"info\",\"time\":\"")
+      assert string.contains(reload_line, "\"config\":\"" <> path <> "\"")
+      assert string.contains(reload_line, "\"sources\":\"1\"")
+      assert string.contains(reload_line, "\"destinations\":\"1\"")
+      assert string.contains(reload_line, "\"routes\":\"1\"")
+      assert string.contains(reload_line, "\"warnings\":\"0\"")
+
+      // 通常のログは旧/新それぞれの level で従来どおりフィルタされる。
+      let pre_info_visible = old_rank <= 1
+      let post_info_visible = new_rank <= 1
+      let post_warn_visible = new_rank <= 2
+      assert string.contains(logs, "\"msg\":\"pre_reload_info\"")
+        == pre_info_visible
+      assert string.contains(logs, "\"msg\":\"post_reload_info\"")
+        == post_info_visible
+      assert string.contains(logs, "\"msg\":\"post_reload_warn\"")
+        == post_warn_visible
+      assert string.contains(logs, "\"msg\":\"post_reload_error\"")
+    })
   })
+
+  log.clear_worker()
+  log.configure(config.default_log_config())
+  restore_live(saved_live)
+  let _ = simplifile.delete(path)
+  Nil
+}
+
+pub fn reload_emits_config_reloaded_with_new_async_log_config_test() {
+  let saved_live = config_store.current()
+  log.clear_worker()
+  log.configure(config.default_log_config())
+  let path = prepare_path("log-async-reload.toml")
+  let base_toml = basic_old_toml()
+  let assert Ok(old_cfg) = config.parse_with(base_toml, no_env)
+  config_store.publish(old_cfg)
+  log.configure(old_cfg.log)
+
+  let new_toml =
+    base_toml <> "\n[log]\nlevel = \"error\"\nasync = true\nqueue_limit = 2\n"
+  write_file(path, new_toml)
+  let logs =
+    capture_output(fn() {
+      let assert Ok(actor.Started(pid:, ..)) = log_worker.start_supervised()
+      suspend(pid)
+      let assert Ok(refreshed) = config_store.reload_with(path, no_env)
+      assert refreshed.log == config.LogConfig(config.Error, True, 2)
+      assert log_config_ffi() == #(3, True, 2)
+      // config_reloaded は新しい async 設定で worker に予約される。
+      assert queue_count() == 1
+      // queue_limit=2 が config_reloaded より前に適用されているため、
+      // 追加の lifecycle info は 1 件だけ受理され、次は drop-new になる。
+      log.lifecycle_info([#("msg", "lifecycle_extra_1")])
+      assert queue_count() == 2
+      log.lifecycle_info([#("msg", "lifecycle_extra_2")])
+      assert queue_count() == 2
+      assert dropped_count() == 1
+      // 新 level=error では通常の info が抑制される。
+      log.info([#("msg", "filtered_after_reload")])
+      assert queue_count() == 2
+      resume(pid)
+      assert log.flush(2000) == True
+      assert queue_count() == 0
+      assert dropped_count() == 0
+      kill_pid(pid)
+      log.clear_worker()
+    })
+  assert count_occurrences(logs, "\"msg\":\"config_reloaded\"") == 1
+  let lines = string.split(logs, "\n")
+  let assert Ok(reload_line) =
+    list.find(lines, fn(line) {
+      string.contains(line, "\"msg\":\"config_reloaded\"")
+    })
+  assert string.starts_with(reload_line, "{\"level\":\"info\",\"time\":\"")
+  assert string.contains(reload_line, "\"config\":\"" <> path <> "\"")
+  assert count_occurrences(logs, "\n") == 3
+  assert string.contains(logs, "\"msg\":\"lifecycle_extra_1\"")
+  assert !string.contains(logs, "lifecycle_extra_2")
+  assert !string.contains(logs, "filtered_after_reload")
+  assert string.contains(logs, "\"msg\":\"log_dropped\",\"count\":\"1\"")
+  let assert Ok(#(_before, after_reload)) =
+    string.split_once(logs, "\"msg\":\"config_reloaded\"")
+  assert string.contains(after_reload, "\"msg\":\"lifecycle_extra_1\"")
+  let assert Ok(#(_before_drop, after_extra)) =
+    string.split_once(after_reload, "\"msg\":\"lifecycle_extra_1\"")
+  assert string.contains(after_extra, "\"msg\":\"log_dropped\"")
 
   log.clear_worker()
   log.configure(config.default_log_config())
