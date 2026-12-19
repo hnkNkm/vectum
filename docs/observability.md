@@ -41,7 +41,7 @@
   旧レコードが後続の同期レコードの後になる順序逆転があり得る(`flush` は予約が残る間 False を
   返し、予約解消後の後続 flush で書き出される)
 - `[log]` は hot reload 可能。成功時は publish 後に旧 `[log]` 設定のまま `config_reloaded` を記録してから新しい `[log]` 設定を適用する(旧レベルが `warn` / `error` だと info の `config_reloaded` は旧フィルタで抑制され得るが、戻り時点で新設定は適用済み)。失敗・immutable 拒否時は旧設定を維持する
-- shutdown は drain 後に `shutdown_complete` を記録し、残り猶予の範囲
+- shutdown は配送ワーカー・spawn 予約・active_tasks(prune と live source worker の Stop / drop ログ / 終了を含む)の drain 後に `shutdown_complete` を記録し、残り猶予の範囲
   (`min(remaining_ms, 2000)`)で `log.flush` してから halt する
 - CLI の標準出力(コマンド結果)はログ設定の影響を受けない
 
@@ -65,7 +65,7 @@
 - `retention_prune_failed` — retention prune が失敗(`error`。storage エラーまたは prune worker の panic)。各成功バッチの削除件数はコミット直後にメトリクスへ計上されるため、先行バッチ分は後続の失敗・panic でもちょうど 1 回だけ保持され、`retention_prune_failures_total` を 1 回の失敗 run につき 1 回 +1 する(#111)
 - `retention_prune_interrupted` — shutdown により自動 retention prune がバッチ境界で中断(`succeeded` / `dead_letter` / `events` はその時点でコミット済みの部分件数)。コミット済み分のみメトリクスへ計上され、失敗カウンタには含めない(#102,#111)
 - `invalid_shutdown_grace` — `VECTUM_SHUTDOWN_GRACE_MS` が不正
-- `shutdown_started` — graceful shutdown 開始(`grace_ms` / `active_workers` / `pending_spawns` / `active_accepts` / `active_tasks`)。`active_tasks` は自動 prune などの非同期タスク数(#102)
+- `shutdown_started` — graceful shutdown 開始(`grace_ms` / `active_workers` / `pending_spawns` / `active_accepts` / `active_tasks`)。`active_tasks` は自動 prune などの非同期タスクと live NATS/MQTT source worker 数(worker spawn 前の task_started + unlinked exit watcher 管理)#102
 - `shutdown_complete` — graceful shutdown 完了。この後に残り猶予の範囲で非同期ログを flush する(#107,#110)
 - `log_dropped` — 非同期ログキューの満杯による drop 件数の通知(warn、`count`)。次のレコードまたは flush 時に出力され、レベル設定に関わらず warn で出す(#110)
 - `destination_session_started` — NATS / MQTT 永続 destination session の起動(`protocol`, `broker`, `key`)
@@ -81,9 +81,9 @@
 - `nats_connected` — NATS 接続 + SUB + PONG に成功(`source`, `broker`)
 - `nats_disconnected` — NATS 接続断・接続失敗(`source`, `broker`, `reason`)
 - `nats_reconnecting` — capped backoff で再接続待ち(`source`, `broker`, `reason`, `backoff_ms`)
-- `nats_error` — NATS 接続プロセスのエラー・処理 panic・`source_start` 失敗等(`source`, `broker`, `reason`)。`source_start` 失敗は型付き `source_error.SourceError` を `source_error.message` で既存文言に戻して記録し(#111)、連続失敗時は 250ms〜5000ms の capped backoff 後に再試行。確立済み接続プロセスの異常終了(`connection process exited`)も同じ 250ms〜5000ms の capped backoff で再起動し、10,000ms 以上の生存後は連続失敗を 1 に戻す。server `-ERR` の不正 UTF-8 は `?` に置換して分類する
+- `nats_error` — NATS 接続プロセスのエラー・処理 panic・`source_start` 失敗等(`source`, `broker`, `reason`)。`source_start` 失敗は型付き `source_error.SourceError` を `source_error.message` で既存文言に戻して記録し(#111)、連続失敗時は 250ms〜5000ms の capped backoff 後に再試行。確立済み接続プロセスの異常終了(`connection process exited`)も同じ 250ms〜5000ms の capped backoff で再起動し、10,000ms 以上の生存後は連続失敗を 1 に戻す。server `-ERR` の不正 UTF-8 は線形時間 sanitizer(valid run を slice、連続不正バイトをまとめて `?`、1 MiB line でも安全)で `?` に置換して分類する
 - `nats_message_rejected` — NATS 受信メッセージ拒否(`source`, `subject`, `status`, `reason`。oversize は `size` も)。通常の受理前拒否では `event_rejected` も出て `events_rejected_total` は 1 回だけ加算される。永続化失敗時は `persist_failed` とこのログ、storage 利用不可時はこのログのみが出る(後者は `events_rejected_total` を加算しない)
-- `nats_message_dropped` — shutdown 中などで NATS メッセージを受理せず破棄(`source`, `subject`, `reason`)。shutdown 時に未 flush の source batch を破棄した場合と shutdown 中の Stop / ManagerDown で pending を破棄した場合に元の受信順で項目ごとに記録する(shutdown 外の hot reload / plain stop は記録しない、#109)
+- `nats_message_dropped` — shutdown 中などで NATS メッセージを受理せず破棄(`source`, `subject`, `reason`)。shutdown 時に未 flush の source batch を破棄した場合と shutdown 中の Stop / ManagerDown で pending を破棄した場合に元の受信順で項目ごとに記録する(shutdown 外の hot reload / plain stop は記録しない、#109)。graceful shutdown では manager の次 ≤200ms reconcile tick の Stop 後、worker の guarded `with_accept_guard` drop として出力され、worker 終了とともに `shutdown_complete` 前に完了する
 - `nats_publish_failed` — NATS Destination の publish 失敗(`broker`, `subject`, `error`)。認証情報は含まない。接続確立後の subject-scoped publish permission `-ERR` は最古の未確認 publish のみを permanent 失敗にし、session は active のまま他 subject を継続する。active 接続中の接続レベル認証エラーなどその他の active `-ERR` は retryable として再接続する
 - `mqtt_worker_started` / `mqtt_worker_stopped` — MqttManager による source worker の起動(`source`, `broker`)・停止(`source`, `reason`)
 - `mqtt_worker_exited` / `mqtt_worker_restarting` — source worker の異常終了検知(`source`)と backoff 再起動(`source`, `failures`, `delay_ms`)
@@ -93,10 +93,10 @@
 - `mqtt_reconnecting` — capped backoff で再接続待ち(`source`, `broker`, `reason`, `backoff_ms`)。backoff は最大 5 秒のため障害中もログは約 5 秒間隔
 - `mqtt_error` — MQTT 接続プロセスのエラー・処理 panic・`source_start` 失敗等(`source`, `broker`, `reason`)。`source_start` 失敗は型付き `source_error.SourceError` を `source_error.message` で既存文言に戻して記録し(#111)、連続失敗時は 250ms〜5000ms の capped backoff 後に再試行。確立済み接続プロセスの異常終了も同じ 250ms〜5000ms の capped backoff で再起動し、10,000ms 以上の生存後は連続失敗を 1 に戻す。active/paused keepalive は絶対 deadline で管理する
 - `mqtt_message_rejected` — MQTT 受信メッセージ拒否(`source`, `topic`, `status`, `reason`。oversize は `size` も)。通常の受理前拒否では `event_rejected` も出て `events_rejected_total` は 1 回だけ加算される。永続化失敗時は `persist_failed` とこのログ、storage 利用不可時はこのログのみが出る(後者は `events_rejected_total` を加算せず ack もしない)
-- `mqtt_message_dropped` — shutdown 中などで MQTT メッセージを受理せず破棄(`source`, `topic`, `reason`)。shutdown 時に未 flush の source batch を破棄した場合と shutdown 中の Stop / ManagerDown で pending を破棄した場合に元の受信順で項目ごとに記録する(shutdown 外の hot reload / plain stop は記録しない、#109)
+- `mqtt_message_dropped` — shutdown 中などで MQTT メッセージを受理せず破棄(`source`, `topic`, `reason`)。shutdown 時に未 flush の source batch を破棄した場合と shutdown 中の Stop / ManagerDown で pending を破棄した場合に元の受信順で項目ごとに記録する(shutdown 外の hot reload / plain stop は記録しない、#109)。graceful shutdown では manager の次 ≤200ms reconcile tick の Stop 後、worker の guarded `with_accept_guard` drop として出力され、worker 終了とともに `shutdown_complete` 前に完了する
 - `mqtt_publish_failed` — MQTT Destination の publish 失敗(`broker`, `topic`, `error`)。認証情報は含まない
 
-round-2 の transport / source 修正(session 送信 deadline、MQTT pre-SUBACK buffering、絶対 keepalive、不正 UTF-8 `-ERR` の `?` 置換、不正名 HTTP ヘッダの無視、IPv6 literal、source socket exit backoff、Metrics actor 不在時の計測省略)は新しいログメッセージ名を追加せず、既存のログ契機・フィールドを維持する。
+round-2 と follow-up の transport / source 修正(session 送信 deadline、MQTT pre-SUBACK aggregate buffering(64 KiB body / 1024 frames、超過は `protocol: pre-SUBACK buffer too large`)、絶対 keepalive、不正 UTF-8 `-ERR` の線形時間 sanitizer と `?` 置換、不正名 HTTP ヘッダの無視、IPv6 literal、source socket exit backoff、Metrics actor 不在時の計測省略、shutdown source worker drain)は新しいログメッセージ名を追加せず、既存のログ契機・フィールドを維持する。
 
 設定 reload の失敗回数は上記 `config_reload_failed` ログに加えて `config_reload_failures_total` でも観測できる(#111。Metrics actor が無い環境では no-op)。NATS / MQTT Adapter は専用メトリクスを追加せず、`events_received_total` / `events_rejected_total` / 配送系カウンタを HTTP と同様に更新する。NATS / MQTT の credentials の値はどのログにも出力しない。NATS / MQTT Source の永続化は Store のみ必須で、Metrics actor が不在・再起動中でも metrics 計測だけ省略して永続化と QoS 1 ACK を継続する(拒否ログは維持、Store 障害時は従来どおり storage unavailable / no-ACK)。
 

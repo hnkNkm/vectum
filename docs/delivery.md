@@ -73,7 +73,7 @@ subject は設定された concrete subject。HMAC / Bearer / HTTP ヘッダは�
   資格情報が拒否され続ければ次の handshake で failed_permanent になる。server が接続を
   閉じた場合は通常の backoff 再接続・retry。publish body が server の `max_payload` を
   超える場合は再試行しても回復しない permanent error として即 dead-letter にする
-- broker URL の IPv6 literal host は `inet6` で接続する。server `-ERR` の不正 UTF-8 バイトは `?` に置換して分類しパーサを落とさない
+- broker URL の IPv6 literal host は `inet6` で接続する。server `-ERR` の不正 UTF-8 バイトは線形時間 sanitizer(valid run を slice、連続不正バイトをまとめて `?`、1 MiB line でも安全)で `?` に置換して分類しパーサを落とさない
 - プロトコルの control line は 1,048,576 bytes(`MAX_LINE_BYTES`、CRLF を除く)以下。CRLF が既にバッファ
   済みでも分割受信でも同じ上限を適用し、ちょうど MAX の行は `\r` と `\n` が別到着して `\r` が
   MAX+1 byte 目で一時待機していても受理する。MAX を超える行は `protocol: control line too long` として
@@ -159,7 +159,7 @@ PUBLISH の retain フラグへ反映する。HMAC / Bearer / HTTP ヘッダは�
 
 ### MQTT Source の handshake / keepalive
 
-MQTT Source の handshake(CONNECT / CONNACK / SUBSCRIBE)では SUBACK 前に届いた有効な PUBLISH を 64 KiB(`HANDSHAKE_FRAME_LIMIT`)以下の frame として順にバッファし、SUBACK 後に元の順序で active parser へ replay する(MQTT 3.1.1 が許す retained / queued 配信)。不正な pre-SUBACK frame や 64 KiB 超 frame は handshake error(`protocol: frame too large` 等)として切断・再接続する。active / paused の keepalive は絶対 deadline で管理し、連続受信や queued ACK で `PINGREQ` 送信・PONG timeout が遅延しない。pause 中も `PINGREQ` を送り、resume 時に待機中 `PINGREQ` の基準時刻を現在時刻へリセットする。NATS Source も pause からの resume で待機中 PING の基準時刻を更新する。詳細は [ingress.md](./ingress.md)。
+MQTT Source の handshake(CONNECT / CONNACK / SUBSCRIBE)では SUBACK 前に届いた有効な PUBLISH を per-frame 64 KiB(`HANDSHAKE_FRAME_LIMIT`)に加え aggregate で PUBLISH body 合計 64 KiB・最大 1024 frame に制限して順にバッファし、SUBACK 後に元の順序で active parser へ 1 回の iolist 結合で replay する(MQTT 3.1.1 が許す retained / queued 配信)。aggregate 上限超過は `protocol: pre-SUBACK buffer too large`、不正な pre-SUBACK frame や per-frame 64 KiB 超 frame は handshake error(`protocol: frame too large` 等)として切断・再接続する。active / paused の keepalive は絶対 deadline で管理し、連続受信や queued ACK で `PINGREQ` 送信・PONG timeout が遅延しない。pause 中も `PINGREQ` を送り、resume 時に待機中 `PINGREQ` の基準時刻を現在時刻へリセットする。NATS Source も pause からの resume で待機中 PING の基準時刻を更新する。詳細は [ingress.md](./ingress.md)。
 
 ## Event Transformation と配送 (#35)
 

@@ -105,7 +105,7 @@ publish permission `-ERR` は最古の未確認 publish だけを permanent 失�
 active のまま他 subject の publish を継続できる。active 接続中の接続レベル認証エラーなど
 その他の active `-ERR` は session を poison せず retryable として切断・backoff 再接続し、
 資格情報が依然拒否なら次の handshake で `failed_permanent` になる。server close 後は通常の
-backoff 再接続。server `max_payload` 超過は従来どおり permanent。server `-ERR` の不正 UTF-8 は `?` に置換して分類しパーサを落とさない。session の receive timeout は OTP 最大 4,294,967,295ms に clamp する。
+backoff 再接続。server `max_payload` 超過は従来どおり permanent。server `-ERR` の不正 UTF-8 は不正バイトを `?` に置換して分類しパーサを落とさない。sanitizer は valid run を segment としてコピーし連続不正バイトをまとめて `?` を生成する線形時間・入力サイズ比例メモリで、1 MiB の `-ERR` line でも安全に処理する。session の receive timeout は OTP 最大 4,294,967,295ms に clamp する。
 
 ## MQTT 認証情報 (#33)
 
@@ -118,7 +118,7 @@ MQTT `CONNECT` の username/password にのみ載せる。Source 側で HTTP の
 
 MQTT Source の受信 payload 上限は `[server].max_body_bytes`。接続プロセスは上限を超える
 PUBLISH フレームの payload をバッファせず読み捨てて拒否し(`413`)、接続は維持する。
-MQTT の topic / client_id も UTF-8 で 65535 bytes 以下に制限し、超過は設定検証・FFI で拒否する。
+MQTT の topic / client_id も UTF-8 で 65535 bytes 以下に制限し、超過は設定検証・FFI で拒否する。MQTT Source handshake の pre-SUBACK 有効 PUBLISH 保持は per-frame 64 KiB に加え aggregate 64 KiB(PUBLISH body 合計)・最大 1024 frame に制限し、aggregate 超過は `protocol: pre-SUBACK buffer too large` で切断・再接続、受理 frame は 1 回の iolist 結合で順序 replay する。
 QoS 1 の PUBACK は永続化成功または恒久的な拒否の確定後にのみ返し、shutdown / storage
 障害 / panic 時は返さない。batch 永続化では正規化拒否は即時 ACK、commit 成功項目は
 commit 後に ACK、制約隔離された一部失敗は成功項目のみ ACK、外側障害・panic・shutdown は

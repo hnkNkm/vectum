@@ -201,7 +201,7 @@ Consumer が Envelope ID で冪等処理する前提。
   commit する(異常系のみ fsync 回数が増える)。非制約エラーは batch 全体を rollback し、
   外側エラーとして全項目を拒否する(commit 0 件、接続は再利用可能)。
 - Stop / ManagerDown / shutdown では未 flush の pending batch を永続化も ACK もせず
-  破棄する(shutdown 中の Stop / ManagerDown は元の受信順で `drop_batch` を呼び、項目ごとに `*_message_dropped` を記録する。shutdown 外の hot reload / plain stop は記録しない)。**MQTT Source は
+  破棄する(shutdown 中の Stop / ManagerDown は元の受信順で `drop_batch` を呼び、項目ごとに `*_message_dropped` を記録する。shutdown 外の hot reload / plain stop は記録しない)。graceful shutdown では manager の次 ≤200ms reconcile tick で live source worker へ Stop を送り、worker は `with_accept_guard` 付きの guarded drop(panic は adapter error として抑止)後に終了し、`wait_for_drain` が spawn 前から `active_tasks` に計上された worker の終了を待つ。**MQTT Source は
   clean session のため broker 再配信は保証されず**、Stop / ManagerDown / hot reload /
   shutdown / storage 利用不可 / persist 失敗で ACK しなかった QoS 1 PUBLISH や pending
   batch は失われ得る(at-most-once 的な既知の制限。graceful shutdown は最大 2 ms の
@@ -317,10 +317,10 @@ docker kill --signal=HUP <container>
 SIGTERM / SIGINT を受けると次の順で停止する。
 
 1. 受付停止フラグを立てる。`POST /events` と `GET /ready` は `503` を返し、LB による drain が可能。HTTP の受付と source batch flush は `with_accept_guard` を取得してから停止フラグを確認するため、guard 内で shutdown 中なら受付は `503` を返し、source batch は永続化・ACK せず drop する(drain が `active_accepts` 0 を観測して終了する競合を防ぐ)
-2. dispatcher は新しい Delivery の claim と reaper を止める(実行中の自動 prune はバッチ境界で中断する)。NATS / MQTT Source worker は新規受信を停止し、未 flush の source batch は永続化・ACK せず破棄する
-3. 実行中の配送ワーカーと spawn 予約 (`pending_spawns`)、非同期タスク (`active_tasks`。自動 prune ワーカー等)、in-flight POST 受付の完了を待つ。猶予は既定 10 秒(`VECTUM_SHUTDOWN_GRACE_MS` で変更可)。永続 destination session はこの間も開いたままで、drain 中ワーカーの配送を継続する
+2. dispatcher は新しい Delivery の claim と reaper を止める(実行中の自動 prune はバッチ境界で中断する)。NATS / MQTT Source worker は新規受信を停止し、未 flush の source batch は永続化・ACK せず破棄する。NatsManager / MqttManager は次回の ≤200ms reconcile tick で shutdown を検知して live source worker に Stop を送り、worker は `with_accept_guard` 付きの guarded drop で元の受信順に `*_message_dropped` を記録して終了する(panic は adapter error として記録して抑止)
+3. 実行中の配送ワーカーと spawn 予約 (`pending_spawns`)、非同期タスク (`active_tasks`。自動 prune ワーカーと live source worker を含む)、in-flight POST 受付の完了を待つ。source worker は spawn 前に `task_started` で active_tasks に計上され、unlinked watcher が DOWN で `task_finished` を呼ぶ(spawn panic 時も解放)。`wait_for_drain` は source worker の drop ログ出力と終了を待つ。猶予は既定 10 秒(`VECTUM_SHUTDOWN_GRACE_MS` で変更可)。永続 destination session はこの間も開いたままで、drain 中ワーカーの配送を継続する
 4. drain 完了後の post-drain hook で NATS / MQTT destination session(active + retiring)を残り猶予内に stop し、猶予超過分は kill する。未完了 Delivery は次回起動時の復旧で再開される
-5. `shutdown_complete` を記録し、残り猶予の範囲(`min(remaining_ms, 2000)`)で非同期ログを flush してから `halt(0)` する
+5. source worker の drop と終了を待った後に `shutdown_complete` を記録し、残り猶予の範囲(`min(remaining_ms, 2000)`)で非同期ログを flush してから `halt(0)` する
 
 `shutdown_started` ログには `grace_ms` / `active_workers` / `pending_spawns` /
 `active_accepts` / `active_tasks` を記録する。
@@ -383,7 +383,7 @@ SIGTERM / SIGINT の graceful shutdown と SIGHUP の reload に加え、OTP 標
   通常どおり応答する。NATS 接続状態は `/ready` には含めない(readiness は受付・DB のみ)
 - NATS destination は接続 identity(`broker` / credentials のハッシュ key)ごとの永続
   session で配送する(#107)。broker URL の IPv6 literal host は `inet6` で接続する。最大 256 pending を多重化し、publish/PING 送信は per-request deadline の残り予算を socket `send_timeout` に都度使い、送信 timeout は該当 publish を `Timeout`、abortive close 後の残り pending を `connect: timeout` retryable にして backoff 再接続する(成功時は通常 5000ms に戻す)。500ms〜5000ms の capped
-  backoff で再接続する。server `-ERR` の不正 UTF-8 は `?` に置換して分類する。handshake の認証失敗は `failed_permanent`、server `max_payload`
+  backoff で再接続する。server `-ERR` の不正 UTF-8 は線形時間 sanitizer(valid run を slice、連続不正バイトをまとめて `?`、1 MiB line でも安全)で `?` に置換して分類する。handshake の認証失敗は `failed_permanent`、server `max_payload`
   超過は該当 publish を permanent 失敗にする。接続確立後の subject-scoped publish
   permission `-ERR` は最古の未確認 publish だけを permanent 失敗にし、session は active の
   まま他 subject の publish を継続できる。active 接続中の接続レベル認証エラーなどその他の active `-ERR` は
@@ -397,9 +397,7 @@ SIGTERM / SIGINT の graceful shutdown と SIGHUP の reload に加え、OTP 標
   起動して旧 session を retire する(受付済み in-flight は deadline まで完了、新規は
   retryable)。broker に到達できない状態でも reload は成功し、再接続は session / worker が
   継続する
-- SIGTERM / SIGINT では shutdown フラグを立てて新規 NATS メッセージを受理せず、manager
-  が worker に停止を通知して接続を閉じる。destination session は drain 完了後の post-drain
-  hook で残り猶予内に閉じる。猶予超過時はプロセス終了とともに切断される
+- SIGTERM / SIGINT では shutdown フラグを立てて新規 NATS メッセージを受理せず、manager が次の ≤200ms reconcile tick で shutdown を検知して live worker に Stop を送る。worker は `with_accept_guard` 付きで未 flush pending を元順に `nats_message_dropped` として記録し(panic は adapter error として抑止)、接続を閉じて終了する。`wait_for_drain` は active_tasks 上の source worker の終了を待ち、destination session は drain 完了後の post-drain hook で残り猶予内に閉じる。猶予超過時はプロセス終了とともに切断される
 - 観測: `nats_worker_*` / `nats_connecting` / `nats_connected` / `nats_disconnected` /
   `nats_reconnecting` / `nats_error` / `nats_message_rejected` / `nats_message_dropped` /
   `nats_publish_failed` / `destination_session_started` / `destination_session_stopped` /
@@ -427,9 +425,11 @@ SIGTERM / SIGINT の graceful shutdown と SIGHUP の reload に加え、OTP 標
 - 認証は `username` + `password` / `password_env` を環境変数から渡す。broker URL に
   credentials を埋め込む設定は拒否される。秘密値はログ・エラー・`last_error` に出力されない
 - MQTT source は broker 障害・切断時に capped backoff (500ms〜5000ms) で自動再接続し、
-  同じ topic filter を再購読する。handshake 中に SUBACK 前に届いた有効な PUBLISH は 64 KiB
-  (`HANDSHAKE_FRAME_LIMIT`)上限で順にバッファし SUBACK 後に active parser へ replay する(不正/超過
-  frame は handshake error)。active の keepalive は絶対 deadline で管理し、連続受信や queued ACK で
+  同じ topic filter を再購読する。handshake 中に SUBACK 前に届いた有効な PUBLISH は per-frame
+  64 KiB(`HANDSHAKE_FRAME_LIMIT`)に加え aggregate で PUBLISH body 合計 64 KiB・最大 1024 frame に
+  制限して順にバッファし、SUBACK 後に 1 回の iolist 結合で active parser へ replay する(aggregate
+  超過は `protocol: pre-SUBACK buffer too large`、不正/per-frame 超過 frame は handshake error)。
+  active の keepalive は絶対 deadline で管理し、連続受信や queued ACK で
   PINGREQ 送信・PINGRESP timeout が遅延しない。PINGRESP が返らなければ再接続する。broker が
   起動する前から vectum を起動しておいても、broker 起動後に接続・処理を開始する
 - `source_start` (FFI 接続プロセスの起動) が連続失敗した場合は 250ms〜5000ms の capped
@@ -474,7 +474,7 @@ SIGTERM / SIGINT の graceful shutdown と SIGHUP の reload に加え、OTP 標
   deadline まで完了、新規は retryable)。broker に到達できない状態でも reload は成功し、
   再接続は session / worker が継続する
 - SIGTERM / SIGINT では shutdown フラグを立てて新規 MQTT メッセージを受理せず
-  (QoS 1 は ack しない)、manager が worker に停止を通知して接続を閉じる。destination
+  (QoS 1 は ack しない)、manager が次の ≤200ms reconcile tick で shutdown を検知して live worker に Stop を送る。worker は `with_accept_guard` 付きで未 flush pending を元順に `mqtt_message_dropped` として記録し(panic は adapter error として抑止)、接続を閉じて終了する。`wait_for_drain` は active_tasks 上の source worker の終了を待ち、destination
   session は drain 完了後の post-drain hook で残り猶予内に閉じる。猶予超過時はプロセス
   終了とともに切断される
 - QoS 1 source メッセージの PUBACK は永続化成功、または invalid JSON / missing type /
