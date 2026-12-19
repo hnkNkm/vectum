@@ -28,6 +28,9 @@ fn resume(pid: Pid) -> Nil
 @external(erlang, "source_test_ffi", "range")
 fn int_range(from: Int, to: Int) -> List(Int)
 
+@external(erlang, "log_capture_ffi", "capture")
+fn capture_output(body: fn() -> Nil) -> String
+
 pub fn socket_start_retry_delay_sequence_is_capped_test() {
   let delays =
     list.map([1, 2, 3, 4, 5, 6, 7, 20], fn(failures) {
@@ -540,6 +543,93 @@ pub fn batch_handle_runs_inside_accept_guard_test() {
   assert items == ["b:guarded"]
   assert wait_until(fn() { shutdown.active_accepts() == base_accepts }, 2000)
   process.kill(worker)
+  shutdown.set_shutting_down(saved_shutdown)
+  Nil
+}
+
+fn panicking_drop_ops(
+  guard_counts: process.Subject(Int),
+  resumed: process.Subject(Nil),
+) -> source_worker.Ops(String) {
+  source_worker.Ops(
+    kind: source_worker.Nats,
+    broker_of: fn(_source) { "nats://127.0.0.1:4222" },
+    connecting_fields: fn(_source) { [] },
+    socket_start: fn(_cfg, _source, owner) {
+      source_worker.SocketStarted(owner)
+    },
+    socket_is_alive: fn(_pid) { True },
+    socket_set_max_bytes: fn(_pid, _max_bytes) { Nil },
+    socket_close: fn(_pid) { Nil },
+    resume: fn(_pid) { process.send(resumed, Nil) },
+    decode_event: decode_string,
+    handle_event: fn(_state, _event) { Nil },
+    batchable: batchable,
+    handle_batch: fn(_state, _events) { Nil },
+    drop_batch: fn(_state, events) {
+      process.send(guard_counts, shutdown.active_accepts())
+      list.each(events, fn(event) {
+        source_worker.log_message_dropped(
+          source_worker.Nats,
+          "bus",
+          event,
+          "shutting down",
+        )
+      })
+      panic as "drop boom"
+    },
+  )
+}
+
+/// shutdown 中の Stop/ManagerDown drop が panic しても guard は解放され、
+/// adapter error として一度だけ記録され、worker は落ちずに終了する。
+pub fn shutdown_drop_panic_is_contained_and_logged_test() {
+  let saved_shutdown = shutdown.is_shutting_down()
+  shutdown.set_shutting_down(False)
+  let base_accepts = shutdown.active_accepts()
+  let resumed = process.new_subject()
+  let guard_counts = process.new_subject()
+  let logs =
+    capture_output(fn() {
+      let assert Ok(cfg) = config.parse_with(worker_toml, fn(_) { Error(Nil) })
+      let assert Ok(source) = config.find_source(cfg, "bus")
+      let manager = process.self()
+      let worker =
+        process.spawn_unlinked(fn() {
+          source_worker.run(
+            cfg,
+            source,
+            manager,
+            panicking_drop_ops(guard_counts, resumed),
+          )
+        })
+      suspend(worker)
+      send_raw_string(worker, "b:panic")
+      shutdown.set_shutting_down(True)
+      send_worker_stop(worker)
+      resume(worker)
+      assert wait_until(fn() { !process.is_alive(worker) }, 2000)
+      let assert Ok(count) = process.receive(guard_counts, 1000)
+      assert count == base_accepts + 1
+      assert wait_until(
+        fn() { shutdown.active_accepts() == base_accepts },
+        2000,
+      )
+      let assert Ok(Nil) = process.receive(resumed, 1000)
+      assert process.receive(resumed, 50) == Error(Nil)
+      shutdown.set_shutting_down(saved_shutdown)
+      Nil
+    })
+  let error_lines =
+    list.filter(string.split(logs, "\n"), fn(line) {
+      string.contains(line, "\"msg\":\"nats_error\"")
+    })
+  assert list.length(error_lines) == 1
+  assert list.any(error_lines, fn(line) {
+    string.contains(line, "message processing panicked")
+  })
+  assert string.contains(logs, "\"msg\":\"nats_message_dropped\"")
+  assert string.contains(logs, "\"subject\":\"b:panic\"")
   shutdown.set_shutting_down(saved_shutdown)
   Nil
 }

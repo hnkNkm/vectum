@@ -18,6 +18,9 @@ import vectum/source_worker
 
 const reconcile_interval_ms = 200
 
+@external(erlang, "vectum_ffi", "run_guarded_value")
+fn run_guarded_value(body: fn() -> a, after: fn() -> Nil) -> Result(a, Nil)
+
 pub type Adapter {
   Adapter(
     kind: source_worker.Kind,
@@ -82,6 +85,10 @@ pub fn start_supervised(
 /// manager を停止し、管理下の worker に stop を送る。
 pub fn stop(manager: Manager) -> Nil {
   process.send(manager.subject, Stop)
+}
+
+pub fn manager_pid(manager: Manager) -> Result(Pid, Nil) {
+  process.subject_owner(manager.subject)
 }
 
 /// 現在の worker 一覧 (source 名 → worker pid)。テスト・観測用。
@@ -234,14 +241,49 @@ fn reconcile(state: State) -> State {
 fn start_worker(state: State, source: Source, failures: Int) -> State {
   let run_config = source_worker.current_config(state.config)
   let manager_pid = process.self()
-  let pid = state.adapter.spawn_worker(run_config, source, manager_pid)
-  log.info([
-    #("msg", worker_log(state.adapter.kind, "started")),
-    #("source", source.name),
-    #("broker", state.adapter.broker_of(source)),
-  ])
-  let worker = Worker(source:, pid:, failures:, started_at: clock.now_ms())
-  State(..state, workers: dict.insert(state.workers, source.name, worker))
+  // spawn 前にタスク枠を確保し、worker が生きている間は shutdown の
+  // wait_for_drain が完了しないようにする。manager の shutdown 検知後は
+  // worker が Stop を処理して drop ログを出し終えるまで drain が待つ。
+  shutdown.task_started()
+  case
+    run_guarded_value(
+      fn() { state.adapter.spawn_worker(run_config, source, manager_pid) },
+      fn() { Nil },
+    )
+  {
+    Ok(pid) -> {
+      // manager が先に死んでも worker の DOWN を拾って枠を返す。
+      track_worker_exit(pid)
+      log.info([
+        #("msg", worker_log(state.adapter.kind, "started")),
+        #("source", source.name),
+        #("broker", state.adapter.broker_of(source)),
+      ])
+      let worker = Worker(source:, pid:, failures:, started_at: clock.now_ms())
+      State(..state, workers: dict.insert(state.workers, source.name, worker))
+    }
+    Error(_) -> {
+      shutdown.task_finished()
+      panic as "source worker spawn failed"
+    }
+  }
+}
+
+/// worker の終了(正常停止・panic・kill・manager 死亡伴う終了すべて)を監視し、
+/// active_tasks の枠を一度だけ解放する watcher。manager から unlinked で起動し、
+/// manager が先に落ちても枠を残さない。
+fn track_worker_exit(pid: Pid) -> Nil {
+  let _ =
+    process.spawn_unlinked(fn() {
+      let monitor = process.monitor(pid)
+      let selector =
+        process.new_selector()
+        |> process.select_specific_monitor(monitor, fn(_) { Nil })
+      let _ = process.selector_receive_forever(selector)
+      shutdown.task_finished()
+      Nil
+    })
+  Nil
 }
 
 fn stop_workers(state: State, reason: String) -> State {

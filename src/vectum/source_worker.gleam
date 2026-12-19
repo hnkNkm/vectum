@@ -344,10 +344,35 @@ fn drop_pending_on_shutdown(
   ops: Ops(event),
   pending: Option(PendingBatch(event)),
 ) -> Nil {
-  case shutdown.is_shutting_down(), pending {
-    True, Some(PendingBatch(items:, ..)) ->
-      ops.drop_batch(state, list.reverse(items))
-    _, _ -> Nil
+  case pending {
+    None -> Nil
+    Some(PendingBatch(items:, ..)) -> {
+      let events = list.reverse(items)
+      // flush_batch と同じく guard 取得後に停止フラグを確認し、drop 中の panic も
+      // adapter error として閉じ込める。停止処理は drain 対象の guard 内で行う。
+      case
+        run_guarded_value(
+          fn() {
+            shutdown.with_accept_guard(fn() {
+              case shutdown.is_shutting_down() {
+                True -> ops.drop_batch(state, events)
+                False -> Nil
+              }
+            })
+          },
+          fn() { Nil },
+        )
+      {
+        Ok(_) -> Nil
+        Error(_) ->
+          log_adapter_error(
+            ops.kind,
+            state.source.name,
+            ops.broker_of(state.source),
+            "message processing panicked",
+          )
+      }
+    }
   }
 }
 
