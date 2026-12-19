@@ -371,6 +371,102 @@ type_fixed = \"ping\"
   })
 }
 
+pub fn nats_empty_port_and_whitespace_validation_test() {
+  let dest_with_broker = fn(broker: String) { "
+[[destinations]]
+name = \"out\"
+type = \"nats\"
+broker = \"" <> broker <> "\"
+subject = \"out.events\"
+" }
+  let invalid_ports = [
+    "nats://127.0.0.1:",
+    "nats://127.0.0.1:/",
+    "nats://127.0.0.1:?x=1",
+    "tls://broker.internal:",
+    "tls://[::1]:",
+    "tls://[::1]:/path",
+  ]
+  list.each(invalid_ports, fn(broker) {
+    let assert Error(config.ConfigError(messages)) =
+      config.parse_with(dest_with_broker(broker), no_env)
+    assert list.any(messages, fn(message) {
+      string.contains(message, "broker URL") && string.contains(message, "port")
+    })
+  })
+  let valid_ports = [
+    "nats://127.0.0.1",
+    "tls://broker.internal",
+    "nats://127.0.0.1:4222",
+    "tls://[::1]",
+    "nats://[::1]:4222",
+    "nats://[::1]:4222/",
+  ]
+  list.each(valid_ports, fn(broker) {
+    let assert Ok(_) = config.parse_with(dest_with_broker(broker), no_env)
+  })
+
+  // broker / subject / queue_group は C0・C1・Unicode whitespace を拒否する。
+  let bad_chars = [
+    "\u{0001}",
+    "\u{000B}",
+    "\u{000C}",
+    "\u{0085}",
+    "\u{00A0}",
+    "\u{2003}",
+  ]
+  list.each(bad_chars, fn(bad) {
+    let broker_toml = dest_with_broker("nats://127.0.0.1:4222" <> bad)
+    let assert Error(config.ConfigError(broker_messages)) =
+      config.parse_with(broker_toml, no_env)
+    assert list.any(broker_messages, fn(message) {
+      string.contains(message, "broker URL")
+      && string.contains(message, "whitespace or control")
+    })
+
+    let subject_toml = "
+[[sources]]
+name = \"bus\"
+type = \"nats\"
+broker = \"nats://127.0.0.1:4222\"
+subject = \"events" <> bad <> ".a\"
+queue_group = \"workers" <> bad <> "\"
+type_fixed = \"ping\"
+"
+    let assert Error(config.ConfigError(source_messages)) =
+      config.parse_with(subject_toml, no_env)
+    assert list.any(source_messages, fn(message) {
+      string.contains(message, "subject")
+      && string.contains(message, "whitespace or control")
+    })
+    assert list.any(source_messages, fn(message) {
+      string.contains(message, "queue_group")
+      && string.contains(message, "whitespace or control")
+    })
+  })
+
+  // 通常の Unicode 名は保持される。
+  let unicode_toml =
+    "
+[[sources]]
+name = \"bus\"
+type = \"nats\"
+broker = \"nats://127.0.0.1:4222\"
+subject = \"イベント.通知\"
+queue_group = \"ワーカー\"
+type_fixed = \"ping\"
+"
+  let assert Ok(parsed) = config.parse_with(unicode_toml, no_env)
+  let assert Ok(source) = config.find_source(parsed, "bus")
+  assert source.adapter
+    == config.NatsSource(
+      broker: "nats://127.0.0.1:4222",
+      subject: "イベント.通知",
+      queue_group: Some("ワーカー"),
+      auth: config.NatsNoAuth,
+    )
+}
+
 pub fn nats_credentials_resolution_and_errors_test() {
   let base =
     "
