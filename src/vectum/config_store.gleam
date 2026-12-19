@@ -209,20 +209,10 @@ pub fn reload_with(
     }
     Ok(next) ->
       case current() {
-        Error(_) -> {
-          publish(next)
-          log.configure(next.log)
-          log_reloaded(path, next)
-          Ok(next)
-        }
+        Error(_) -> complete_reload(path, next)
         Ok(previous) ->
           case config.immutable_changes(previous, next) {
-            [] -> {
-              publish(next)
-              log.configure(next.log)
-              log_reloaded(path, next)
-              Ok(next)
-            }
+            [] -> complete_reload(path, next)
             changes -> {
               log_reload_failed(path, "immutable_change", changes)
               Error(ImmutableChange(changes))
@@ -230,6 +220,16 @@ pub fn reload_with(
           }
       }
   }
+}
+
+/// live snapshot を差し替えた後、旧 `[log]` 設定のまま成功を記録してから
+/// 新しい `[log]` 設定を適用する。新しい level が warn/error でも
+/// `config_reloaded` (info) が消えず、戻り時点では新設定が適用済みになる。
+fn complete_reload(path: String, next: Config) -> Result(Config, ReloadError) {
+  publish(next)
+  log_reloaded(path, next)
+  log.configure(next.log)
+  Ok(next)
 }
 
 fn log_reloaded(path: String, config: Config) -> Nil {

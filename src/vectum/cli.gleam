@@ -153,7 +153,7 @@ fn parse_command(
           progress: flags.progress,
         ),
       )
-    ["-h"] | ["--help"] | ["help"] -> Help
+    ["-h"] | ["--help"] | ["help"] -> check_flags(flags, [], Help)
     other -> Usage("unknown arguments: " <> string.join(other, " "))
   }
 }

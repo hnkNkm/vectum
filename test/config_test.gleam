@@ -2220,6 +2220,13 @@ url = \"" <> url <> "\"
     #("http://?x", "host"),
     #("http://127.0.0.1:0/x", "port"),
     #("http://127.0.0.1:99999/x", "port"),
+    #("http://127.0.0.1:", "port"),
+    #("https://example.com:", "port"),
+    #("http://127.0.0.1:/x", "port"),
+    #("http://127.0.0.1:?x=1", "port"),
+    #("http://127.0.0.1:#frag", "port"),
+    #("http://[::1]:", "port"),
+    #("http://[::1]:/x", "port"),
     #(":99999", "invalid URL"),
     #("ftp://127.0.0.1/x", "scheme must be http or https, got ftp"),
   ]
@@ -2238,6 +2245,7 @@ url = \"" <> url <> "\"
     "http://127.0.0.1:1/x",
     "https://example.com:65535/events",
     "http://[::1]:8080/events",
+    "http://[::1]/events",
     "http://[2001:db8::1]/events",
   ]
   list.each(valid, fn(url) {
@@ -2280,4 +2288,177 @@ events_days = 100000000
       && string.contains(message, "<= 100000000")
     })
   })
+}
+
+pub fn filter_path_validation_test() {
+  let filter_toml = fn(path_toml: String) { "
+[[sources]]
+name = \"s\"
+type_fixed = \"ping\"
+[[destinations]]
+name = \"ok\"
+url = \"http://127.0.0.1/x\"
+[[routes]]
+name = \"r\"
+source = \"s\"
+event = \"ping\"
+destinations = [\"ok\"]
+
+[[routes.filters]]
+path = " <> path_toml <> "
+op = \"eq\"
+value = \"x\"
+" }
+  let invalid = [
+    "\"\"",
+    "\".a\"",
+    "\"a.\"",
+    "\"a..b\"",
+    "\"metadata.\"",
+    "\"metadata..x\"",
+    "\"metadata.x.\"",
+  ]
+  list.each(invalid, fn(path_toml) {
+    let assert Error(config.ConfigError(messages)) =
+      config.parse_with(filter_toml(path_toml), getenv)
+    assert list.any(messages, fn(message) {
+      string.contains(message, "filter path")
+      && string.contains(message, "not a valid dotted path")
+    })
+  })
+
+  let valid = [
+    "a",
+    "repository.name",
+    "metadata.x-github-event",
+    "metadata.x-region",
+  ]
+  list.each(valid, fn(path) {
+    let assert Ok(_) =
+      config.parse_with(filter_toml("\"" <> path <> "\""), getenv)
+  })
+
+  // condition leaf も同じ dotted path 規則で検証する。
+  let invalid_condition =
+    condition_toml(
+      "
+[[routes]]
+name = \"r\"
+source = \"github\"
+event = \"*\"
+destinations = [\"out\"]
+
+[routes.condition]
+op = \"all\"
+filters = [
+  { path = \"metadata..x\", op = \"eq\", value = \"x\" },
+]
+",
+    )
+  let assert Error(config.ConfigError(condition_messages)) =
+    config.parse_with(invalid_condition, getenv)
+  assert list.any(condition_messages, fn(message) {
+    string.contains(message, "filter path")
+    && string.contains(message, "not a valid dotted path")
+  })
+
+  let valid_condition =
+    condition_toml(
+      "
+[[routes]]
+name = \"r\"
+source = \"github\"
+event = \"*\"
+destinations = [\"out\"]
+
+[routes.condition]
+op = \"all\"
+filters = [
+  { path = \"metadata.x-github-event\", op = \"eq\", value = \"push\" },
+]
+",
+    )
+  let assert Ok(_) = config.parse_with(valid_condition, getenv)
+}
+
+pub fn timeout_ms_upper_bound_test() {
+  let max = 4_294_967_295
+  let config_with = fn(delivery_timeout: String, dest_timeout: String) { "
+[delivery]
+timeout_ms = " <> delivery_timeout <> "
+
+[[sources]]
+name = \"s\"
+type_fixed = \"ping\"
+[[destinations]]
+name = \"ok\"
+url = \"http://127.0.0.1/x\"
+" <> dest_timeout }
+
+  let accepted = config_with("4294967295", "timeout_ms = 4294967295\n")
+  let assert Ok(parsed) = config.parse_with(accepted, getenv)
+  assert parsed.delivery.timeout_ms == max
+  let assert Ok(config.HttpDestination(timeout_ms: Some(ms), ..)) =
+    config.find_destination(parsed, "ok")
+  assert ms == max
+  let default_timeout = config_with("4294967295", "")
+  let assert Ok(_) = config.parse_with(default_timeout, getenv)
+
+  let delivery_over = config_with("4294967296", "")
+  let assert Error(config.ConfigError(delivery_messages)) =
+    config.parse_with(delivery_over, getenv)
+  assert list.any(delivery_messages, fn(message) {
+    string.contains(message, "delivery.timeout_ms")
+    && string.contains(message, "4294967295")
+  })
+
+  let destination_over = config_with("10000", "timeout_ms = 4294967296\n")
+  let assert Error(config.ConfigError(dest_messages)) =
+    config.parse_with(destination_over, getenv)
+  assert list.any(dest_messages, fn(message) {
+    string.contains(message, "destination ok timeout_ms")
+    && string.contains(message, "4294967295")
+  })
+}
+
+pub fn unicode_whitespace_and_control_rejected_in_source_path_test() {
+  let bad_chars = [
+    "\u{0001}",
+    "\u{000B}",
+    "\u{000C}",
+    "\u{0085}",
+    "\u{00A0}",
+    "\u{2003}",
+    "\u{3000}",
+  ]
+  list.each(bad_chars, fn(bad) {
+    let toml = "
+[[sources]]
+name = \"s\"
+type_fixed = \"ping\"
+path = \"/hooks" <> bad <> "\"
+[[destinations]]
+name = \"ok\"
+url = \"http://127.0.0.1/x\"
+"
+    let assert Error(config.ConfigError(messages)) =
+      config.parse_with(toml, getenv)
+    assert list.any(messages, fn(message) {
+      string.contains(message, "must not contain")
+      && string.contains(message, "path")
+    })
+  })
+
+  // 通常の ASCII / Unicode 名は受理される。
+  let valid =
+    "
+[[sources]]
+name = \"s\"
+type_fixed = \"ping\"
+path = \"/フック/通知\"
+[[destinations]]
+name = \"ok\"
+url = \"http://127.0.0.1/x\"
+"
+  let assert Ok(_) = config.parse_with(valid, getenv)
 }
