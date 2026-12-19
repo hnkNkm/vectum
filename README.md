@@ -33,11 +33,11 @@ Amazon EventBridge の完全互換実装ではありません。Kafka / RabbitMQ
 - Storage RPC の 10 秒期限・使い捨てリレーによる遅延応答破棄と、claim 期限ベースの reaper
 - CLI TSV 出力の可逆制御文字エスケープ
 - HTTP Destination の keep-alive 接続再利用と SQLite 運用クエリの索引化
-- NATS / MQTT Source の送信側バックプレッシャー(high=128 / low=64)、active/paused keepalive の絶対 deadline、MQTT pre-SUBACK aggregate buffering(per-frame 64 KiB + 合計 64 KiB body / 1024 frames、超過は protocol error)、線形時間の不正 UTF-8 `-ERR` sanitizer、resume 時の基準リセット、IPv6 literal broker URL(`inet6`)、Destination session の per-request send deadline(送信 timeout 時の abortive close / retryable 再接続)、graceful shutdown での source worker drain
+- NATS / MQTT Source の送信側バックプレッシャー(high=128 / low=64)、active/paused keepalive の絶対 deadline、MQTT pre-SUBACK aggregate buffering(per-frame 64 KiB + 合計 64 KiB body / 1024 frames、超過は protocol error)、線形時間の不正 UTF-8 `-ERR` sanitizer、resume 時の基準リセット、IPv6 literal broker URL(`inet6`)、Destination session の per-request send deadline(送信 timeout 時の abortive close / retryable 再接続)、graceful shutdown での source worker drain(start は accept guard 内で shutdown を再確認し、worker より先に起動する tracker が active_tasks を所有)
 - Prometheus 互換メトリクス(バックグラウンド失敗カウンタと `retention_prune_in_flight` gauge を含む、#111)
 - TOML 設定と CLI
 - オフライン / 閉域網で運用可能
-- SIGTERM / SIGINT での graceful shutdown(自動 prune などの非同期タスク・live NATS/MQTT source worker(Stop/drop ログ/終了を待つ)・destination session・非同期ログも drain)。SIGQUIT の通常 halt と SIGUSR1 の crash dump 付き halt(OTP 標準挙動)も維持
+- SIGTERM / SIGINT での graceful shutdown(自動 prune などの非同期タスク・live NATS/MQTT source worker(start guard と worker より先の tracker が active_tasks を所有、Stop/drop ログ/終了を待つ)・destination session・非同期ログも drain)。SIGQUIT の通常 halt と SIGUSR1 の crash dump 付き halt(OTP 標準挙動)も維持
 
 ## 必要環境
 

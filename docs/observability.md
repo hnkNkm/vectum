@@ -65,7 +65,7 @@
 - `retention_prune_failed` — retention prune が失敗(`error`。storage エラーまたは prune worker の panic)。各成功バッチの削除件数はコミット直後にメトリクスへ計上されるため、先行バッチ分は後続の失敗・panic でもちょうど 1 回だけ保持され、`retention_prune_failures_total` を 1 回の失敗 run につき 1 回 +1 する(#111)
 - `retention_prune_interrupted` — shutdown により自動 retention prune がバッチ境界で中断(`succeeded` / `dead_letter` / `events` はその時点でコミット済みの部分件数)。コミット済み分のみメトリクスへ計上され、失敗カウンタには含めない(#102,#111)
 - `invalid_shutdown_grace` — `VECTUM_SHUTDOWN_GRACE_MS` が不正
-- `shutdown_started` — graceful shutdown 開始(`grace_ms` / `active_workers` / `pending_spawns` / `active_accepts` / `active_tasks`)。`active_tasks` は自動 prune などの非同期タスクと live NATS/MQTT source worker 数(worker spawn 前の task_started + unlinked exit watcher 管理)#102
+- `shutdown_started` — graceful shutdown 開始(`grace_ms` / `active_workers` / `pending_spawns` / `active_accepts` / `active_tasks`)。`active_tasks` は自動 prune などの非同期タスクと live NATS/MQTT source worker 数(worker より先に起動する tracker が `task_started` で所有し guarded after で解放、起動は `with_accept_guard` 内で shutdown 再確認)#102
 - `shutdown_complete` — graceful shutdown 完了。この後に残り猶予の範囲で非同期ログを flush する(#107,#110)
 - `log_dropped` — 非同期ログキューの満杯による drop 件数の通知(warn、`count`)。次のレコードまたは flush 時に出力され、レベル設定に関わらず warn で出す(#110)
 - `destination_session_started` — NATS / MQTT 永続 destination session の起動(`protocol`, `broker`, `key`)
