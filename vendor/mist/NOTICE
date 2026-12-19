@@ -11,6 +11,12 @@ Local Vectum modifications:
 - src/mist/internal/http.gleam: parse_headers rejects duplicate
   Content-Length and duplicate Transfer-Encoding headers (case-insensitive)
   with the DuplicateFramingHeader decode error before Dict insertion can
-  collapse them last-wins.
+  collapse them last-wins. has_duplicate_framing_headers provides the same
+  case-insensitive check for raw header lists (HTTP/2).
 - src/mist/internal/handler.gleam: maps DuplicateFramingHeader to HTTP 400
   with Connection: close and Content-Length: 0 before reading any body.
+- src/mist/internal/http2/handler.gleam: after HPACK decoding, rejects
+  duplicate Content-Length / Transfer-Encoding headers before
+  stream.make_request can fold them last-wins; sends RST_STREAM
+  PROTOCOL_ERROR on that stream and keeps the HPACK context updated without
+  creating a stream or invoking the application handler.

@@ -224,8 +224,9 @@ fn is_chunked(headers: List(#(String, String))) -> Bool {
 }
 
 /// 任意の Transfer-Encoding ヘッダを検出する。重複した Transfer-Encoding は
-/// vendor した Mist の parse_headers が解析段階で 400 とするが、単一の
-/// 非 chunked Transfer-Encoding も未対応としてここで 400 にする。
+/// vendor した Mist が HTTP/1 は parse_headers で 400、HTTP/2 は RST_STREAM
+/// で拒否するが、単一の非 chunked Transfer-Encoding も未対応としてここで
+/// 400 にする。
 fn has_transfer_encoding(headers: List(#(String, String))) -> Bool {
   list.any(headers, fn(header) {
     string.lowercase(header.0) == "transfer-encoding"

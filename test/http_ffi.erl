@@ -1,5 +1,12 @@
 -module(http_ffi).
--export([send_raw/2, send_raw_fast/2, send_raw_split/3, send_raw_late/4]).
+-export([
+    send_raw/2,
+    send_raw_fast/2,
+    send_raw_split/3,
+    send_raw_late/4,
+    send_h2_request/3,
+    h2_has_rst_stream/3
+]).
 
 %% Connect to 127.0.0.1:Port, send the raw HTTP packet, and return the
 %% full response bytes. Unread request bodies are fine: the server answers
@@ -52,6 +59,75 @@ send_raw_late(Port, First, Second, DelayMs) ->
     {Resp, Closed} = recv_until_closed(Sock, <<>>, 1000),
     gen_tcp:close(Sock),
     {Resp, Closed}.
+
+%% Send an HTTP/2 prior-knowledge preface plus one POST request on stream 1
+%% using HPACK and optional DATA body. ExtraHeaders is a list of
+%% `{Name :: binary(), Value :: binary()}` produced from Gleam tuples.
+%% Returns `{ResponseBytes, Closed}`.
+send_h2_request(Port, ExtraHeaders, Body)
+        when is_integer(Port), is_list(ExtraHeaders), is_binary(Body) ->
+    {ok, Sock} = gen_tcp:connect(
+        {127, 0, 0, 1}, Port, [binary, {active, false}, {packet, raw}], 5000
+    ),
+    ok = gen_tcp:send(Sock, <<"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n">>),
+    timer:sleep(25),
+    Headers = [
+        {<<":method">>, <<"POST">>},
+        {<<":scheme">>, <<"http">>},
+        {<<":path">>, <<"/events/internal">>},
+        {<<":authority">>, <<"127.0.0.1">>},
+        {<<"content-type">>, <<"application/json">>}
+        | ExtraHeaders
+    ],
+    {ok, {Block, _Context}} = hpack:encode(Headers, hpack:new_context(4096)),
+    HasBody = byte_size(Body) > 0,
+    HeaderFlags = case HasBody of
+        true -> 4;
+        false -> 5
+    end,
+    HeaderFrame = <<
+        (byte_size(Block)):24,
+        1:8,
+        HeaderFlags:8,
+        0:1,
+        1:31,
+        Block/binary
+    >>,
+    DataFrame = case HasBody of
+        true ->
+            <<
+                (byte_size(Body)):24,
+                0:8,
+                1:8,
+                0:1,
+                1:31,
+                Body/binary
+            >>;
+        false ->
+            <<>>
+    end,
+    ok = gen_tcp:send(Sock, <<HeaderFrame/binary, DataFrame/binary>>),
+    {Resp, Closed} = recv_until_closed(Sock, <<>>, 1000),
+    gen_tcp:close(Sock),
+    {Resp, Closed}.
+
+%% Scan HTTP/2 frames in Response for a RST_STREAM (type 3, length 4) on
+%% StreamId with ErrorCode (PROTOCOL_ERROR = 1).
+h2_has_rst_stream(
+    <<4:24, 3:8, _Flags:8, 0:1, StreamId:31, ErrorCode:32, _Rest/binary>>,
+    StreamId,
+    ExpectedError
+) ->
+    ErrorCode =:= ExpectedError;
+h2_has_rst_stream(
+    <<Length:24, _Type:8, _Flags:8, 0:1, _Id:31, _Payload:Length/binary,
+        Rest/binary>>,
+    StreamId,
+    ExpectedError
+) ->
+    h2_has_rst_stream(Rest, StreamId, ExpectedError);
+h2_has_rst_stream(_, _, _) ->
+    false.
 
 recv_until_closed(Sock, Acc, Timeout) ->
     case gen_tcp:recv(Sock, 0, Timeout) of

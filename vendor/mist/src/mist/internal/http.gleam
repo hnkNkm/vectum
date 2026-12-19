@@ -100,6 +100,32 @@ fn is_framing_header(field: String) -> Bool {
   field == "content-length" || field == "transfer-encoding"
 }
 
+/// HTTP/2 のヘッダリストのように Dict 折り畳み前の全ヘッダを受け取る経路で、
+/// フレーミングヘッダの重複(大文字小文字を区別しない)を検出する。
+pub fn has_duplicate_framing_headers(headers: List(#(String, String))) -> Bool {
+  has_duplicate_framing_headers_loop(headers, [])
+}
+
+fn has_duplicate_framing_headers_loop(
+  headers: List(#(String, String)),
+  seen: List(String),
+) -> Bool {
+  case headers {
+    [] -> False
+    [#(name, _value), ..rest] -> {
+      let field = string.lowercase(name)
+      case is_framing_header(field) {
+        True ->
+          case list.contains(seen, field) {
+            True -> True
+            False -> has_duplicate_framing_headers_loop(rest, [field, ..seen])
+          }
+        False -> has_duplicate_framing_headers_loop(rest, seen)
+      }
+    }
+  }
+}
+
 pub fn parse_headers(
   bs: BitArray,
   socket: Socket,
