@@ -12,7 +12,7 @@ Amazon EventBridge の完全互換実装ではありません。Kafka / RabbitMQ
 
 ## 特徴 (v0.1)
 
-- HTTP Ingress (`POST /events/:source`、厳密な `Content-Length` フレーミング、HTTP/1・HTTP/2 の重複 framing header 拒否)
+- HTTP Ingress (`POST /events/:source`、厳密な `Content-Length` フレーミング、HTTP/1・HTTP/2 の重複 framing header 拒否、HTTP/2 reset stream isolation・leading-colon pseudo-header 対応)
 - HTTP Destination (POST)
 - NATS Source / Destination Adapter (Core NATS、subject 購読 / publish、再接続・再購読、#34)
 - MQTT Source / Destination Adapter (MQTT 3.1.1、QoS 0/1、topic 購読 / publish、retain、再接続・再購読、#33)
@@ -233,7 +233,7 @@ MQTT Source は切断時に自動再接続・再購読し、handshake 中は SUB
 - `415` Invalid Content-Type
 - `422` Event Transformation 失敗 / 同一 Destination への異なる変換結果の衝突
 
-HTTP POST は `Content-Length` が必須です。空・非数値・負数・0・カンマ区切りの複数値は `400 invalid content-length`、欠落は `411 length required`、上限超過や `chunked` を含む単一の `Transfer-Encoding` は `413 payload size exceeded`、`chunked` を含まない単一の `Transfer-Encoding` は `400 invalid transfer-encoding`、宣言長と実際の body の不一致(既にバッファ済みの余剰バイトを含む)や切り詰めは `400` で、500 にはなりません。重複した `Content-Length` / `Transfer-Encoding` ヘッダは vendored Mist 6.0.3 が解析段階で拒否します(大文字小文字非区別・等値/衝突を問わず、HTTP/1 は `400` + `connection: close` + `content-length: 0` で body/handler 未処理、HTTP/2 は `RST_STREAM PROTOCOL_ERROR` で stream 未作成・handler 未実行)。フレーミング段階のエラー応答は `connection: close` を付け、未読 body や遅延・pipelined な次リクエストを処理しません。
+HTTP POST は `Content-Length` が必須です。空・非数値・負数・0・カンマ区切りの複数値は `400 invalid content-length`、欠落は `411 length required`、上限超過や `chunked` を含む単一の `Transfer-Encoding` は `413 payload size exceeded`、`chunked` を含まない単一の `Transfer-Encoding` は `400 invalid transfer-encoding`、宣言長と実際の body の不一致(既にバッファ済みの余剰バイトを含む)や切り詰めは `400` で、500 にはなりません。重複した `Content-Length` / `Transfer-Encoding` ヘッダは vendored Mist 6.0.3 が解析段階で拒否します(大文字小文字非区別・等値/衝突を問わず、HTTP/1 は `400` + `connection: close` + `content-length: 0` で body/handler 未処理、HTTP/2 は `RST_STREAM PROTOCOL_ERROR` で stream 未作成・handler 未実行)。HTTP/2 はローカルで `RST_STREAM` を送った直近最大 256 stream ID への後続 `DATA` / `WINDOW_UPDATE` / `HEADERS` を無視して接続を維持し(`HEADERS` は HPACK context を維持するため decode、無視した `DATA` は接続 receive window 更新と connection `WINDOW_UPDATE` を処理し、stream 未作成・handler 未実行)、未 reset の未知 stream への `DATA` / `WINDOW_UPDATE` は protocol error で接続を閉じます。256 件から追い出された ID は未知 stream 扱いです。leading-colon pseudo-header(`:method` / `:scheme` / `:path` / `:authority`)も受理します。フレーミング段階のエラー応答は `connection: close` を付け、未読 body や遅延・pipelined な次リクエストを処理しません。
 
 Destination へは共通 Envelope(transform 設定時は変換後 Envelope)を POST し、次のヘッダを付与します。
 
@@ -255,7 +255,7 @@ gleam format --check src test   # src/test only; vendor/mist excluded
 gleam build
 ```
 
-コア (Event / Filter / Route / Config / HMAC / Retry / Storage) は HTTP や OTP に依存しない純関数・永続化層としてテストします。Ingress / Dispatcher はスタブ HTTP クライアントで検証し、NATS Adapter は `test/nats_ffi.erl` のローカル fake NATS server (ephemeral port)、MQTT Adapter は `test/mqtt_ffi.erl` のローカル fake MQTT 3.1.1 broker (ephemeral port、auth/timeout/no-PUBACK/断片化フレーム制御つき) とローカル HTTP sink で reconnect / resubscribe / publish / QoS / retain / 障害隔離までテストします(外部 broker 不要)。NATS `tls://` / MQTT `mqtts://` は `test/tls_proxy_ffi.erl` のテスト用 TLS 終端プロキシとテスト CA の一時注入により、信頼できない証明書の拒否・trusted CA の正常系・ホスト名不一致の拒否までテストします(本番の CA 検証設定は変更しません)。HTTP のフレーミングは HTTP/1 raw wire テストと HTTP/2 prior-knowledge raw wire テスト(`http_ffi:send_h2_request/3`)で重複 `Content-Length` / `Transfer-Encoding` の拒否を確認し、HTTP/2 Stream body reader は `ingress.read_stream_body` seam の単体テストで検証します(h2 DATA の E2E テストではありません)。
+コア (Event / Filter / Route / Config / HMAC / Retry / Storage) は HTTP や OTP に依存しない純関数・永続化層としてテストします。Ingress / Dispatcher はスタブ HTTP クライアントで検証し、NATS Adapter は `test/nats_ffi.erl` のローカル fake NATS server (ephemeral port)、MQTT Adapter は `test/mqtt_ffi.erl` のローカル fake MQTT 3.1.1 broker (ephemeral port、auth/timeout/no-PUBACK/断片化フレーム制御つき) とローカル HTTP sink で reconnect / resubscribe / publish / QoS / retain / 障害隔離までテストします(外部 broker 不要)。NATS `tls://` / MQTT `mqtts://` は `test/tls_proxy_ffi.erl` のテスト用 TLS 終端プロキシとテスト CA の一時注入により、信頼できない証明書の拒否・trusted CA の正常系・ホスト名不一致の拒否までテストします(本番の CA 検証設定は変更しません)。HTTP のフレーミングは HTTP/1 raw wire テストと HTTP/2 prior-knowledge raw wire テスト(`http_ffi:send_h2_request/3` と必須の空 client `SETTINGS` を preface 後に送る fixture)で重複 `Content-Length` / `Transfer-Encoding` の拒否を確認します。HTTP/2 はさらに `http_ffi:send_h2_reset_then_valid_request/5` で reset 済み stream の後続 `DATA` / `WINDOW_UPDATE` 無視と同一接続上の有効 POST(`DATA` body)受理を、`http_ffi:send_h2_data_on_stream/3` で未知 stream への `DATA` の接続エラーを検証し、HTTP/2 Stream body reader は `ingress.read_stream_body` seam の単体テストでも検証します。
 
 ## コンテナ
 
