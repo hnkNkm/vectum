@@ -145,14 +145,16 @@ pub fn make_request(
 ) -> Result(Request(Connection), Nil) {
   case headers {
     [] -> Ok(req)
-    [#("method", method), ..rest] -> {
+    // Vectum local patch: HTTP/2 pseudo-headers use a leading colon.
+    // Keep accepting the bare names as Mist previously expected.
+    [#(":method", method), ..rest] | [#("method", method), ..rest] -> {
       method
       |> ghttp.parse_method
       |> result.replace_error(Nil)
       |> result.map(request.set_method(req, _))
       |> result.try(make_request(rest, _))
     }
-    [#("scheme", scheme), ..rest] -> {
+    [#(":scheme", scheme), ..rest] | [#("scheme", scheme), ..rest] -> {
       scheme
       |> ghttp.scheme_from_string
       |> result.replace_error(Nil)
@@ -160,8 +162,9 @@ pub fn make_request(
       |> result.try(make_request(rest, _))
     }
     // TODO
-    [#("authority", _authority), ..rest] -> make_request(rest, req)
-    [#("path", path), ..rest] -> {
+    [#(":authority", _authority), ..rest]
+    | [#("authority", _authority), ..rest] -> make_request(rest, req)
+    [#(":path", path), ..rest] | [#("path", path), ..rest] -> {
       path
       |> string.split_once(on: "?")
       |> result.map(fn(split) {

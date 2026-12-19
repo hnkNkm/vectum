@@ -54,6 +54,22 @@ fn h2_has_rst_stream(
   expected_error: Int,
 ) -> Bool
 
+@external(erlang, "http_ffi", "send_h2_reset_then_valid_request")
+fn send_h2_reset_then_valid_request(
+  port: Int,
+  duplicate_headers: List(#(String, String)),
+  first_body: BitArray,
+  valid_headers: List(#(String, String)),
+  second_body: BitArray,
+) -> #(BitArray, Bool)
+
+@external(erlang, "http_ffi", "send_h2_data_on_stream")
+fn send_h2_data_on_stream(
+  port: Int,
+  stream_id: Int,
+  body: BitArray,
+) -> #(BitArray, Bool)
+
 const toml = "
 [server]
 host = \"127.0.0.1\"
@@ -638,6 +654,37 @@ pub fn duplicate_framing_headers_are_rejected_over_http2_test() {
     // RST_STREAM (type 3, length 4), stream 1, PROTOCOL_ERROR (1).
     assert h2_has_rst_stream(response, 1, 1)
   })
+  assert event_count(store) == 0
+  stop_test_server(server, store, m)
+}
+
+pub fn reset_stream_ignores_late_frames_and_keeps_connection_usable_test() {
+  let #(port, store, m, server) = started_server_full(toml)
+  let body = bit_array.from_string(ping_body)
+  let #(response, closed) =
+    send_h2_reset_then_valid_request(
+      port,
+      [#("content-length", "15"), #("content-length", "15")],
+      body,
+      [#("content-length", int.to_string(string.byte_size(ping_body)))],
+      body,
+    )
+  // stream 1 の重複ヘッダは RST_STREAM で拒否され、その後続 DATA と
+  // WINDOW_UPDATE は接続を壊さず無視される。同じ接続の stream 3 は
+  // 正常に受理・永続化され、接続も開いたままになる。
+  assert h2_has_rst_stream(response, 1, 1)
+  assert !closed
+  assert wait_until(fn() { event_count(store) == 1 }, 3000)
+  stop_test_server(server, store, m)
+}
+
+pub fn unknown_http2_stream_data_still_errors_connection_test() {
+  let #(port, store, m, server) = started_server_full(toml)
+  let #(_response, closed) =
+    send_h2_data_on_stream(port, 7, bit_array.from_string(ping_body))
+  // ローカルで RST_STREAM していない未知ストリームへの DATA は従来どおり
+  // プロトコルエラーとして接続を閉じる。
+  assert closed
   assert event_count(store) == 0
   stop_test_server(server, store, m)
 }

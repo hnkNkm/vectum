@@ -19,4 +19,11 @@ Local Vectum modifications:
   duplicate Content-Length / Transfer-Encoding headers before
   stream.make_request can fold them last-wins; sends RST_STREAM
   PROTOCOL_ERROR on that stream and keeps the HPACK context updated without
-  creating a stream or invoking the application handler.
+  creating a stream or invoking the application handler. Locally reset stream
+  IDs are tracked (bounded to the most recent 256) so late/in-flight DATA,
+  WINDOW_UPDATE, and HEADERS on those streams are ignored instead of tearing
+  down the connection; ignored DATA still updates connection-level receive
+  window/flow control and emits connection WINDOW_UPDATE as usual.
+- src/mist/internal/http2/stream.gleam: accepts standard leading-colon HTTP/2
+  pseudo-headers (:method, :scheme, :path, :authority) in addition to the
+  bare names Mist previously matched.
