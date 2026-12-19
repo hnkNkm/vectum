@@ -63,7 +63,7 @@ when Status =:= 408; Status =:= 429; Status >= 500, Status =< 599 ->
         false ->
             none;
         Value ->
-            parse_retry_after(string:trim(Value))
+            parse_retry_after(Value)
     end;
 retry_after_hint(_, _) ->
     none.
@@ -74,10 +74,38 @@ header_value(Name, Headers) ->
 header_value(_Name, [], Acc) ->
     Acc;
 header_value(Name, [{Field, Value} | Rest], _Acc) ->
-    case string:lowercase(iolist_to_binary(Field)) of
-        Name -> iolist_to_binary(Value);
-        _ -> header_value(Name, Rest, false)
+    case header_name_matches(Name, Field) of
+        true ->
+            case safe_binary(Value) of
+                {ok, Bin} -> Bin;
+                error -> header_value(Name, Rest, false)
+            end;
+        false ->
+            header_value(Name, Rest, false)
     end.
+
+%% HTTP field names are ASCII tokens; compare case-insensitively on bytes
+%% without calling Unicode lowercase (which raises on invalid UTF-8 names).
+header_name_matches(Name, Field) when is_binary(Name) ->
+    try ascii_lower(iolist_to_binary(Field)) of
+        Name -> true;
+        _ -> false
+    catch
+        _:_ -> false
+    end.
+
+safe_binary(Value) ->
+    try
+        {ok, iolist_to_binary(Value)}
+    catch
+        _:_ -> error
+    end.
+
+ascii_lower(Bin) when is_binary(Bin) ->
+    << <<(lower_ascii_byte(C))>> || <<C>> <= Bin >>.
+
+lower_ascii_byte(C) when C >= $A, C =< $Z -> C + ($a - $A);
+lower_ascii_byte(C) -> C.
 
 %% Retry-After (RFC 9110) は delta-seconds または HTTP-date。
 %% - delta-seconds: 数字のみ (前後空白は許容)。そのまま 1000 倍して ms にする。

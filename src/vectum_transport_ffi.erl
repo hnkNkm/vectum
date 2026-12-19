@@ -13,6 +13,7 @@
     close_sock/2,
     close_sock_abortive/2,
     sock_send_state/2,
+    sock_send_state_deadline/3,
     sock_recv_state/3,
     sock_setopts_state/2,
     format_reason/1,
@@ -129,9 +130,15 @@ connect_broker(Cfg, TimeoutMs, SendTimeoutMs) ->
     SendTimeout = max(SendTimeoutMs, 1),
     case maps:get(transport, Cfg) of
         tcp ->
+            HostList = unicode:characters_to_list(Host),
+            IpOpts = case inet:parse_address(HostList) of
+                {ok, Addr} when tuple_size(Addr) =:= 8 -> [inet6];
+                _ -> []
+            end,
             Opts = [binary, {active, false}, {packet, raw}, {nodelay, true},
-                    {send_timeout, SendTimeout}, {send_timeout_close, true}],
-            case gen_tcp:connect(Host, Port, Opts, TimeoutMs) of
+                    {send_timeout, SendTimeout}, {send_timeout_close, true}
+                    | IpOpts],
+            case gen_tcp:connect(HostList, Port, Opts, TimeoutMs) of
                 {ok, Sock} ->
                     {ok, tcp, Sock};
                 {error, timeout} ->
@@ -157,7 +164,12 @@ connect_tls(Host, Port, TimeoutMs, SendTimeoutMs) ->
                 _ -> []
             catch _:_ -> []
             end,
-            SniOpts = case inet:parse_address(HostList) of
+            ParsedAddr = inet:parse_address(HostList),
+            IpOpts = case ParsedAddr of
+                {ok, Addr} when tuple_size(Addr) =:= 8 -> [inet6];
+                _ -> []
+            end,
+            SniOpts = case ParsedAddr of
                 {ok, _} -> [];
                 _ ->
                     [{server_name_indication, HostList},
@@ -167,7 +179,7 @@ connect_tls(Host, Port, TimeoutMs, SendTimeoutMs) ->
             Opts = [binary, {active, false}, {packet, raw},
                     {verify, verify_peer}, {cacerts, Cas},
                     {send_timeout, SendTimeout},
-                    {send_timeout_close, true}] ++ SniOpts,
+                    {send_timeout_close, true}] ++ IpOpts ++ SniOpts,
             case ssl:connect(HostList, Port, Opts, TimeoutMs) of
                 {ok, Sock} ->
                     {ok, ssl, Sock};
@@ -197,7 +209,19 @@ sock_send_deadline(Tr, Sock, Data, Deadline) ->
             {error, timeout};
         false ->
             case sock_setopts(Tr, Sock, [{send_timeout, max(Rem, 1)}]) of
-                ok -> sock_send(Tr, Sock, Data);
+                ok ->
+                    case sock_send(Tr, Sock, Data) of
+                        ok ->
+                            %% Do not leave the socket with a tiny timeout
+                            %% from a short publish; control/keepalive sends
+                            %% use sock_send_state/2 and need a sane bound.
+                            _ = sock_setopts(Tr, Sock,
+                                             [{send_timeout,
+                                               ?DEFAULT_SEND_TIMEOUT_MS}]),
+                            ok;
+                        {error, _} = Error ->
+                            Error
+                    end;
                 {error, Reason} -> {error, Reason}
             end
     end.
@@ -235,6 +259,10 @@ close_sock_abortive(Tr, Sock) ->
 
 sock_send_state(St, Data) ->
     sock_send(maps:get(transport, St), maps:get(sock, St), Data).
+
+sock_send_state_deadline(St, Data, Deadline) ->
+    sock_send_deadline(maps:get(transport, St), maps:get(sock, St), Data,
+                       Deadline).
 
 sock_recv_state(St, Length, Timeout) ->
     sock_recv(maps:get(transport, St), maps:get(sock, St), Length, Timeout).
