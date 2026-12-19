@@ -542,6 +542,57 @@ pub fn reload_applies_log_config_and_failed_reloads_preserve_old_test() {
   Nil
 }
 
+pub fn reload_logs_config_reloaded_when_new_level_suppresses_info_test() {
+  let saved_live = config_store.current()
+  log.clear_worker()
+  log.configure(config.default_log_config())
+  let path = prepare_path("log-level-reload.toml")
+  let old_toml = basic_old_toml()
+  let assert Ok(old_cfg) = config.parse_with(old_toml, no_env)
+
+  list.each(["warn", "error"], fn(level) {
+    // 各ケースを旧設定 info / 同期から開始する。
+    log.clear_worker()
+    log.configure(config.default_log_config())
+    config_store.publish(old_cfg)
+
+    let new_toml = old_toml <> "\n[log]\nlevel = \"" <> level <> "\"\n"
+    write_file(path, new_toml)
+    let expected_rank = case level {
+      "warn" -> 2
+      _ -> 3
+    }
+    let expected_level = case level {
+      "warn" -> config.Warn
+      _ -> config.Error
+    }
+    let marker = "post_reload_" <> level
+    let logs =
+      capture_output(fn() {
+        let assert Ok(refreshed) = config_store.reload_with(path, no_env)
+        assert refreshed.log == config.LogConfig(expected_level, False, 1024)
+        // config_reloaded を旧 level で記録した後に新 [log] 設定が適用済み。
+        assert log_config_ffi() == #(expected_rank, False, 1024)
+        log.info([#("msg", "post_reload_info_suppressed")])
+        case level {
+          "warn" -> log.warn([#("msg", marker)])
+          _ -> log.error([#("msg", marker)])
+        }
+        Nil
+      })
+    assert string.contains(logs, "\"msg\":\"config_reloaded\"")
+    assert string.contains(logs, path)
+    assert string.contains(logs, marker)
+    assert !string.contains(logs, "post_reload_info_suppressed")
+  })
+
+  log.clear_worker()
+  log.configure(config.default_log_config())
+  restore_live(saved_live)
+  let _ = simplifile.delete(path)
+  Nil
+}
+
 pub fn supervisor_hot_reload_switches_log_async_and_level_test() {
   let saved_live = config_store.current()
   log.clear_worker()
