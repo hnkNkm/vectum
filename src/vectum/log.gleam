@@ -3,6 +3,10 @@
 ////
 //// - `[log] level` は debug(0) < info(1) < warn(2) < error(3) の閾値。
 ////   フィルタは時刻取得・JSON 生成より前の呼出側で行う。
+//// - `lifecycle_info` は設定リロード成功など常に観測すべきライフサイクル
+////   イベント専用の unfiltered info 経路。レベルフィルタだけを迂回し、
+////   sync/async・queue_limit・worker fallback・ドロップ会計・JSON 形式は
+////   通常の info と同一経路を使う。
 //// - `async = false` (既定) は呼出プロセスから直接 `io.println` する。
 //// - `async = true` は logger actor へ送る。キューは atomics で
 ////   `queue_limit` まで予約し、満杯なら drop-new (ブロックしない)。
@@ -85,6 +89,15 @@ pub fn info(fields: List(#(String, String))) -> Nil {
   emit(config.Info, fields)
 }
 
+/// 設定リロード成功など、`[log].level` に関係なく info で必ず記録する
+/// ライフサイクルイベント用ログ。レベルフィルタだけを迂回し、現在の
+/// sync/async 設定・queue_limit・worker fallback・ドロップ会計・JSON 形式を
+/// 通常の info と共有する。
+pub fn lifecycle_info(fields: List(#(String, String))) -> Nil {
+  let #(_, async, queue_limit) = config_get()
+  emit_enabled(config.Info, fields, async, queue_limit)
+}
+
 pub fn warn(fields: List(#(String, String))) -> Nil {
   emit(config.Warn, fields)
 }
@@ -98,11 +111,19 @@ fn emit(level: LogLevel, fields: List(#(String, String))) -> Nil {
   let #(configured_rank, async, queue_limit) = config_get()
   case rank >= configured_rank {
     False -> Nil
-    True ->
-      case async {
-        False -> write_sync(level, fields)
-        True -> emit_async(level, fields, queue_limit)
-      }
+    True -> emit_enabled(level, fields, async, queue_limit)
+  }
+}
+
+fn emit_enabled(
+  level: LogLevel,
+  fields: List(#(String, String)),
+  async: Bool,
+  queue_limit: Int,
+) -> Nil {
+  case async {
+    False -> write_sync(level, fields)
+    True -> emit_async(level, fields, queue_limit)
   }
 }
 
@@ -275,6 +296,10 @@ fn flush_sync(timeout_ms: Int) -> Bool {
 /// (bounded by timeout_ms) until queue_count reaches 0 so the delayed record
 /// is written before any synchronous line. Emits pending drop summaries itself
 /// when the worker is missing/dead. Never blocks longer than timeout_ms.
+/// A producer that dies between reservation and send cannot release its slot
+/// (the atomics counter has no owner identity), so the count can remain
+/// positive until the worker restarts; callers stay bounded by timeout_ms
+/// instead of blocking forever.
 fn drain_sync_backlog(timeout_ms: Int) -> Bool {
   case queue_count() > 0 || dropped_count() > 0 {
     False -> True
