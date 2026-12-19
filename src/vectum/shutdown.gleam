@@ -51,8 +51,9 @@ pub fn active_accepts() -> Int
 @external(erlang, "vectum_ffi", "with_accept_guard")
 pub fn with_accept_guard(body: fn() -> a) -> a
 
-/// 非同期バックグラウンドタスク(自動 prune ワーカー等)の開始を記録する。
-/// 対応する終了は `task_finished()` で必ず呼ぶ(panic 時はガードの after で解放)。
+/// 非同期バックグラウンドタスク(自動 prune ワーカー、source worker 等)の
+/// 開始を記録する。対応する終了は `task_finished()` で必ず呼ぶ
+/// (panic 時はガードの after、source worker は終了監視で解放)。
 @external(erlang, "vectum_ffi", "task_started")
 pub fn task_started() -> Nil
 
@@ -173,7 +174,9 @@ pub fn finish_shutdown(deadline_ms: Int) -> Nil {
 /// 終わっているか。spawn 直後のワーカーがまだ worker_started() を呼ぶ前でも
 /// pending_spawns が残るため、drain 対象が 0 と誤認しない(F5)。
 /// 自動 prune ワーカーは active_tasks に計上され、shutdown 中はバッチ境界で
-/// 停止するため、中断後の終了まで drain が待つ。
+/// 停止するため、中断後の終了まで drain が待つ。NATS/MQTT source worker も
+/// active_tasks に計上され、source manager が shutdown を検知して Stop を送り、
+/// worker の drop ログ出力と終了を監視して解放するため drain が待つ。
 pub fn draining_complete() -> Bool {
   active_workers() <= 0
   && pending_spawns() <= 0
